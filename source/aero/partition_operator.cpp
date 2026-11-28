@@ -639,6 +639,9 @@ void PartitionOperator::reserve_gpu(bool compact_buffer, GpuMemoryFit& fit, cons
 #endif
     // Пробует разместить рабочие данные в доступной памяти GPU.
     bool compact_gas_cache=false;
+    // Каждая попытка считает запас от одного исходного бюджета, в том числе
+    // после выбора компактной геометрии или изменения рабочих буферов СЛАУ.
+    const MeshIndex initial_budget = fit.budget;
     const auto try_layout = [&] {
         gpu_.reset(new PartitionGpu);
         gpu_->cache_compact_gas(compact_gas_cache);
@@ -654,6 +657,10 @@ void PartitionOperator::reserve_gpu(bool compact_buffer, GpuMemoryFit& fit, cons
             coarse_bytes=multigrid::CoarseStep::storage_bytes(*coarse_graph_,owned.size(),width_,scratch,true);
         }
 #endif
+        if (fit.free_bytes) {
+            const auto deferred = partition_bytes(extra, 1, coarse_bytes);
+            fit.budget = std::min(initial_budget, GpuMemoryFit::layout_budget(fit.free_bytes, deferred));
+        }
         fit.failed = !gpu_->reserve(fit, extra,coarse_bytes);
     };
     try_layout();
@@ -681,8 +688,6 @@ void PartitionOperator::reserve_gpu(bool compact_buffer, GpuMemoryFit& fit, cons
             extra=implicit_storage_bytes(grid_,owned,*settings,aes_->has_gradient_tiles() ? 0 : gradient_bytes,
                                          matrix_plan_.get(),krylov_workspace(grid_,aes_->uses_implicit_coordinates()).count,
                                          shared_step_start_);
-            if (aes_->uses_implicit_coordinates())
-                fit.budget = fit.compact_budget;
         }
         try_layout();
     };

@@ -6,6 +6,13 @@
 #include <cmath>
 
 namespace aero { namespace implicit {
+// Способ построения пробной поправки определяет число подстановок до Ньютона.
+enum class PredictorKind {
+    Temporal,  // Поправка от временной диагонали.
+    Spatial,   // Одна подстановка готовым пространственным предобусловливателем.
+    LocalRans  // Предиктор по локальным пространственным балансам в RANS с автоматическим LTS.
+};
+
 // Предиктор пробует поправку от временной диагонали либо от готового предобусловливателя.
 // Каждая проба использует те же потоки, тот же обмен и ту же норму, что и Ньютон.
 template<class Update, class Share, class Residual>
@@ -13,7 +20,11 @@ double predict_initial_field(double norm, double initial_norm, const NewtonSetti
                              const Share& share, const Residual& residual,
                              const std::function<void()>& refresh, const std::function<bool()>& trial_flux,
                              bool viscous, bool use_history, bool damp, const std::function<bool()>& confirm_prediction,
-                             bool local_rans, unsigned limit) {
+                             PredictorKind kind) {
+    const bool local_rans = kind == PredictorKind::LocalRans;
+    // Для газа и SA одна пространственная подстановка даёт начальное поле для Ньютона.
+    // При демпфировании повторно проверяется та же поправка с уменьшенным весом.
+    const unsigned limit = kind == PredictorKind::Spatial ? 1u : (local_rans ? 6u : (viscous ? 24u : 16u));
     bool filtered=false; // После медленной подстановки применяем общий двухчленный фильтр.
     bool have_history=false; // Первое фильтрованное изменение не читает поле предыдущей пробы.
     if (norm == 0.) return confirm_prediction && confirm_prediction() ? residual() : norm;

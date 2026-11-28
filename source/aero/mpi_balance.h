@@ -1,6 +1,7 @@
 #ifndef AERO_MPI_BALANCE_H
 #define AERO_MPI_BALANCE_H
 #include "../mesh/leaf_balance.h"
+#include <algorithm>
 
 namespace aero {
 struct RunSettings;
@@ -20,8 +21,13 @@ struct GpuMemoryFit {
     MeshIndex reconstruction_bytes = 0, cache_bytes = 0, implicit_bytes = 0, coarse_bytes = 0;
     // План размещения не укладывается в ограничения.
     bool failed = false;
-    // Бюджет последней однопроцессной раскладки с известным графом матрицы.
-    MeshIndex compact_budget = 0;
+    // Возвращает потолок для всех буферов выбранной раскладки. Оставляем 5% под
+    // среду исполнения. Для буферов, которые солвер ещё будет выделять по ходу
+    // шага, добавляем треть их оценки, максимум 1/8 доступной памяти карты.
+    // Это запас планировщика, отдельный от самих буферов СЛАУ и multigrid.
+    static MeshIndex layout_budget(MeshIndex available, MeshIndex deferred) {
+        return available - available/20 - std::min(available/8, deferred/3);
+    }
 };
 // Локальное состояние карты участвует в коллективном подборе следующего разбиения.
 struct GpuPlacement {

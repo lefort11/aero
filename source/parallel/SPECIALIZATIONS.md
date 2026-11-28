@@ -1,6 +1,6 @@
 # Специализации CPU и GPU
 
-Карта охватывает все точки входа `aero_device_*` из `device_api.h` и `device_work.h`. Для каждой операции таблица указывает файл с хостовой реализацией, общей формулой или вызывающим кодом. Точки входа определены в [device_work.cpp](device_work.cpp) и [device_runtime.cpp](device_runtime.cpp). Имя GPU в таблице приведено без общего префикса `aero_device_`.
+Карта охватывает все точки входа `aero_device_*` из `device_api.h` и `device_work.h`. Для каждой операции таблица указывает файл с хостовой реализацией, общей формулой или вызывающим кодом. Точки входа определены в [device_work.cpp](device_work.cpp), [device_work_faces.cpp](device_work_faces.cpp), [device_work_implicit.cpp](device_work_implicit.cpp), [device_work_transport.cpp](device_work_transport.cpp) и [device_runtime.cpp](device_runtime.cpp). Имя GPU в таблице приведено без общего префикса `aero_device_`.
 
 | Операция | Точки входа GPU | Код хоста или общая формула | Различия исполнения |
 |---|---|---|---|

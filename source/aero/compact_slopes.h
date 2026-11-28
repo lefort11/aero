@@ -2,6 +2,8 @@
 #include "../parallel/parallel_for.h"
 #include "../reconstruction/reconstruction.h"
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <cstring>
 #include <vector>
 
@@ -15,6 +17,9 @@ class CompactSlopes {
     struct Counts { Index rows, terms; };
     // Пары узлов для двухточечных разностей.
     std::vector<TwoNodeSlope> pairs_;
+    std::vector<unsigned char> codes_; // Адрес пары относительных смещений в группе.
+    std::vector<unsigned> dictionary_starts_,relative_nodes_; // Смещения групп и их пары узлов.
+    std::vector<double> pair_weights_; // Полноточные веса в порядке строк.
     // Границы строк CSR и номера узлов внутри строк.
     std::vector<Index> offsets_, nodes_;
     // Коэффициенты при узлах соответствующих строк.
@@ -75,6 +80,47 @@ class CompactSlopes {
         if (k==1) return common_row(s,r+1,r+6);
         if (k==2) return common_row(s,r+2,r+5);
         return r+(k==3 ? 3 : 7);
+    }
+    // Возвращает короткую строку или номер исходной длинной строки в таблице исключений.
+    static TwoNodeSlope pair_record(const ReconstructionStencilView& s,Index first,Index count,Index exception) {
+        if (count==2) return {static_cast<unsigned>(s.slope_nodes[first]),
+                              static_cast<unsigned>(s.slope_nodes[first+1]),s.slope_weights[first+1]};
+        return {TwoNodeSlope::marker,count ? static_cast<unsigned>(exception+1) : 0u,0.};
+    }
+    // Два смещения вычисляются по модулю 2^32. Обратное сложение восстанавливает
+    // исходные номера, включая маркер и номер исключения.
+    static std::uint64_t relative_key(const TwoNodeSlope& p,unsigned base) {
+        return (std::uint64_t(p.first-base)<<32) | (p.second-base);
+    }
+    // Считает словарь группы до выделения выходных массивов. Во втором проходе
+    // заполняет те же записи, сохраняя веса и порядок опор без округления.
+    unsigned pack_group(const ReconstructionStencilView& s,Index group,Index end,Index exception,bool write) {
+        const auto begin=256*group;
+        std::array<std::uint64_t,256> keys,sorted;
+        const auto count=static_cast<unsigned>(end-begin);
+        for (unsigned k=0;k<count;++k) {
+            const Index slot=begin+k, source=source_row(s,slot);
+            const auto first=s.slope_offsets[source], size=s.slope_offsets[source+1]-first;
+            const auto p=pair_record(s,first,size,exception);
+            if (size && size!=2) ++exception;
+            keys[k]=relative_key(p,static_cast<unsigned>(s.row_owner[2*(slot/rows_per_edge_)]));
+            if (write) pair_weights_[slot]=p.weight;
+        }
+        std::copy_n(keys.begin(),count,sorted.begin());
+        const auto last=sorted.begin()+count;
+        std::sort(sorted.begin(),last);
+        const auto unique=std::unique(sorted.begin(),last);
+        if (write) {
+            const auto first=dictionary_starts_[group];
+            for (auto it=sorted.begin();it!=unique;++it) {
+                const auto pos=2*(Index(first)+static_cast<Index>(it-sorted.begin()));
+                relative_nodes_[pos]=static_cast<unsigned>(*it>>32);
+                relative_nodes_[pos+1]=static_cast<unsigned>(*it);
+            }
+            for (unsigned k=0;k<count;++k)
+                codes_[begin+k]=static_cast<unsigned char>(std::lower_bound(sorted.begin(),unique,keys[k])-sorted.begin());
+        }
+        return static_cast<unsigned>(unique-sorted.begin());
     }
 public:
     // Проверяет точное представление центральной разности, включая исходный порядок опор.
@@ -140,17 +186,17 @@ public:
     void prepare(const ReconstructionStencilView& s,bool share=true) {
         if (!s.weno_order || !s.edge_count || s.node_count > TwoNodeSlope::marker) return;
         short_rows_=std::find(s.weno_order,s.weno_order+2*s.edge_count,5)==s.weno_order+2*s.edge_count;
-        const auto blocks = std::min<Index>(128,s.edge_count);
-        shared_=share && can_share_edge_rows(s,blocks);
+        shared_=share && can_share_edge_rows(s,std::min<Index>(128,s.edge_count));
         rows_per_edge_=shared_ ? (short_rows_ ? 3u : 5u)-unsigned(central_)
                               : (short_rows_ ? 4u : 8u)-2*unsigned(central_);
         const Index rows = rows_per_edge_*s.edge_count;
+        const Index blocks=(rows+255)/256;
         std::vector<Counts> starts(blocks+1, Counts{});
         // Каждый поток сначала измеряет свой диапазон. Префиксная сумма даёт
         // непересекающиеся места для последующего заполнения исключений.
         parallel_for(blocks,[&](Index b) {
             auto& total = starts[b+1];
-            for (Index r=rows*b/blocks; r<rows*(b+1)/blocks; ++r) {
+            for (Index r=256*b; r<std::min(rows,256*(b+1)); ++r) {
                 const auto source=source_row(s,r);
                 const auto n = s.slope_offsets[source+1]-s.slope_offsets[source];
                 if (n && n!=2) { ++total.rows; total.terms+=n; }
@@ -168,22 +214,32 @@ public:
         if (extra.rows>TwoNodeSlope::marker ||
             rows*sizeof(TwoNodeSlope)+(extra.rows+1)*sizeof(Index)+extra.terms*term_bytes >=
             (8*s.edge_count+1)*sizeof(Index)+original_terms*term_bytes) return;
-        pairs_.resize(rows);
+        if (rows>=65536 && rows<=UINT32_MAX && s.row_owner) {
+            dictionary_starts_.resize(blocks+1);
+            parallel_for(blocks,[&](Index b) {
+                dictionary_starts_[b+1]=pack_group(s,b,std::min(rows,256*(b+1)),starts[b].rows,false);
+            },2);
+            for (Index b=0;b<blocks;++b) dictionary_starts_[b+1]+=dictionary_starts_[b];
+            const Index keys=dictionary_starts_.back();
+            if (rows*9+keys*8+(blocks+1)*4<rows*14) {
+                codes_.resize(rows);
+                relative_nodes_.resize(2*keys);
+                pair_weights_.resize(rows);
+            } else std::vector<unsigned>().swap(dictionary_starts_);
+        }
+        if (codes_.empty()) pairs_.resize(rows);
         offsets_.resize(extra.rows+1);
         nodes_.resize(extra.terms);
         weights_.resize(extra.terms);
         parallel_for(blocks,[&](Index b) {
             auto cursor=starts[b];
-            for (Index r=rows*b/blocks; r<rows*(b+1)/blocks; ++r) {
+            const auto end=std::min(rows,256*(b+1));
+            if (!codes_.empty()) pack_group(s,b,end,cursor.rows,true);
+            for (Index r=256*b; r<end; ++r) {
                 const auto source=source_row(s,r);
                 const auto first=s.slope_offsets[source], n=s.slope_offsets[source+1]-first;
-                if (n==2) {
-                    pairs_[r]={static_cast<unsigned>(s.slope_nodes[first]),
-                               static_cast<unsigned>(s.slope_nodes[first+1]),s.slope_weights[first+1]};
-                } else if (!n) {
-                    pairs_[r]={TwoNodeSlope::marker,0,0.};
-                } else {
-                    pairs_[r]={TwoNodeSlope::marker,static_cast<unsigned>(cursor.rows+1),0.};
+                if (codes_.empty()) pairs_[r]=pair_record(s,first,n,cursor.rows);
+                if (n && n!=2) {
                     offsets_[cursor.rows++]=cursor.terms;
                     std::copy_n(s.slope_nodes+first,n,nodes_.data()+cursor.terms);
                     std::copy_n(s.slope_weights+first,n,weights_.data()+cursor.terms);
@@ -195,8 +251,12 @@ public:
     }
     // Упаковка меняет адреса только в копии описания, предназначенной для GPU.
     Index bind(ReconstructionStencilView& s) const {
-        if (pairs_.empty()) return 0;
+        if (pairs_.empty() && codes_.empty()) return 0;
         s.pairs=pairs_.data();
+        if (!codes_.empty()) {
+            s.pairs=nullptr;
+            s.relative_pairs={codes_.data(),dictionary_starts_.data(),relative_nodes_.data(),pair_weights_.data()};
+        }
         s.shared_edge_slopes=shared_;
         s.short_slope_rows=short_rows_;
         s.central_from_edges=central_;

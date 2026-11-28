@@ -107,9 +107,19 @@ ReconstructionStencilView upload_reconstruction_stencil(Storage& storage, Recons
     // Линейная схема использует только первую таблицу и обходится без второй.
     const auto nonlinear_rows = view.weno_order ? rows : 0;
     if (!nonlinear_rows) view.slope_offsets = nullptr;
-    const auto rows_to_copy = view.pairs ? exception_rows : 4 * nonlinear_rows;
+    const auto pair_count=view.pair_count();
+    const auto rows_to_copy = pair_count ? exception_rows : 4 * nonlinear_rows;
     view.slope_rows=rows_to_copy;
-    view.pairs = storage.allocate(view.pair_count(),view.pairs);
+    view.pairs = storage.allocate(view.pairs ? pair_count : 0,view.pairs);
+    auto& relative=view.relative_pairs;
+    if (relative.codes) {
+        const auto groups=(pair_count+255)/256;
+        const auto count=relative.starts[groups];
+        relative.codes=storage.allocate(pair_count,relative.codes);
+        relative.offsets=storage.allocate(2*ReconstructionIndex(count),relative.offsets);
+        relative.starts=storage.allocate(groups+1,relative.starts);
+        relative.weights=storage.allocate(pair_count,relative.weights);
+    }
     detail::upload_stencil_rows(storage,rows_to_copy,view.slope_offsets,view.slope_nodes,view.slope_weights,
                                view.slope_indices32,view.node_count);
     view.weno_order = storage.allocate(nonlinear_rows,view.weno_order);

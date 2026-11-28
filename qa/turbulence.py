@@ -98,7 +98,7 @@ def shear(case, args):
     laplace = (2*ny*math.sin(math.pi/ny))**2
     for i,(_,y,_) in enumerate(coords):
         omega = abs(amplitude*frequency*math.cos(2*math.pi*y))
-        rate = .1355*(1.-1.2*math.exp(-.5*(w0*reynolds)**2))*omega*w0
+        rate = .1335*omega*w0
         assert measurements.error_below(abs(fields["nu_tilde"][i]-(w0+dt*rate)), 2.e-13)
         expected = initial["ux"][i]*(1.-dt*laplace*(1.+ratio)/reynolds)
         assert measurements.error_below(abs(fields["ux"][i]-expected), 2.e-13)
@@ -256,6 +256,19 @@ def rans_to_ddes(case, args):
     print("OK RANS checkpoint to DDES: gas and nu_tilde, fresh time averages and BDF history", flush=True)
 
 
+def sa_euler_value(w,nu,eddy_ratio,dt,length,frequency):
+    """Подставляет узловые значения в (А.3–А.5) при однородной рабочей вязкости."""
+    chi=w/nu
+    fv2=1.-chi/(1.+eddy_ratio)
+    s=w/(.41*length)**2
+    shear=frequency+s*fv2
+    r=s/shear
+    g=.7*r+.3*r**6
+    fw=g*(65./(64.+g**6))**(1./6.)
+    cw1=.1335/.41**2+(1.+.622)/(2./3.)
+    return w*(1.+dt*(.1335*shear-cw1*fw*.41**2*s))
+
+
 def ddes(case,args,uneven=False):
     """Независимо проверяет сеточные масштабы по источнику SA, затем перенос и recovery."""
     case.mkdir()
@@ -293,25 +306,13 @@ def ddes(case,args,uneven=False):
     initial=solve(case,args,"ddes-start",options=common+["main:final_time=0"])
     w=initial["nu_tilde"][origin]
     nu=.001
-    ft2=1.2*math.exp(-.5*(w/nu)**2)
-    fv2=1.-(w/nu)/(1.+(w/nu)*(.21*nu/w))
     omega=abs(.14-.3/2.)*(math.sin(2*math.pi*hp)+math.sin(2*math.pi*hm))/(hp+hm)
-    def one_step(model_length,rotation):
-        s=w/(.41*model_length)**2
-        shear=max(.3*rotation,rotation+s*fv2)
-        r=min(10.,s/shear) if shear>0. else 10.
-        g=.7*r+.3*r**6
-        fw=g*(65./(64.+g**6))**(1./6.)
-        cw1=.1355/.41**2+(1.+.622)/(2./3.)
-        source=.1355*(1.-ft2)*shear-(cw1*fw*.41**2-.1355*ft2)*s
-        return w*(1.+dt*source)
-
     projected=h*math.sqrt(5./3.)
     for scale,length in (("min",.5*min(hp,hm)),("max",2.*max(hp,hm)),("vol",h),("Delta_omega",math.sqrt(2.)*h),
                          ("Delta_omega_tilde",projected),("sla",.1*projected)):
         opts=common+[f"turbulence:subgridscale={scale}",f"main:final_time={dt}"]
         result=solve(case,args,"ddes-"+scale,options=opts)
-        assert measurements.error_below(abs(result["nu_tilde"][origin]-one_step(.65*length,omega)), 3.e-14),scale
+        assert measurements.error_below(abs(result["nu_tilde"][origin]-sa_euler_value(w,nu,.21,dt,.65*length,omega)), 3.e-14),scale
         compare_backends(case,args,"ddes-"+scale,result,opts)
 
     if uneven:
@@ -365,7 +366,7 @@ def ddes(case,args,uneven=False):
     protected=math.tanh((8.*rd)**3)
     assert (measurements.chain(.2, "<", protected, "<", .9))
     length=.65*h+protected*(1.-.65*h)
-    assert measurements.error_below(abs(strain["nu_tilde"][center]-one_step(length,0.)), 3.e-14)
+    assert measurements.error_below(abs(strain["nu_tilde"][center]-sa_euler_value(w,nu,.21,dt,length,0.)), 3.e-14)
     compare_backends(case,args,"ddes-strain",strain,opts)
     print("OK DDES six filter lengths, SA source, BDF2 restart, wall and partial shielding",flush=True)
 
@@ -419,7 +420,20 @@ def ddes_mixed(case,args):
         fields=solve(case,args,scheme,options=options)
         assert measurements.compare(min(fields["nu_tilde"]), "==", 0.) and measurements.compare(max(fields["nut"]), ">", 0.)
         compare_backends(case,args,scheme,fields,options)
-    print("OK mixed-element DDES, eight fields, SSPRK3 and BDF2",flush=True)
+    # У вершины 9 только один тетраэдр. Максимум его высот относится к вершине 8.
+    # В общем узле 8 пирамида даёт более длинное ребро до вершины 5.
+    (case/"bc.txt").write_text("[outer, wall]\nbc_type novisc_wall\n")
+    (case/"init.txt").write_text("initial_type=formula\nrho=1\nux=0\nuy=0\nuz=0\np=1/(1.4*.5^2)\n")
+    dt=1.e-4
+    opts=["main:time_scheme=euler","gas:reynolds=1000","turbulence:subgridscale=max"]
+    start=solve(case,args,"max-start",options=opts+["main:final_time=0"])
+    step_opts=opts+[f"main:final_time={dt}"]
+    step=solve(case,args,"max-step",options=step_opts)
+    for node,length in ((9,1.1267426237971936),(8,1.3341185292169508)):
+        expected=sa_euler_value(start["nu_tilde"][node],.001,.21,dt,.65*length,0.)
+        assert measurements.error_below(abs(step["nu_tilde"][node]-expected),2.e-15)
+    compare_backends(case,args,"max-step",step,step_opts)
+    print("OK mixed-element DDES, tetrahedron heights, SSPRK3 and BDF2",flush=True)
 
 
 def ddes_steady(case,args):
@@ -466,8 +480,10 @@ def walls(case,args):
         "[zmin]\nbc_type periodic\npair zmax\ntranslation 0 0 1\n[ymin]\nbc_type adiabatic_wall\n[ymax]\nbc_type adiabatic_wall\n")
     (case/"init.txt").write_text("initial_type=formula\nrho=1\nux=0\nuy=0\nuz=0\np=2\n")
     opts=["main:time_scheme=bdf2","gas:reynolds=100","main:final_time=.01"]
-    initial=solve(case,args,"initial",options=[*opts,"main:final_time=0"])
-    ref=solve(case,args,"channel",options=opts)
+    # При малом χ пристенная функция (А.5) положительна: этот режим проверяет затухание.
+    decay_opts=[*opts,"turbulence:nut_nu_amb=.0002"]
+    initial=solve(case,args,"initial",options=[*decay_opts,"main:final_time=0"])
+    ref=solve(case,args,"channel",options=decay_opts)
     inside=[]
     for i,(_,y,_) in enumerate(coords):
         if y in (0.,1.):
@@ -476,7 +492,7 @@ def walls(case,args):
             inside.append(i)
             assert (measurements.chain(0., "<", ref["nu_tilde"][i], "<=", initial["nu_tilde"][i]))
     assert any(measurements.compare(ref["nu_tilde"][i], "<", initial["nu_tilde"][i]) for i in inside)
-    compare_backends(case,args,"channel",ref,opts)
+    compare_backends(case,args,"channel",ref,decay_opts)
     print("OK 3D SA wall condition and interior decay",flush=True)
     # Большой шаг в покоящемся газе исчерпывает лимит внутренних поправок SA.
     # Для проверки нужен целый шаг dt=1: промежуточный вывод по времени делил бы его на части.

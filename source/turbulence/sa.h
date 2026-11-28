@@ -24,7 +24,9 @@ struct Settings {
     double nut_nu_amb = 0.; // Отношение физической турбулентной вязкости к молекулярной в набегающем потоке.
     double prandtl = .9;    // Турбулентное число Прандтля в уравнении полной энергии.
 };
-constexpr double cv1 = 7.1, sigma = 2. / 3., cb1 = .1355, cb2 = .622, kappa = .41;
+constexpr double cv1 = 7.1, sigma = 2. / 3., cb1 = .1335, cb2 = .622, kappa = .41;
+// Коэффициент разрушения по таблице приложения А диссертации Дубеня.
+constexpr double cw1=cb1/(kappa*kappa)+(1.+cb2)/sigma;
 // Связь теплового коэффициента AES с геометрическим коэффициентом уравнения SA.
 inline double diffusion_scale(double gamma,double prandtl) {
     return (gamma-1.)*prandtl/(gamma*sigma);
@@ -87,31 +89,49 @@ AERO_HOST_DEVICE inline double wall_function(double g) {
     return amplitude * (y * small_inverse_sixth_root(error));
 }
 
-// Производство и разрушение рабочей вязкости. Возвращаем коэффициент при nu_tilde.
-// На самой стенке закрепляем nu_tilde=0 до вызова этой функции. Если стенок нет, inv_d=0.
-AERO_HOST_DEVICE inline double source_rate_from_chi(double w, double chi, double damp,
-                                                    double rotation, double inv_d) {
-    const double ft2 = 1.2 * ::exp(-.5 * chi * chi);
-    // При отсутствии стенок члены с обратным расстоянием точно равны нулю.
-    if (inv_d == 0.)
-        return cb1 * (1. - ft2) * rotation;
-    const double fv2 = 1. - chi * reciprocal(1. + chi * damp);
-    const double scale = (w * inv_d) * inv_d / (kappa * kappa);
-    // Нижняя граница 0.3*Omega стабилизирует модифицированный модуль завихренности.
-    const double lower = .3 * rotation, modified = rotation + scale * fv2;
-    const double shear = modified > lower ? modified : lower;
-    const double ratio = shear > 0. ? scale / shear : (scale > 0. ? 10. : 0.);
-    const double r = ratio < 10. ? ratio : 10.;
-    const double r2 = r * r, g = .7 * r + .3 * r2 * r2 * r2;
-    const double fw = wall_function(g);
-    const double cw1 = cb1 / (kappa * kappa) + (1. + cb2) / sigma;
-    return cb1 * (1. - ft2) * shear - (cw1 * fw * kappa * kappa - cb1 * ft2) * scale;
+// Норма вращения с поправкой Дубеня (А.4). В матрице лежат интегралы
+// производных по узловой ячейке; деление на объём выполняем один раз в конце.
+template<unsigned dim>
+AERO_HOST_DEVICE inline double production_frequency(const VelocityGradient& grad,double inverse_volume) {
+    double strain2=0., rotation2=0.;
+    for (unsigned i=0;i<dim;++i) {
+        strain2+=2.*grad(i,i)*grad(i,i);
+        for (unsigned j=0;j<i;++j) {
+            const double sum=grad(i,j)+grad(j,i), difference=grad(i,j)-grad(j,i);
+            strain2+=sum*sum;
+            rotation2+=difference*difference;
+        }
+    }
+    const double rotation=::sqrt(rotation2);
+    return inverse_volume*(strain2<rotation2 ? 2.*::sqrt(strain2)-rotation : rotation);
 }
 
-// Вычисляет локальные источники рождения и разрушения рабочей вязкости SA.
-AERO_HOST_DEVICE inline double source_rate(double w, double nu, double rotation, double inv_d) {
+// Вычисляет fw по отношению r из (А.5), в том числе при отрицательной частоте.
+// При огромном |r| вклад 64 в знаменателе fw уже меньше шага double.
+AERO_HOST_DEVICE inline double source_wall_function(double scale,double shear) {
+    if (scale==0.) return 0.;
+    if (::fabs(shear)<=1.e-6*scale) return wall_function(HUGE_VAL);
+    const double r=scale/shear, r2=r*r;
+    return wall_function(.7*r+.3*r2*r2*r2);
+}
+
+// Единый коэффициент при рабочей вязкости для остатка и линеаризации.
+// В RANS используется расстояние до стенки, в DDES — защищённая длина DDES.
+AERO_HOST_DEVICE inline double source_rate_from_chi(double w,double nu,double chi,double damp,
+                                                    double frequency,double inverse,const DdesPoint* point) {
+    if (inverse==0. && !point) return cb1*frequency;
+    const double fv2=1.-chi*reciprocal(1.+chi*damp);
+    if (point) inverse=point->inverse_length(inverse,nu+w*damp,kappa);
+    if (inverse<0.) return 0.;
+    const double scale=(w*inverse)*inverse/(kappa*kappa);
+    const double shear=frequency+fv2*scale;
+    return cb1*shear-cw1*kappa*kappa*source_wall_function(scale,shear)*scale;
+}
+
+// Коэффициент источника SA при заданной частоте производства и расстоянии до стенки.
+AERO_HOST_DEVICE inline double source_rate(double w,double nu,double frequency,double inverse) {
     const double chi=w/nu;
-    return source_rate_from_chi(w,chi,inv_d==0. ? 0. : fv1(chi),rotation,inv_d);
+    return source_rate_from_chi(w,nu,chi,fv1(chi),frequency,inverse,nullptr);
 }
 
 // Две обычные поправки с приблизительно постоянным отношением q дают
@@ -140,24 +160,6 @@ struct AxisFace {
     std::uint32_t side_axis, neighbour;
     // Мера осевой площадки.
     double area;
-    // n × Δu даёт только две компоненты ротора. Градиент рабочей вязкости
-    // на этой площадке имеет только компоненту вдоль нормали.
-    template<bool with_curl>
-    AERO_HOST_DEVICE void add_derivatives(double jump,const double* velocity,double* gradient,double* curl) const {
-        switch (side_axis%4) {
-        case 0:
-            gradient[0]+=area*jump;
-            if (with_curl) { curl[1]-=area*velocity[2]; curl[2]+=area*velocity[1]; }
-            break;
-        case 1:
-            gradient[1]+=area*jump;
-            if (with_curl) { curl[0]+=area*velocity[2]; curl[2]-=area*velocity[0]; }
-            break;
-        default:
-            gradient[2]+=area*jump;
-            if (with_curl) { curl[0]-=area*velocity[1]; curl[1]+=area*velocity[0]; }
-        }
-    }
 };
 // На GPU номера и компоненты вектора площади храним отдельными столбцами.
 // При чтении одного соседа 32 исполнителя обращаются к смежным адресам.
@@ -227,7 +229,7 @@ struct Diffusion {
     ScalarContribution* vertex_contributions;
     const DiffusionCell* cell_rows; // На CPU вклады одной строки лежат подряд.
     const DiffusionTriple* triples; // Заполнено только при точном соответствии структуры строк.
-    double *molecular_mean, *element_mean; // Среднее (nu + nu_tilde) по вершинам текущего элемента.
+    double *molecular_mean, *element_mean; // Среднее (mu + rho*nu_tilde) по вершинам текущего элемента.
     bool short_blocks; // Ни у одного элемента нет более четырёх вершин.
 };
 // Массивы на выбранном исполнителе. old и previous содержат два принятых временных слоя.
@@ -270,7 +272,7 @@ struct View {
     }; // Молекулярная кинематическая и турбулентная динамическая вязкости.
     // Рабочие коэффициенты материала в узлах.
     Material *nodal_material;
-    double *rotation; // Модуль ротора по последнему полю газа, общий для внутренних итераций BDF.
+    double *frequency; // Частота производства с поправкой на вращение по последнему полю газа, общий для внутренних итераций BDF.
     // Активирует вычисление переноса SA.
     bool active;
     // Фоновая рабочая вязкость и отношение чисел Прандтля.

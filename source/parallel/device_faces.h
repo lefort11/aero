@@ -99,6 +99,7 @@ void remaining_group(const Space& exec, FaceBatch batch, const FaceBatch* stored
 }
 
 // Выбираем обход один раз на весь пакет. Внутри площадки остаются только формулы выбранного решателя.
+#if !defined(AERO_BUILD_DEVICE_WORK) || defined(AERO_INSTANTIATE_OTHER_FACES)
 template <bool roe_2d, bool nodal_only = false, unsigned linear_width = 0, unsigned lf_dim = 0, bool ebr_flux = false,
           unsigned pure_weno = 0, class Space>
 void other_faces(const Space& exec, FaceBatch batch, Index* bad) {
@@ -126,6 +127,11 @@ void other_faces(const Space& exec, FaceBatch batch, Index* bad) {
             Kokkos::atomic_fetch_min(bad, face);
     });
 }
+#else
+template <bool roe_2d, bool nodal_only = false, unsigned linear_width = 0, unsigned lf_dim = 0, bool ebr_flux = false,
+          unsigned pure_weno = 0, class Space>
+void other_faces(const Space& exec, FaceBatch batch, Index* bad);
+#endif
 
 // Условия отбора рёбер и геометрия пакетов общие с характеристической реконструкцией.
 // На границах и при нехватке точек остаётся обычная формула именно выбранной схемы.
@@ -168,12 +174,18 @@ struct CartesianFluxLaunch {
     }
 };
 // Вычисляет пакет потоков в декартовом базисе компонент импульса.
+#if !defined(AERO_BUILD_DEVICE_WORK) || defined(AERO_INSTANTIATE_CARTESIAN)
 template<bool physical, class Space>
 void cartesian_fluxes(const Space& exec, const FaceBatch& batch, Index* bad, const FaceBatch* stored) {
     dispatch_packed_reconstruction<5>(batch.geometry,CartesianFluxLaunch<physical,Space>{exec,batch,bad,stored});
 }
+#else
+template<bool physical, class Space>
+void cartesian_fluxes(const Space& exec, const FaceBatch& batch, Index* bad, const FaceBatch* stored);
+#endif
 
 // Полные шаблоны WENO и MP уложены по 32 ребра. Выбираем ядро один раз на пакет.
+#if !defined(AERO_BUILD_DEVICE_WORK) || defined(AERO_INSTANTIATE_PACKED)
 template<class Space>
 void compute_packed_fluxes(const Space& exec, FaceBatch batch, Index* bad, const FaceBatch* device_faces) {
     const auto& packed = batch.geometry.packed;
@@ -194,6 +206,10 @@ void compute_packed_fluxes(const Space& exec, FaceBatch batch, Index* bad, const
     remaining_group<RemainingFace::Nodal>(exec, batch, device_faces, packed.sparse_edges, packed.nodal_edges, bad);
     remaining_group<RemainingFace::Boundary>(exec, batch, device_faces, boundary, packed.count - boundary, bad);
 }
+#else
+template<class Space>
+void compute_packed_fluxes(const Space& exec, FaceBatch batch, Index* bad, const FaceBatch* device_faces);
+#endif
 
 // В консервативных и характеристических переменных EBR суммирует только U.
 // В потоковых переменных те же веса применяются также к F(U). Задаём состав
@@ -214,7 +230,19 @@ void compute_linear_fluxes(const Space& exec, FaceBatch batch, Index* bad) {
         if (!batch.compute_linear(face)) Kokkos::atomic_fetch_min(bad,face);
     });
 }
+// Выбираем ограничитель на весь пакет, чтобы временные массивы других схем
+// не занимали регистры вычислителя внутри основного обхода.
+template<FullMpMode mode,class Space>
+void volume_mp_edges(const Space& exec,const FaceBatch& batch,Index* bad) {
+    for_indices(exec,"Aero: volume MP edges",batch.geometry.edges,KOKKOS_LAMBDA(Index f) {
+        if (!full_volume_mp(batch.geometry,f)) return;
+        if (volume_mp_flux<mode>(batch.geometry,f,batch.state,batch.flux[f])) batch.save_speed(f);
+        else Kokkos::atomic_fetch_min(bad,f);
+    });
+}
+
 // Для первого порядка, EBR и сеток без упаковки используем обычный список площадок.
+#if !defined(AERO_BUILD_DEVICE_WORK) || defined(AERO_INSTANTIATE_UNPACKED)
 template<class Space>
 void compute_unpacked_fluxes(const Space& exec, FaceBatch batch, Index* bad) {
     // Как и на CPU, LF первого порядка получает состояния прямо из узлов.
@@ -231,7 +259,19 @@ void compute_unpacked_fluxes(const Space& exec, FaceBatch batch, Index* bad) {
         other_faces<false, true>(exec, batch, bad);
     // В общем 3D-ядре иначе остаются все ветви MP и их массивы на каждом потоке.
     // Узловые стороны и понижение порядка по-прежнему обрабатываются теми же формулами.
-    else if (batch.geometry.stencil.weno_order && !batch.geometry.stencil.mp5.enabled &&
+    else if (batch.geometry.dim==3 && !batch.indices && batch.count==batch.geometry.faces &&
+             batch.geometry.options.solver==ResidualSolver::Roe &&
+             batch.geometry.options.variables==ResidualVariables::Characteristic && batch.geometry.stencil.weno_order &&
+             (batch.geometry.stencil.mp5.enabled || batch.geometry.stencil.mp5.weno) &&
+             (batch.geometry.options.mp6_hybrid>0. || (batch.geometry.stencil.shared_edge_slopes && !batch.geometry.stencil.mp5.weno))) {
+        // Полные строки не несут в регистрах временные массивы укороченных строк и граничных условий.
+        if (batch.geometry.options.mp6_hybrid==0.) volume_mp_edges<FullMpMode::Mp5>(exec,batch,bad);
+        else if (batch.geometry.stencil.mp5.weno) volume_mp_edges<FullMpMode::HybridMpweno>(exec,batch,bad);
+        else volume_mp_edges<FullMpMode::HybridMp5>(exec,batch,bad);
+        for_indices(exec,"Aero: remaining volume MP faces",batch.count,KOKKOS_LAMBDA(Index f) {
+            if (!full_volume_mp(batch.geometry,f) && !batch.compute_face(f)) Kokkos::atomic_fetch_min(bad,f);
+        });
+    } else if (batch.geometry.stencil.weno_order && !batch.geometry.stencil.mp5.enabled &&
              !batch.geometry.stencil.mp5.weno && batch.geometry.dim==3) {
         if (batch.geometry.stencil.short_slope_rows)
             other_faces<false,false,0,0,false,3>(exec,batch,bad);
@@ -250,6 +290,10 @@ void compute_unpacked_fluxes(const Space& exec, FaceBatch batch, Index* bad) {
     else
         other_faces<false>(exec, batch, bad);
 }
+#else
+template<class Space>
+void compute_unpacked_fluxes(const Space& exec, FaceBatch batch, Index* bad);
+#endif
 
 } // namespace face_kernels
 } // namespace device_work

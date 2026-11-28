@@ -15,10 +15,11 @@ $(gpu_host_objects): private gpu_driver = $(CXX)
 $(gpu_host_objects): private gpu_compile_flags = -I"$(CUDA_HOME)/include"
 $(gpu_host_objects): private gpu_host_pass =
 
-# В файлах зависимостей Clang пишет букву диска с двоеточием, которое
-# MSYS make принимает за разделитель правила. Здесь задаём заголовки явно.
-$(filter %/device_work.cpp.o %/device_cases.cpp.o,$(kokkos_device_objects)): $(wildcard source/turbulence/subgrid/*.h)
-$(kokkos_device_objects): $(gpu_config) $(gpu_overlay) $(wildcard source/*/*.h) tests/device_cases.h source/parallel/kokkos_gpu_mingw.mk
+# Преобразуем имена дисков Clang и GCC в пути MSYS для GNU Make.
+$(kokkos_device_objects): $(gpu_config) $(gpu_overlay) source/parallel/kokkos_gpu_mingw.mk | $(gpu_objdir)
 	$(call action,Compiling,$(gpu_unit))
-	PATH="$(CUDA_HOME)/bin:$$PATH" "$(gpu_driver)" $(gpu_flags) $(gpu_compile_flags) $(gpu_host_pass) -c "$(gpu_unit)" -o "$@.tmp"
+	PATH="$(CUDA_HOME)/bin:$$PATH" "$(gpu_driver)" $(gpu_flags) $(gpu_compile_flags) $(gpu_host_pass) -MMD -MP -MF "$(@:.o=.d).raw" -MT "$@" -c "$(gpu_unit)" -o "$@.tmp"
+	sed -E 's@([A-Za-z]):/@/\L\1\E/@g' "$(@:.o=.d).raw" > "$(@:.o=.d).tmp"
+	mv "$(@:.o=.d).tmp" "$(@:.o=.d)"
+	$(RM) "$(@:.o=.d).raw"
 	mv "$@.tmp" "$@"

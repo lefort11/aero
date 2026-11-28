@@ -422,6 +422,22 @@ void Aes::prepare(const MeshPartition& part, const PeriodicPartition* seam, cons
     bool parallel_cells = world.size == 1 && mesh.cell_count >= 8192;
 #ifdef AERO_HAS_TURBULENCE
     parallel_cells = parallel_cells && (!op_.computes_les() || op_.node_scale.active);
+    // Самостоятельный оператор AES может использовать поэлементный градиент.
+    // Статический Δmax в этом режиме всё равно строится на полном узловом шаблоне.
+    const bool standalone_max=!op_.node_scale.active && op_.c_des>0. &&
+        op_.les.scale==turbulence::Scale::Max && mesh.dimension==3;
+    if (standalone_max) {
+        turbulence::NodeScaleStorage storage;
+        turbulence::NodeScale geometry{};
+        storage.prepare(geometry,part,seam,frame,world,op_.les.scale,rows,true);
+        ddes_nodes_.resize(rows);
+        const auto& ids=seam ? seam->ids : part.nodes;
+        const auto& owners=seam ? seam->owners : part.node_owners;
+        for (MeshIndex n=0;n<ids.size();++n) if (owners[n]==world.rank) {
+            const auto row=locate(ids[n],owners[n]);
+            ddes_nodes_[row].grid_length=op_.c_des*geometry.edge_length[n];
+        }
+    }
     if (op_.node_scale.active && op_.c_des>0.) {
         ddes_nodes_.resize(rows);
         if (op_.fixed_ddes_length) for (MeshIndex n=0;n<rows;++n) {
@@ -548,11 +564,11 @@ void Aes::prepare(const MeshPartition& part, const PeriodicPartition* seam, cons
                     const auto& filter=filters_[filter_indices_[e]];
                     const double weight=filter.volume*cells_[e].inverse_count;
                     sum+=weight;
-                    if (op_.fixed_ddes_length)
+                    if (op_.fixed_ddes_length && !standalone_max)
                         squared_length+=weight*filter.length_squared(op_.les.scale,cells_[e].count,Coordinate{});
                 }
                 les_volumes_.push_back(sum);
-                if (op_.c_des>0.) {
+                if (op_.c_des>0. && !standalone_max) {
                     const double length=op_.fixed_ddes_length && sum>0. ? op_.c_des*std::sqrt(squared_length/sum) : 0.;
                     ddes_nodes_.push_back({length,0.});
                 }

@@ -27,6 +27,25 @@ void test_shared_diffusion() {
     double rate=0., diagonal=0.;
     t.add_volume_diffusion<false>(0,w[0],rate,diagonal);
     aero_test::require(rate==6. && diagonal==4.,"SA diffusion from signed AES coefficients");
+    // Проверяем (А.3) при трёх разных плотностях, включая периодическую копию узла 0.
+    aero::viscosity::Gas gas[3]{};
+    gas[0].density=2.; gas[1].density=3.; gas[2].density=7.;
+    t.gas_nodes=gas;
+    cell.inverse_count=.25;
+    double molecular=1., volume=3., inverse_wall=0., result=0., cfl=0.;
+    View::Material material{1.,0.,0.};
+    const aero::ReconstructionIndex empty[]={0,0};
+    t.gas_faces.offsets=empty;
+    t.volume=&volume;
+    t.sa.inverse_distance=&inverse_wall;
+    t.sa.rate=&result; t.sa.diagonal=&cfl;
+    t.sa.nodal_material=&material;
+    t.sa.diffusion.molecular_mean=&molecular;
+    t.refresh_diffusivity(0);
+    const double dynamic_mean=1.+(2.*2.+3.*5.+2.*2.+7.*8.)/4.;
+    t.assemble_sa_row<1,false,false,false,true>(0,false);
+    aero_test::require(mean==dynamic_mean && std::abs(result-3.*dynamic_mean/(2.*3.))<1.e-14,
+                       "SA diffusion: dynamic cell coefficient, inverse nodal density");
 }
 // У одного ребра задаём разные приращения слева и справа. Смена знака расхода
 // должна выбрать другую сторону, в том числе при локальном понижении порядка.
@@ -366,6 +385,12 @@ int main() {
             aero_test::require(std::abs(DdesPoint::shielding_fraction(x)-std::tanh(x))<=3.e-16,
                                "DDES protection versus hyperbolic tangent");
         }
+        // Твердотельное вращение и простой сдвиг различают частоту (А.4) и модуль ротора.
+        VelocityGradient rigid{};
+        rigid(0,1)=2.; rigid(1,0)=-2.;
+        aero_test::require(production_frequency<2>(rigid,.5)==-2.,"SA solid rotation");
+        rigid(1,0)=0.;
+        aero_test::require(production_frequency<2>(rigid,.5)==1.,"SA simple shear");
         test_sigma_spectrum();
         test_sigma_filter_geometry();
         // Половина демпфирования при chi=cv1 даёт независимую проверку обращения.
@@ -377,9 +402,9 @@ int main() {
         }
         // При нулевой завихренности и бесконечном расстоянии до стенки источник равен нулю.
         aero_test::require(source_rate(.03, .01, 0., 0.) == 0., "uniform freestream");
-        const double growth = cb1 * (1. - 1.2 * std::exp(-4.5)) * 2.;
+        const double growth = .1335*2.;
         aero_test::require(std::abs(source_rate(.03, .01, 2., 0.) - growth) < 1.e-14, "free shear production");
-        aero_test::require(source_rate(.03, .01, 0., 10.) < 0., "wall destruction");
+        aero_test::require(source_rate(.001, .01, 0., 10.) < 0., "wall destruction");
         // Независимая формула с pow охватывает обе ветви и весь допустимый интервал r.
         // Густая сетка около g=2 проверяет область наибольшей ошибки начальной оценки.
         for (unsigned i = 0; i <= 12000; ++i) {

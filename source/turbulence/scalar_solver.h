@@ -166,9 +166,9 @@ public:
         };
         double measured=norm;
         const auto evaluate=[&]{measured=refresh();};
+        const auto kind = spatial ? implicit::PredictorKind::Spatial : implicit::PredictorKind::Temporal;
         return implicit::predict_initial_field(norm,reference,settings,change,[] {},[&]{return measured;},
-            evaluate,[&]{evaluate();return std::isfinite(measured);},true,use_history,false,{},false,
-            spatial && local ? 1u : 24u);
+            evaluate,[&]{evaluate();return std::isfinite(measured);},true,use_history,false,{},kind);
     }
     // Решает линеаризованное уравнение с газовыми настройками линейного решателя.
     implicit::LinearResult correct(const implicit::NewtonSettings& settings,double residual,bool filtered,bool shifted) {

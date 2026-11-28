@@ -9,6 +9,10 @@ namespace aero { namespace implicit {
 // для матрицы газа и для скаляра. Возвращает параметры последнего прохода.
 inline CsgsSweep ordered_sweep(CsgsSweep sweep,const std::vector<MeshIndex>& offsets,int device,
         const Partition& partition,double* forward,const double* rhs,double* output) {
+#ifndef AERO_WITH_KOKKOS_GPU
+    // В сборке для CPU все строки выполняет хост.
+    (void)device;
+#endif
     sweep.rhs = rhs;
     sweep.middle_rhs = output; // В прямом проходе выход ещё свободен для b−L*y.
 

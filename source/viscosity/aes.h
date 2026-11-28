@@ -46,7 +46,7 @@ public:
         grid.graph=graph;
         grid.edges=edges;
         op_.exchange_node_tilt=world.size>1;
-        node_scale_storage_.prepare(grid,part,seam,frame,world,op_.les.scale,rows);
+        node_scale_storage_.prepare(grid,part,seam,frame,world,op_.les.scale,rows,op_.c_des>0.);
     }
     // Готовит граничные и внутренние площадки конвективного переноса SA.
     template<class Grid> void prepare_sa_faces(const Grid& grid,bool host) {

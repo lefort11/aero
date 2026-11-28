@@ -9,6 +9,12 @@
 #include <new>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#if defined(_WIN32) && defined(KOKKOS_ENABLE_CUDA) && !defined(__CUDA_ARCH__)
+// DXGI опрашивается только хостовой частью исполнителя CUDA.
+#define AERO_QUERY_WDDM_MEMORY
+#include <dxgi1_4.h>
+#endif
 
 namespace aero {
 namespace gpu {
@@ -96,9 +102,51 @@ Status select(int device) { return platform(native::set_device(device)); }
 Status bus_id(char* text, int capacity, int device) {
     return platform(native::pci_bus_id(text, capacity, device));
 }
-// Запрашивает свободный и полный объём памяти текущей карты.
+#ifdef AERO_QUERY_WDDM_MEMORY
+// Уточняет объём именно локальной видеопамяти для текущего процесса WDDM.
+// LUID и маска узлов принадлежат выбранной карте CUDA, порядок адаптеров DXGI
+// может отличаться. При отсутствии DXGI или в режиме TCC действует оценка CUDA.
+static std::size_t local_video_memory(const native::Properties& card, std::size_t available) {
+    if (card.tccDriver || !card.luidDeviceNodeMask) return available;
+    IDXGIFactory4* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return available;
+    LUID id{};
+    static_assert(sizeof(id) == sizeof(card.luid), "CUDA and DXGI LUID sizes differ");
+    std::memcpy(&id, card.luid, sizeof(id));
+    IDXGIAdapter3* adapter = nullptr;
+    const HRESULT found = factory->EnumAdapterByLuid(id, IID_PPV_ARGS(&adapter));
+    factory->Release();
+    if (FAILED(found)) return available;
+    // На связке адаптеров учитываем остаток бюджета каждого указанного узла.
+    unsigned mask = card.luidDeviceNodeMask;
+    for (UINT node = 0; mask; mask >>= 1, ++node) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO memory{};
+        if ((mask & 1u) && SUCCEEDED(adapter->QueryVideoMemoryInfo(node, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memory))) {
+            const auto remaining = memory.Budget > memory.CurrentUsage ? memory.Budget - memory.CurrentUsage : 0;
+            if (remaining < available) available = static_cast<std::size_t>(remaining);
+        }
+    }
+    adapter->Release();
+    return available;
+}
+#endif
+
+// Запрашивает память активного устройства у CUDA/HIP и учитывает ограничения
+// локального сегмента ОС там, где они доступны. Запас затем задаёт общий планировщик.
 Status memory_info(std::size_t* available, std::size_t* total) {
-    return platform(native::memory_info(available, total));
+    const Status status = platform(native::memory_info(available, total));
+#ifdef AERO_QUERY_WDDM_MEMORY
+    if (status == Status::Success && available) {
+        int device = 0;
+        native::Properties card{};
+        const auto selected = platform(native::get_device(&device));
+        if (selected != Status::Success) return selected;
+        const auto properties = platform(native::properties(&card, device));
+        if (properties != Status::Success) return properties;
+        *available = local_video_memory(card, *available);
+    }
+#endif
+    return status;
 }
 // Создаёт поток устройства с заданным режимом синхронизации.
 Status create_stream(Stream* stream, bool nonblocking) {

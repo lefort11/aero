@@ -10,15 +10,14 @@ struct LocalSource {
     const View& sa; // Коэффициенты SA и, при наличии, параметры DDES.
     MeshIndex node; // Локальный номер узла.
     double nu;      // Молекулярная кинематическая вязкость в этом узле.
-    double rotation; // Модуль ротора текущего, фиксированного поля скорости.
+    double frequency; // Частота производства SA при фиксированном поле скорости.
 
     // Ограничение длины DDES зависит от турбулентной вязкости и входит в производную.
     AERO_HOST_DEVICE double value(double w) const {
         double inverse=sa.inverse_distance[node];
         const double chi=w/nu;
         const double damp=(inverse!=0. || sa.ddes) ? fv1(chi) : 0.;
-        if (sa.ddes) inverse=sa.ddes[node].inverse_length(inverse,nu+w*damp,kappa);
-        return inverse<0. ? 0. : w*source_rate_from_chi(w,chi,damp,rotation,inverse);
+        return w*source_rate_from_chi(w,nu,chi,damp,frequency,inverse,sa.ddes ? sa.ddes+node : nullptr);
     }
     // Симметричная разность внутри области w>=0 и односторонняя вблизи её границы.
     AERO_HOST_DEVICE double derivative(double w) const {
@@ -96,17 +95,20 @@ struct SaJacobianRow {
                 const auto n=cell.node[j];
                 const double g=diffusion_weight(t.shared_geometry,cell,local,j,t.heat_to_diffusion);
                 if (g==0.) continue;
-                const double coefficient=h*inv_volume*mean*g;
+                const double coefficient=h*inv_volume*inv_density*mean*g;
                 diagonal+=coefficient;
                 row.add(n,-coefficient);
                 if (!simplified) jump+=g*(sa.w[n]-w);
             }
             if (!simplified) {
-                const double change=-h*inv_volume*jump*cell.inverse_count;
-                for (unsigned j=0;j<cell.count;++j) row.add(cell.node[j],change);
+                const double change=-h*inv_volume*inv_density*jump*cell.inverse_count;
+                for (unsigned j=0;j<cell.count;++j) {
+                    const auto n=cell.node[j];
+                    row.add(n,change*t.gas_nodes[n].density);
+                }
             }
         }
-        const LocalSource source{sa,i,sa.nodal_material[i].nu,sa.rotation[i]};
+        const LocalSource source{sa,i,sa.nodal_material[i].nu,sa.frequency[i]};
         row.add(i,diagonal-h*source.derivative(w));
     }
 };

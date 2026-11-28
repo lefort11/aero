@@ -154,10 +154,8 @@ void query_gpu_memory(GpuMemoryFit& fit, const std::vector<double>& limits, cons
     std::size_t available = 0, total = 0;
     gpu_check(aero::gpu::memory_info(&available, &total));
     fit.free_bytes = available;
-    fit.budget = available - available / 20;
-    // После точного подсчёта CSR и рабочих массивов оставляем запас для драйвера.
-    constexpr std::size_t compact_headroom = 128u * 1024u * 1024u;
-    fit.compact_budget = available - std::min(available / 20, compact_headroom);
+    // До построения раздела известен только базовый запас устройства.
+    fit.budget = GpuMemoryFit::layout_budget(fit.free_bytes, 0);
     if (!limits.empty()) {
         if (limits.size() != 1 && limits.size() != static_cast<std::size_t>(world.size))
             throw std::invalid_argument("mpi_gpu_memory_mib: expected one value or one limit per MPI rank");
@@ -165,8 +163,6 @@ void query_gpu_memory(GpuMemoryFit& fit, const std::vector<double>& limits, cons
             static_cast<long double>(limits[limits.size() == 1 ? 0 : world.rank]) * 1048576;
         if (bytes < fit.budget)
             fit.budget = static_cast<MeshIndex>(bytes);
-        if (bytes < fit.compact_budget)
-            fit.compact_budget = static_cast<MeshIndex>(bytes);
     }
 }
 // Освобождает принадлежащие объекту ресурсы при завершении его времени жизни.

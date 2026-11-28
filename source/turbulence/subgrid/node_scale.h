@@ -1,10 +1,22 @@
 #pragma once
 #include "../face_geometry.h"
+#include <algorithm>
+#include "../../mesh/mesh.h"
 #include <cfloat>
 #include <cstring>
 
 namespace aero {
 namespace turbulence {
+// Максимум четырёх высот тетраэдра равен 3V / min(A), где A — площадь грани.
+// Векторы рёбер отсчитываются от общей вершины; результат не зависит от её номера.
+inline double tetrahedron_max_height(const Coordinate& a,const Coordinate& b,const Coordinate& c) {
+    const auto bc=cross3(b,c);
+    const double smallest=std::min(std::min(coordinate_length(cross3(a,b)),coordinate_length(cross3(a,c))),
+                                  std::min(coordinate_length(bc),coordinate_length(cross3(b-a,c-a))));
+    if (!(smallest>0.)) throw MeshError("DDES: tetrahedron has a zero-area face");
+    return std::abs(dot3(a,bc))/smallest;
+}
+
 // Четыре самые длинные пары центров и верхняя граница для остальных пар.
 struct NodeDiameter {
     float remaining=-1.f; // Верхняя оценка квадрата длины пятой пары, отрицательна без оценки.
@@ -62,7 +74,7 @@ struct NodeScale {
     GasFaces graph{}; // Общий с газом ориентированный граф площадок.
     MeshIndex edges=0; // Число внутренних площадок в начале таблицы.
     const double* volume=nullptr; // Объёмы контрольных ячеек в нумерации решателя.
-    const double* edge_length=nullptr; // Выбранный экстремум длин исходных рёбер узла.
+    const double* edge_length=nullptr; // Статический масштаб узла по рёбрам или высотам тетраэдров.
     const Coordinate* centers=nullptr; // Центры элементов и граней в базисе решателя.
     const NodeDiameter* bounds=nullptr; // Оценки диаметра только для поперечных масштабов.
     DirectionRange* directions=nullptr; // Для каждой строки пишет только её собственный исполнитель.

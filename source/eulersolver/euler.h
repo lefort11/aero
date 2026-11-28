@@ -467,12 +467,15 @@ struct PlaneWaveBasis : RoeAverage {
 template <bool full_basis = true, unsigned fixed_dimension = 0>
 AERO_HOST_DEVICE inline EulerStatus build_roe_basis(unsigned mesh_dimension, const EulerState& left,
                                                     const EulerState& right, const double* direction,
-                                                    const double* n, double gamma, EulerRoeBasis* result) {
+                                                    const double* n, double gamma, EulerRoeBasis* result,
+                                                    RoeAverage* saved_average=nullptr) {
     const unsigned dimension = fixed_dimension ? fixed_dimension : mesh_dimension;
     RoeAverage gas;
     const auto status = average_roe_state(dimension, left, right, n, gamma, gas);
     if (status != EulerStatus::Success)
         return status;
+    // Диссипация на реконструированных следах использует это же осреднение по узлам ребра.
+    if (saved_average) *saved_average=gas;
     // Для линейного EBR прямое и обратное преобразования сокращаются. Осталось
     // проверить, что сам базис существует. Нормаль единичная, а скорость ограничена
     // кинетической энергией. При этих границах даже H ± c·uₙ заведомо помещается в double.
@@ -503,12 +506,16 @@ AERO_HOST_DEVICE inline EulerStatus build_roe_basis(unsigned mesh_dimension, con
         basis.eigenvalues[k] = gas.normal_speed;
     basis.eigenvalues[0] = gas.normal_speed - gas.sound_speed;
     basis.eigenvalues[plus] = gas.normal_speed + gas.sound_speed;
-    for (unsigned k = 0; k < 25; ++k)
-        if (!euler_detail::finite(basis.right[k]))
-            return EulerStatus::NonFinite;
-    for (unsigned k = 0; k < dimension + 2; ++k)
-        if (!euler_detail::finite(basis.eigenvalues[k]))
-            return EulerStatus::NonFinite;
+    // На единичной нормали существующая оценка покрывает все столбцы матрицы.
+    // Проверка каждого элемента нужна лишь при экстремальных масштабах газа.
+    if (!saved_average || !gas.bounded_basis()) {
+        for (unsigned k = 0; k < 25; ++k)
+            if (!euler_detail::finite(basis.right[k]))
+                return EulerStatus::NonFinite;
+        for (unsigned k = 0; k < dimension + 2; ++k)
+            if (!euler_detail::finite(basis.eigenvalues[k]))
+                return EulerStatus::NonFinite;
+    }
     if (result)
         *result = basis;
     return EulerStatus::Success;

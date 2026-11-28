@@ -200,7 +200,7 @@ struct Storage {
         v.backup = data + 2 * n;
         v.rate = data + 3 * n;
         v.diagonal = data + 4 * n;
-        v.rotation = implicit_work ? data + 5 * n : nullptr;
+        v.frequency = implicit_work ? data + 5 * n : nullptr;
         if (implicit_work) v.plain_update=data+6*n;
     }
     // В явном шаге ротор сразу входит в источник SA. Сохранённый ротор и

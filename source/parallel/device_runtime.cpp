@@ -1,5 +1,5 @@
 #define AERO_BUILD_DEVICE_WORK
-#include "device_work.h"
+#include "device_api.h"
 #include "device_execution.h"
 #include "device_platform.h"
 #include <cstdlib>

@@ -781,7 +781,8 @@ bool prepare_gpu_memory(PartitionOperator& op, const MeshPartition& part, const 
                   << ", caches " << format_gb(fit.cache_bytes)
                   << "), implicit workspace " << format_gb(fit.implicit_bytes)
                   << ", multigrid " << format_gb(fit.coarse_bytes)
-                  << ", total " << format_gb(fit.required) << ", budget " << format_gb(fit.budget) << std::endl;
+                  << ", total " << format_gb(fit.required) << ", budget " << format_gb(fit.budget)
+                  << ", available before reserve " << format_gb(fit.free_bytes) << std::endl;
         if (fit.failed) {
             throw std::runtime_error("Insufficient GPU memory for the mesh: arrays "
                 + format_gb(fit.layout_bytes) + ", estimated total "

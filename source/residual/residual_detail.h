@@ -186,8 +186,9 @@ struct Reader {
     const double* normal;        // Единичная нормаль этого базиса.
     ResidualVariables variables; // Величины, к которым применяются веса шаблона.
     // Переводит уже собранный наклон консервативных переменных в амплитуды волн на ребре.
+    template<unsigned dimension=0>
     AERO_HOST_DEVICE EulerStatus project(const double* u, double* q) const {
-        return euler_detail::project_characteristic(basis, normal, g.options.gamma,
+        return euler_detail::project_characteristic<dimension>(basis, normal, g.options.gamma,
                                                     basis.kinetic_energy(), u, q);
     }
     // Физический поток в узле проецируем на нормаль текущего ребра.
@@ -229,13 +230,15 @@ struct LinearReader {
     }
 };
 // Проецирует приращение состояния или потока в выбранный базис реконструкции.
+template<unsigned dimension=0>
 AERO_HOST_DEVICE inline bool project_slope(const Reader& r, bool characteristic, double* slope) {
-    return !characteristic || r.project(slope,slope) == EulerStatus::Success;
+    return !characteristic || r.project<dimension>(slope,slope) == EulerStatus::Success;
 }
 // Проецирует приращение состояния или потока в выбранный базис реконструкции.
+template<unsigned dimension=0>
 AERO_HOST_DEVICE inline bool project_slope(const LinearReader& r, bool characteristic, double* q) {
     const auto& gas = r.face.gas;
-    const unsigned d = r.g.dim;
+    const unsigned d = dimension ? dimension : r.g.dim;
     if (characteristic) {
         // Порядок совпадает с полными уравнениями: акустика, энтропия,
         // касательные компоненты и вторая акустическая характеристика.
@@ -254,7 +257,8 @@ AERO_HOST_DEVICE inline bool project_slope(const LinearReader& r, bool character
 // поэтому в режиме Flux по-прежнему вычисляем его отдельно в каждом узле до суммирования.
 // Для неполного плоского WENO тип переменных уже известен при выборе обхода.
 // В разреженной строке всё равно используем её собственные индексы и локальный порядок.
-template <unsigned linear_width = 0, bool characteristic_2d = false, unsigned fixed_width = 0, class FieldReader>
+template <unsigned linear_width = 0, bool characteristic_2d = false, unsigned fixed_width = 0,
+          unsigned projection_dim = 0, class FieldReader>
 KOKKOS_FORCEINLINE_FUNCTION bool transformed_row(const FieldReader& reader, Index owner, const double* own,
                                              StencilRow row, double* out, unsigned stride) {
     const Index count = row.count;
@@ -282,7 +286,8 @@ KOKKOS_FORCEINLINE_FUNCTION bool transformed_row(const FieldReader& reader, Inde
     double slope[5];
     if (!reconstruction_detail::sum_slope<characteristic_2d ? 4 : (fixed_width ? fixed_width : linear_width)>(width, count, values, weight, slope))
         return false;
-    if (!project_slope(reader, characteristic_2d || (!linear_width && reader.variables == ResidualVariables::Characteristic), slope))
+    if (!project_slope<projection_dim>(reader,
+            characteristic_2d || (!linear_width && reader.variables == ResidualVariables::Characteristic), slope))
         return false;
     for (unsigned c = 0; c < width; ++c)
         out[c * stride] = slope[c];
@@ -430,33 +435,38 @@ AERO_HOST_DEVICE inline bool cartesian_hybrid_increments(const FieldReader& read
 
 // На полном шаблоне нужны пять наклонов: центральный, два ближних и два дальних.
 // В характеристических переменных обе стороны пользуются одним базисом Роу.
-template <bool characteristic_2d, class FieldReader>
+// Один режим выбирается на весь пакет. CPU и GPU получают одну специализацию
+// реконструкции с известным числом компонент и одним набором временных полей.
+enum class FullMpMode { FromGeometry, Mp5, HybridMp5, HybridMpweno };
+// Читает пять наклонов полного шаблона и восстанавливает оба следа на ребре.
+template <bool characteristic_2d, unsigned characteristic_width=0, FullMpMode mode=FullMpMode::FromGeometry,class FieldReader>
 AERO_HOST_DEVICE inline bool full_mp_edge_traces(const FieldReader& reader, Index edge, EdgeTraces& traces) {
     const auto& st = reader.g.stencil;
-    const unsigned width = characteristic_2d ? 4 : reader.g.components();
+    const unsigned width = characteristic_width ? characteristic_width : (characteristic_2d ? 4 : reader.g.components());
     const Index row = 2*edge;
     FixedMatrix<double,2,5> own;
     FixedMatrix<double,5,5> slopes;
     for (unsigned side = 0; side < 2; ++side) {
         const Index node = side ? reader.surface.end : reader.surface.begin;
         const double* state = reader.field + node * width;
-        if (reader.variables == ResidualVariables::Flux) {
+        if (!characteristic_width && reader.variables == ResidualVariables::Flux) {
             if (reader.physical_flux(node, state, own.row(side)) != EulerStatus::Success) return false;
         } else {
             for (unsigned k = 0; k < width; ++k) own(side, k) = state[k];
         }
     }
-    if (characteristic_2d || reader.variables == ResidualVariables::Characteristic) {
+    if (characteristic_width || characteristic_2d || reader.variables == ResidualVariables::Characteristic) {
         // Проецируем каждую из пяти строк ровно один раз. Центральная и обе
         // ближние строки понадобятся и слева, и справа.
         for (unsigned k = 0; k < 5; ++k) {
             const unsigned offset = edge_slope_offset(k, 5);
             const unsigned side = offset / 4;
             const Index slope_row = 4*row + offset;
-            if (!transformed_row<0,characteristic_2d>(reader, st.owner(row+side), own.row(side), st.slope_row(slope_row), slopes.row(k), 1))
+            if (!transformed_row<0,characteristic_2d,characteristic_width,characteristic_width ? characteristic_width-2 : 0>(
+                    reader,st.owner(row+side),own.row(side),st.slope_row(slope_row),slopes.row(k),1))
                 return false;
         }
-        if (reader.g.options.mp6_hybrid == 0.) {
+        if (mode==FullMpMode::Mp5 || (mode==FullMpMode::FromGeometry && reader.g.options.mp6_hybrid==0.)) {
             // При нулевом весе сюда попадает чистая MP5. Сохраняем прежний
             // порядок аргументов и операций ограничителя отдельно для каждой стороны.
             for (unsigned c=0; c<width; ++c) {
@@ -465,15 +475,15 @@ AERO_HOST_DEVICE inline bool full_mp_edge_traces(const FieldReader& reader, Inde
                 traces.left[c]=mp5::increment(slopes(FarLeftSlope,c),left,center,right,st.mp5.alpha);
                 traces.right[c]=mp5::increment(slopes(FarRightSlope,c),right,center,left,st.mp5.alpha);
             }
-        } else if (st.mp5.weno)
+        } else if (mode==FullMpMode::HybridMpweno || (mode==FullMpMode::FromGeometry && st.mp5.weno))
             mp6::reconstruct<true>(slopes, width, st.mp5, reader.g.options.mp6_hybrid, traces.left, traces.right);
         else
             mp6::reconstruct<false>(slopes, width, st.mp5, reader.g.options.mp6_hybrid, traces.left, traces.right);
     } else if (!cartesian_hybrid_increments(reader, row, own, traces))
         return false;
-    const bool characteristic = reader.variables == ResidualVariables::Characteristic;
-    return add_increment<0>(reader,characteristic,own.row(0),traces.left,false,traces.left) &&
-           add_increment<0>(reader,characteristic,own.row(1),traces.right,true,traces.right);
+    const bool characteristic = characteristic_width || reader.variables == ResidualVariables::Characteristic;
+    return add_increment<characteristic_width>(reader,characteristic,own.row(0),traces.left,false,traces.left) &&
+           add_increment<characteristic_width>(reader,characteristic,own.row(1),traces.right,true,traces.right);
 }
 
 // Граница с узловыми следами уже обработана в integrated_edge_flux. Здесь обе стороны используют шаблон.
@@ -536,11 +546,9 @@ KOKKOS_FORCEINLINE_FUNCTION bool limit_trace(unsigned d, const ResidualOptions& 
                                          const EulerState* known_base = nullptr, EulerState* limited_gas = nullptr) {
     if (d < 1 || d > 3)
         return false;
-    // В плоском потоке состояний газ узла уже проверен и декодирован.
-    // Если реконструкция вернула ровно этот узел, ограничитель сохраняет его:
-    // повторное вычисление давления и звуковой скорости даёт те же значения.
-    if (d == 2 && known_base && limited_gas && !reconstructed_flux &&
-        trace[0] == node[0] && trace[1] == node[1] && trace[2] == node[2] && trace[3] == node[3]) {
+    // В плоской задаче при точном совпадении следа с узлом уже известны все его газовые параметры.
+    if (d==2 && known_base && limited_gas && !reconstructed_flux &&
+        trace[0]==node[0] && trace[1]==node[1] && trace[2]==node[2] && trace[3]==node[3]) {
         *limited_gas = *known_base;
         return true;
     }
@@ -633,7 +641,8 @@ KOKKOS_FORCEINLINE_FUNCTION bool solve_edge_flux(const Geometry& g, const Surfac
                                               const double* left, const double* right,
                                               const euler_detail::InterfaceGas& nodal_gas,
                                               const euler_detail::InterfaceGas& trace_gas, const EdgeTraces* physical,
-                                              EulerFluxResult& out, unsigned nodal_lf_dim = 0) {
+                                              EulerFluxResult& out, unsigned nodal_lf_dim = 0,
+                                              const euler_detail::RoeAverage* average=nullptr) {
     // Для LF первого порядка размерность выбирается перед обходом рёбер. Тогда
     // компилятор знает число компонент при проекции потока и при его интегрировании.
     const unsigned dim = fixed_roe_dim ? fixed_roe_dim : (nodal_lf_dim ? nodal_lf_dim : g.dim);
@@ -654,7 +663,7 @@ KOKKOS_FORCEINLINE_FUNCTION bool solve_edge_flux(const Geometry& g, const Surfac
     const euler_detail::FaceStates face = {dim, left, right, surface.area, g.options.gamma, g.options.upw_coeff};
     // Матрица Роу заморожена по узлам ребра. К ней прикладывается скачок ограниченных следов.
     const auto status = fixed_roe_dim || (!nodal_lf_dim && g.options.solver == ResidualSolver::Roe)
-        ? roe_detail::RoeFlux::combine<fixed_roe_dim>(face, nodal_gas, physical->left, physical->right, speed, &out,g.options.entropy_fix)
+        ? roe_detail::RoeFlux::combine<fixed_roe_dim>(face, nodal_gas, physical->left, physical->right, speed, &out,g.options.entropy_fix,average)
         : euler_detail::RusanovFlux::combine(face, trace_gas, physical->left, physical->right, speed, &out);
     return status == EulerStatus::Success && integrate_flux(dim + 2, surface.measure, out);
 }
@@ -702,11 +711,12 @@ KOKKOS_FORCEINLINE_FUNCTION bool use_first_order_side(unsigned dim, const double
 }
 
 // Ограничиваем след каждой стороны относительно своего узла. В тот же момент получаем газ для потока.
-template <bool roe_2d = false, bool states_only = false>
+template <bool roe_2d = false, bool states_only = false, unsigned roe_dim=roe_2d ? 2 : 0>
 KOKKOS_FORCEINLINE_FUNCTION bool finish_edge_flux(const Geometry& g, const Surface& surface, const double* begin,
                                               const double* end, const euler_detail::InterfaceGas& base,
-                                              EdgeTraces& state, EdgeTraces* physical, EulerFluxResult& out) {
-    const unsigned dim = roe_2d ? 2 : g.dim;
+                                              EdgeTraces& state, EdgeTraces* physical, EulerFluxResult& out,
+                                              const euler_detail::RoeAverage* average=nullptr) {
+    const unsigned dim = roe_dim ? roe_dim : g.dim;
     euler_detail::InterfaceGas gas;
     if (!copy_face_normal(dim, base.normal, gas.normal))
         return false;
@@ -726,14 +736,14 @@ KOKKOS_FORCEINLINE_FUNCTION bool finish_edge_flux(const Geometry& g, const Surfa
         !limit_trace(dim, g.options, end, state.right, surface.area, !states_only && physical ? physical->right : nullptr,
                      &base.right, &gas.right))
         return false;
-    return solve_edge_flux<roe_2d, states_only>(g, surface, state.left, state.right, base, gas, physical, out);
+    return solve_edge_flux<roe_2d, states_only, roe_dim>(g, surface, state.left, state.right, base, gas, physical, out,0,average);
 }
 
 // Решает, нужен ли базис Роу для реконструкции или только проверка допустимости газа.
 template <bool roe_2d, bool nodal_only>
 KOKKOS_FORCEINLINE_FUNCTION bool prepare_edge_basis(const Geometry& g, const Surface& surface,
                                                             const euler_detail::InterfaceGas& base,
-                                                            EulerRoeBasis& basis) {
+                                                            EulerRoeBasis& basis,euler_detail::RoeAverage* average=nullptr) {
     // При узловых следах поток Роу сам проверяет базис. Для характеристического LF проверяем его здесь.
     const bool reconstruct_states = !nodal_only && g.stencil.has_owners() && surface.use_nodal_traces != 1;
     const bool project_waves = reconstruct_states && g.stencil.weno_order;
@@ -743,7 +753,7 @@ KOKKOS_FORCEINLINE_FUNCTION bool prepare_edge_basis(const Geometry& g, const Sur
     // Для линейной EBR достаточно проверить средний газ. Матрицы нужны только
     // при проекции наклонов WENO и MP в характеристики.
     return euler_detail::build_roe_basis<true, roe_2d ? 2 : 0>(g.dim, base.left, base.right, surface.area, base.normal,
-                                      g.options.gamma, project_waves ? &basis : nullptr) == EulerStatus::Success;
+                                      g.options.gamma, project_waves ? &basis : nullptr,average) == EulerStatus::Success;
 }
 
 // Для EBR одинаковая линейная строка применяется к U и F(U). Номера узлов
@@ -869,6 +879,30 @@ KOKKOS_FORCEINLINE_FUNCTION bool integrated_edge_flux(const Geometry& g, Index e
     if (!reconstruct_pair<linear_width,characteristic_2d,ebr_flux,pure_weno>(g,edge,reader,state,reconstructed_flux,physical_flux))
         return false;
     return finish_edge_flux<roe_2d>(g, surface, begin, end, base, state, physical_flux, out);
+}
+
+// Полная объёмная строка MP использует пять компонент одного базиса Роу.
+// Для коротких строк, масок стабилизации и физических границ остаётся общий обход.
+AERO_HOST_DEVICE inline bool full_volume_mp(const Geometry& g,Index edge) {
+    return edge<g.edges && !g.surfaces[edge].use_nodal_traces &&
+           g.stencil.weno_order[2*edge]==5 && g.stencil.weno_order[2*edge+1]==5;
+}
+
+// Обе стороны ребра используют тот же ограничитель и тот же поток, что и обычная реконструкция.
+template<FullMpMode mode>
+AERO_HOST_DEVICE inline bool volume_mp_flux(const Geometry& g,Index edge,const double* field,EulerFluxResult& out) {
+    const auto surface=g.surfaces[edge];
+    const auto* left=field+5*surface.begin;
+    const auto* right=field+5*surface.end;
+    euler_detail::InterfaceGas base;
+    EulerRoeBasis basis{};
+    euler_detail::RoeAverage average;
+    if (!edge_gas<false,3>(g,edge,surface,left,right,base) ||
+        euler_detail::build_roe_basis<true,3>(3,base.left,base.right,surface.area,base.normal,g.options.gamma,&basis,&average)!=EulerStatus::Success) return false;
+    const Reader reader{g,field,surface,basis,base.normal,ResidualVariables::Characteristic};
+    EdgeTraces traces;
+    return full_mp_edge_traces<false,5,mode>(reader,edge,traces) &&
+           finish_edge_flux<false,true,3>(g,surface,left,right,base,traces,nullptr,out,&average);
 }
 
 // У внешней площадки один узел. Граничное условие сразу возвращает поток через всю площадку наружу.

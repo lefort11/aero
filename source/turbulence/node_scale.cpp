@@ -17,11 +17,35 @@ Coordinate project(const Coordinate& point,const ResidualFrame& frame,unsigned d
     }
     return result;
 }
+// На смешанной сетке тетраэдр даёт один кандидат всем четырём узлам.
+// Остальные объёмные элементы дают каждому узлу длины его собственных рёбер.
+template<class Visit>
+void visit_volume_maxima(const MeshView& mesh,const MeshPartition& part,const Processes& world,Visit visit) {
+    for (MeshIndex c=0;c<mesh.cell_count;++c) {
+        const auto nodes=mesh.cell_nodes(c);
+        // Это тот же владелец элемента, что и при сборке геометрии AES.
+        if (world.size>1 && part.node_owners[nodes[0]]!=world.rank) continue;
+        if (nodes.size==4) {
+            const auto origin=mesh.coordinate(nodes[0]);
+            const double height=tetrahedron_max_height(mesh.coordinate(nodes[1])-origin,
+                mesh.coordinate(nodes[2])-origin,mesh.coordinate(nodes[3])-origin);
+            for (auto node:nodes) visit(node,c,Coordinate{},Coordinate{},height);
+        } else {
+            for (auto edge:mesh.cell_edges(c)) {
+                const auto a=mesh.edge_begin[edge], b=mesh.edge_end[edge];
+                const double length=coordinate_length(mesh.coordinate(a)-mesh.coordinate(b));
+                visit(a,edge,Coordinate{},Coordinate{},length);
+                visit(b,edge,Coordinate{},Coordinate{},length);
+            }
+        }
+    }
+}
+
 // Одна физическая сущность посещается один раз для каждой примыкающей вершины.
 // Центр строим относительно первой вершины, чтобы сохранить точность на сдвинутой сетке.
 template<class Visit>
 void visit_geometry(const MeshPartition& part,const ResidualFrame& frame,const Processes& world,
-                    bool directional,Visit visit) {
+                    bool directional,bool tetra_max,Visit visit) {
     const auto m=part.mesh.view();
     const auto entity=[&](MeshIndex id,MeshIndexSpan vertices) {
         const auto first=*std::min_element(vertices.begin(),vertices.end(),
@@ -34,7 +58,9 @@ void visit_geometry(const MeshPartition& part,const ResidualFrame& frame,const P
         for(auto n:vertices)
             visit(n,id,project(center,frame,m.dimension),project((origin-m.coordinate(n))+delta*(1./static_cast<double>(vertices.size)),frame,m.dimension),0.);
     };
-    if (directional) {
+    if (tetra_max) {
+        visit_volume_maxima(m,part,world,visit);
+    } else if (directional) {
         for(MeshIndex c=0;c<m.cell_count;++c) entity(c,m.cell_nodes(c));
         for(MeshIndex f=0;f<m.face_count;++f) entity(m.cell_count+f,m.face_nodes(f));
     } else {
@@ -52,15 +78,23 @@ void visit_geometry(const MeshPartition& part,const ResidualFrame& frame,const P
 struct Sample {
     MeshIndex node; // Глобальный номер расчётного узла.
     Coordinate delta; // Смещение центра относительно примыкающей физической вершины.
-    double edge; // Длина ребра для ненаправленных min и max.
+    double edge; // Кандидат для min/max: длина ребра или высота тетраэдра.
 };
 }
 // Общая нумерация на целой сетке позволяет всем узлам читать один экземпляр центра.
 // Через MPI пересылаем только требуемую геометрию владельцу соответствующего узла.
 void NodeScaleStorage::prepare(NodeScale& g,const MeshPartition& part,const PeriodicPartition* seam,
-                             const ResidualFrame& frame,const Processes& world,Scale scale,MeshIndex rows) {
+                             const ResidualFrame& frame,const Processes& world,Scale scale,MeshIndex rows,bool ddes) {
     g.active=true;
     if (scale==Scale::Vol) return;
+    const auto topology=part.mesh.view();
+    bool tetra_max=false;
+    if (ddes && scale==Scale::Max && topology.dimension==3) {
+        // На чисто гексаэдральной сетке сохраняем один обход уникальных рёбер.
+        for (MeshIndex c=0;c<topology.cell_count && !tetra_max;++c) tetra_max=topology.cell_nodes(c).size==4;
+        // На межпроцессном стыке нететраэдральные вклады также отправляет владелец элемента.
+        if (world.size>1) tetra_max=world.reduce_double(tetra_max ? 1. : 0.,true)>0.;
+    }
     const bool directed=scale!=Scale::Min && scale!=Scale::Max;
     if (!directed) length_.assign(rows,scale==Scale::Min ? std::numeric_limits<double>::infinity() : 0.);
     const auto edge=[&](MeshIndex n,double length) {
@@ -72,17 +106,17 @@ void NodeScaleStorage::prepare(NodeScale& g,const MeshPartition& part,const Peri
             const auto mesh=part.mesh.view();
             centers_.resize(mesh.cell_count+mesh.face_count);
             offsets_.assign(rows+1,0);
-            visit_geometry(part,frame,world,true,[&](MeshIndex n,MeshIndex id,Coordinate center,Coordinate,double) {
+            visit_geometry(part,frame,world,true,false,[&](MeshIndex n,MeshIndex id,Coordinate center,Coordinate,double) {
                 centers_[id]=center;
                 ++offsets_[slot(n)+1];
             });
             for(MeshIndex i=0;i<rows;++i) offsets_[i+1]+=offsets_[i];
             indices_.resize(offsets_.back());
             auto next=offsets_;
-            visit_geometry(part,frame,world,true,[&](MeshIndex n,MeshIndex id,Coordinate,Coordinate,double) {
+            visit_geometry(part,frame,world,true,false,[&](MeshIndex n,MeshIndex id,Coordinate,Coordinate,double) {
                 indices_[next[slot(n)]++]=id;
             });
-        } else visit_geometry(part,frame,world,false,[&](MeshIndex n,MeshIndex,Coordinate,Coordinate,double length) {
+        } else visit_geometry(part,frame,world,false,tetra_max,[&](MeshIndex n,MeshIndex,Coordinate,Coordinate,double length) {
             edge(slot(n),length);
         });
     } else {
@@ -91,12 +125,25 @@ void NodeScaleStorage::prepare(NodeScale& g,const MeshPartition& part,const Peri
         const auto& ids=seam ? seam->ids : part.nodes;
         for(MeshIndex n=0;n<ids.size();++n) slots.emplace(ids[n],n);
         world.local([&]{
-            visit_geometry(part,frame,world,directed,[&](MeshIndex n,MeshIndex,Coordinate,Coordinate offset,double length){
-                const auto slot=seam ? seam->node_dof[n] : n;
-                const int owner=seam ? seam->owners[slot] : part.node_owners[n];
-                const Sample entry{ids[slot],offset,length};
+            // Добавляет одну геометрическую величину в сообщение владельцу узла.
+            const auto send=[&](int owner,const Sample& entry) {
                 outgoing[owner].append(reinterpret_cast<const char*>(&entry),sizeof(entry));
+            };
+            visit_geometry(part,frame,world,directed,tetra_max,[&](MeshIndex n,MeshIndex,Coordinate,Coordinate offset,double length){
+                const auto slot=seam ? seam->node_dof[n] : n;
+                // Высоты и рёбра можно сразу свести к одному максимуму в существующем массиве узлов.
+                if (tetra_max) { edge(slot,length); return; }
+                const int owner=seam ? seam->owners[slot] : part.node_owners[n];
+                send(owner,{ids[slot],offset,length});
             });
+            // Владельцу чужого узла посылаем один максимум со всего процесса.
+            // Вклады собственных узлов уже лежат в length_, в том числе при периодической склейке.
+            if (tetra_max) for (MeshIndex n=0;n<ids.size();++n) {
+                const int owner=seam ? seam->owners[n] : part.node_owners[n];
+                if (owner==world.rank || length_[n]==0.) continue;
+                send(owner,{ids[n],{},length_[n]});
+                length_[n]=0.;
+            }
         });
         const auto incoming=world.exchange(outgoing);
         world.local([&]{

@@ -489,11 +489,11 @@ NewtonResult BdfStep::advance(double* state, const double* initial, const double
             };
             // При BDF2 множитель 1/a временной диагонали уже уменьшает подстановку.
             const bool damp = use_history && !viscous && weights.history == 0.;
-            // На жёстком локальном шаге матрица уже собрана. Одна подстановка
-            // готовым предобусловливателем даёт начальное поле для её решения.
-            const unsigned trials = spatial_predictor && local_time ? 1u : (local_rans ? 6u : (viscous ? 24u : 16u));
+            // Готовая матрица обслуживает пространственную пробу и первую поправку Ньютона.
+            const auto kind = spatial_predictor ? PredictorKind::Spatial :
+                              (local_rans ? PredictorKind::LocalRans : PredictorKind::Temporal);
             norm = predict_initial_field(norm,reference,settings,predictor_update,share_state,residual_norm,refresh_fluxes,
-                                         try_prediction_fluxes,viscous,use_history,damp,confirm_prediction,local_rans,trials);
+                                         try_prediction_fluxes,viscous,use_history,damp,confirm_prediction,kind);
             if (local_rans && !(norm <= reference*settings.newton_relative)) {
                 // Если строгой оценки не хватило, Ньютон начинает с обычного
                 // связанного состояния и использует исходный полный критерий.
@@ -510,7 +510,7 @@ NewtonResult BdfStep::advance(double* state, const double* initial, const double
                 if (spatial_predictor) {
                     assemblies+=s.prepare_matrix(state,initial,volumes,dt/weights.leading,settings,0,timing);
                     norm=predict_initial_field(norm,initial_norm,settings,predictor_update,share_state,residual_norm,
-                                               refresh_fluxes,try_prediction_fluxes,viscous,false,false,confirm_prediction,false,1);
+                                               refresh_fluxes,try_prediction_fluxes,viscous,false,false,confirm_prediction,PredictorKind::Spatial);
                 }
             }
         }

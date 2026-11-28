@@ -465,7 +465,7 @@ struct Operator {
         const double damping=turbulence::fv1(rho_w/g.mu);
         const turbulence::View::Material properties{g.mu/g.density,rho_w*damping,damping};
         sa.nodal_material[node]=properties;
-        if (material_nodes) cache_material(node,properties.eddy_mu,sa.pr_ratio,properties.nu+sa.w[node]);
+        if (material_nodes) cache_material(node,properties.eddy_mu,sa.pr_ratio,g.mu+rho_w);
     }
 #endif
     // Определяет, требуется ли подготовка узлового газа для выбранной фазы.
@@ -516,8 +516,8 @@ struct Operator {
             if (model==Mixing::Sa || (model==Mixing::General && sa.active)) {
                 const double working=sa.w[cell.node[k]];
                 const auto properties=sa.nodal_material[cell.node[k]];
-                molecular_sum+=properties.nu;
-                working_sum+=working;
+                molecular_sum+=point.mu;
+                working_sum+=point.density*working;
                 const double turbulent_mu=properties.eddy_mu;
                 mu += turbulent_mu;
                 average.extra_heat += turbulent_mu*(sa.pr_ratio-1.);

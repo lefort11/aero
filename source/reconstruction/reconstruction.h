@@ -60,11 +60,13 @@ struct StencilRow {
     }
     // Номер опоры и её вес во всех поддерживаемых форматах геометрии.
     AERO_HOST_DEVICE ReconstructionIndex node(ReconstructionIndex i) const {
+        if (central==4) return static_cast<unsigned>(central_first)+nodes32[i];
         if (central>=2) return reinterpret_cast<const EbrTerm*>(nodes)[term_offset(static_cast<unsigned>(i))].node;
         return central ? (i ? central_second : central_first) :
                (pair ? (i ? pair->second : pair->first) : (nodes32 ? nodes32[i] : nodes[i]));
     }
     AERO_HOST_DEVICE double weight(ReconstructionIndex i) const {
+        if (central==4) return *weights;
         if (central>=2) {
             const auto term=reinterpret_cast<const EbrTerm*>(nodes)[term_offset(static_cast<unsigned>(i))];
             return weights[central==2 ? term.left : term.right];
@@ -119,6 +121,14 @@ struct ReconstructionStencilView {
     const unsigned* linear_indices32; // Смещения и номера линейного CSR, если все значения помещаются в 32 бита.
     const unsigned* slope_indices32; // Та же упаковка для редких длинных наклонов либо исходного CSR.
     ReconstructionIndex slope_rows; // Размер таблицы исключений нужен для начала компактных номеров.
+    // Повторяющиеся смещения концов двухточечных строк относительно начала ребра.
+    // На каждые 256 строк хранится свой словарь; веса остаются исходными double.
+    struct RelativePairs {
+        const unsigned char* codes; // Индекс пары смещений внутри словаря группы.
+        const unsigned* starts; // Начала словарей в единицах пар.
+        const unsigned* offsets; // Два 32-битных смещения на запись словаря.
+        const double* weights; // Геометрический вес каждой строки.
+    } relative_pairs;
     // Проверяет наличие отдельной таблицы владельцев сторон шаблона.
     AERO_HOST_DEVICE bool has_owners() const { return row_owner || owner_edges; }
     // Возвращает узел, от которого отсчитывается приращение реконструкции.
@@ -133,7 +143,7 @@ struct ReconstructionStencilView {
     }
     // Возвращает число пар опорных наклонов текущей схемы.
     AERO_HOST_DEVICE ReconstructionIndex pair_count() const {
-        return pairs ? edge_count * (shared_edge_slopes ? (short_slope_rows ? 3 : 5)-unsigned(central_from_edges)
+        return (pairs || relative_pairs.codes) ? edge_count * (shared_edge_slopes ? (short_slope_rows ? 3 : 5)-unsigned(central_from_edges)
                                                         : (short_slope_rows ? 4 : 8)-2*unsigned(central_from_edges)) : 0;
     }
     // При наличии плиток nodes хранит EbrTerm, weights — словари double, а
@@ -168,7 +178,7 @@ struct ReconstructionStencilView {
             const bool active=weno_order[row/4]!=0;
             return active ? StencilRow::central_row(owner_edges[row/8]) : StencilRow{};
         }
-        if (pairs) {
+        if (pairs || relative_pairs.codes) {
             auto slot=row;
             if (short_slope_rows && row%4>=2) return {};
             if (shared_edge_slopes) {
@@ -181,10 +191,26 @@ struct ReconstructionStencilView {
                 const unsigned shared=k<4 ? k : (k==4 ? 0u : (k==5 ? 2u : (k==6 ? 1u : 4u)));
                 slot=(row/8)*((short_slope_rows ? 3 : 5)-unsigned(central_from_edges))+shared-unsigned(central_from_edges);
             } else slot=(row/4)*((short_slope_rows ? 2 : 4)-unsigned(central_from_edges))+row%4-unsigned(central_from_edges);
-            const auto& p = pairs[slot];
-            if (p.first != TwoNodeSlope::marker) return {2,nullptr,nullptr,&p};
-            if (!p.second) return {};
-            row = p.second-1; // Нестандартная строка хранится целиком, в исходном порядке.
+            unsigned exception;
+            if (relative_pairs.codes) {
+                const auto& table=relative_pairs;
+                const auto id=table.starts[slot/256]+table.codes[slot];
+                const unsigned anchor=static_cast<unsigned>(owner(2*(row/8)));
+                const auto* delta=table.offsets+2*ReconstructionIndex(id);
+                if (anchor+delta[0]!=TwoNodeSlope::marker) {
+                    StencilRow result(2,nullptr,table.weights+slot,nullptr,false,delta);
+                    result.central=4;
+                    result.central_first=anchor;
+                    return result;
+                }
+                exception=anchor+delta[1];
+            } else {
+                const auto& p=pairs[slot];
+                if (p.first!=TwoNodeSlope::marker) return {2,nullptr,nullptr,&p};
+                exception=p.second;
+            }
+            if (!exception) return {};
+            row=exception-1; // Нестандартная строка хранится целиком, в исходном порядке.
         }
         if (slope_indices32) return StencilRow::packed(slope_indices32,slope_rows,slope_weights,row);
         return StencilRow::sparse(slope_offsets,slope_nodes,slope_weights,row);

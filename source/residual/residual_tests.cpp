@@ -965,7 +965,7 @@ void compact_stencil_rows() {
             storage.use_edge_data(packed,edges.data());
             StencilTestStorage memory;
             packed=upload_reconstruction_stencil(memory,packed,exceptions);
-            require(packed.pairs!=nullptr,"test stencil must exercise compact slopes");
+            require(packed.pair_count()>0,"test stencil must exercise compact slopes");
             if (scheme==ReconstructionScheme::Weno3)
                 require(packed.short_slope_rows && packed.pair_count()<=4*packed.edge_count,"WENO3 omits unused rows");
             // Поле с разными знаками выявляет изменение порядка суммирования и нумерации.
@@ -991,6 +991,52 @@ void compact_stencil_rows() {
                                 double_bits(evaluate_reconstruction_row(b,side,c,read)),"compact sum bits");
                 }
             }
+        }
+    }
+}
+
+// Периодическая нумерация даёт отрицательные относительные смещения. Проверяем
+// обратное декодирование, пустую строку и исключение CSR на границах словарей.
+void relative_stencil_rows() {
+    using Id=ReconstructionIndex;
+    const Id edges=8193, nodes=16384;
+    std::vector<Id> owners(2*edges), offsets(8*edges+1), support;
+    std::vector<double> weights;
+    std::vector<unsigned char> orders(2*edges,5);
+    for (Id e=0;e<edges;++e) {
+        const Id anchor=(e*37)%nodes;
+        owners[2*e]=anchor;
+        owners[2*e+1]=(anchor+1)%nodes;
+        for (unsigned k=0;k<8;++k) {
+            const Id row=8*e+k;
+            offsets[row]=support.size();
+            const unsigned count=row==256 ? 0u : row%8191==255 ? 3u : 2u;
+            for (unsigned i=0;i<count;++i) {
+                support.push_back((anchor+nodes+k+i-3)%nodes);
+                weights.push_back(i ? .125*double(k+1)+double(i)/3. : 0.);
+            }
+        }
+    }
+    offsets.back()=support.size();
+    ReconstructionStencilView original{};
+    original.edge_count=edges;
+    original.node_count=nodes;
+    original.row_owner=owners.data();
+    original.weno_order=orders.data();
+    original.slope_offsets=offsets.data();
+    original.slope_nodes=support.data();
+    original.slope_weights=weights.data();
+    CompactSlopes storage;
+    storage.prepare(original,false);
+    auto packed=original;
+    storage.bind(packed);
+    require(packed.relative_pairs.codes!=nullptr,"expected a dictionary of node pairs");
+    for (Id row=0;row<8*edges;++row) {
+        const auto source=original.slope_row(row), restored=packed.slope_row(row);
+        require(source.count==restored.count,"relative slope length");
+        for (Id i=0;i<source.count;++i) {
+            require(source.node(i)==restored.node(i),"relative slope node order");
+            if (i) require(double_bits(source.weight(i))==double_bits(restored.weight(i)),"relative slope weight bits");
         }
     }
 }
@@ -1303,6 +1349,7 @@ int main(int argc, char** argv) {
         compact_geometry_indices();
         split_ebr_geometry();
         compact_stencil_rows();
+        relative_stencil_rows();
         pure_weno_flux();
         oblique_mp_limit();
         const int devices = ReconstructionContext::cuda_device_count();

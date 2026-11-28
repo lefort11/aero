@@ -56,7 +56,7 @@ struct Transport {
         double working_sum=0.;
         for (unsigned i=0;i<cell.count;++i) {
             working[i]=sa.w[cell.node[i]];
-            if (refresh) working_sum+=working[i];
+            if (refresh) working_sum+=gas_nodes[cell.node[i]].density*working[i];
         }
         if (refresh) set_diffusivity(e,working_sum);
         for (unsigned i=0;i<cell.count;++i) for (unsigned j=i+1;j<cell.count;++j) {
@@ -80,7 +80,7 @@ struct Transport {
         double sum = 0.;
         for (unsigned j = 0; j < cell.count; ++j) {
             const auto n = cell.node[j];
-            sum += sa.w[n];
+            sum += gas_nodes[n].density*sa.w[n];
         }
         set_diffusivity(e,sum);
     }
@@ -209,7 +209,7 @@ struct Transport {
         const auto &gas = gas_nodes[i];
         const double w = sa.w[i], nu = sa.nodal_material[i].nu;
         double advection = 0., diffusion = 0., diagonal = 0., dw[3]{};
-        diagnostic::Curl curl{};
+        VelocityGradient velocity_gradient{};
         const double inverse_density = reciprocal(gas.density);
         const auto faces = shared ? gas_faces.row(i) : sa.face_rows[i];
         for (auto pos = faces.first; pos < faces.end; pos += (host ? 1 : sa.face_stride)) {
@@ -253,11 +253,14 @@ struct Transport {
             double jump_u[3]{};
             if (!reuse_gas && edge)
                 for (unsigned n=0;n<d;++n) jump_u[n]=gas_nodes[j].velocity[n]-gas.velocity[n];
-            if (axial) {
-                compact.add_derivatives<!reuse_gas>(jump,jump_u,dw,curl.value);
-            } else {
-                for (unsigned m=0;m<d;++m) dw[m]+=face->area[m]*jump;
-                if (!reuse_gas && edge) curl.add(face->area,jump_u,1.);
+            // На осевой площадке ненулевая только одна колонка градиента.
+            const unsigned first=axial ? compact.side_axis%4 : 0;
+            const unsigned end=axial ? first+1 : d;
+            for (unsigned m=first;m<end;++m) {
+                const double area=axial ? compact.area : face->area[m];
+                dw[m]+=area*jump;
+                if (!reuse_gas && edge)
+                    for (unsigned n=0;n<d;++n) velocity_gradient(n,m)+=area*jump_u[n];
             }
         }
         const double inv_volume = reciprocal(volume[i]);
@@ -266,11 +269,17 @@ struct Transport {
             const double derivative = dw[m] * inv_volume;
             grad2 += derivative * derivative;
         }
-        add_volume_diffusion<host>(i,w,diffusion,diagonal);
+        // Динамический коэффициент находится под дивергенцией (А.3).
+        // На плотность узла делятся только диффузионная строка и её оценка CFL.
+        double diffusion_diagonal=0.;
+        add_volume_diffusion<host>(i,w,diffusion,diffusion_diagonal);
+        diffusion*=inverse_density;
+        diagonal+=diffusion_diagonal*inverse_density;
         // Пока Ньютон уточняет только рабочую вязкость, поле скорости неизменно.
-        const double rotation = reuse_gas ? sa.rotation[i] : curl.magnitude(inv_volume);
+        const double frequency=reuse_gas ? sa.frequency[i] :
+            production_frequency<d>(velocity_gradient,inv_volume);
         if (!reuse_gas && save_rotation)
-            sa.rotation[i] = rotation;
+            sa.frequency[i] = frequency;
         // В DDES меняется длина во всех членах источника SA. Скорость фиксирована
         // на внутренних итерациях BDF, но ν_t пересчитываем по текущему nu_tilde.
         double inverse=sa.inverse_distance[i];
@@ -279,14 +288,7 @@ struct Transport {
         // При уточнении BDF рабочая вязкость меняется и демпфирование считаем заново.
         const double damp=!reuse_gas && !save_rotation ? sa.nodal_material[i].damping :
                           (inverse!=0. || sa.ddes ? fv1(chi) : 0.);
-        if (sa.ddes) {
-            inverse=sa.ddes[i].inverse_length(inverse,nu+w*damp,kappa);
-            if (inverse<0.) {
-                sa.rate[i]=sa.diagonal[i]=0.;
-                return;
-            }
-        }
-        const double source=source_rate_from_chi(w,chi,damp,rotation,inverse);
+        const double source=source_rate_from_chi(w,nu,chi,damp,frequency,inverse,sa.ddes ? sa.ddes+i : nullptr);
         sa.rate[i] = (advection + diffusion) * inv_volume + cb2 / sigma * grad2 + source * w;
         sa.diagonal[i]=collect_cfl ? diagonal*inv_volume+::fabs(source) : 0.;
     }

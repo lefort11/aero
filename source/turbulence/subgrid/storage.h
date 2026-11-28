@@ -21,7 +21,7 @@ class NodeScaleStorage {
 public:
     // Строит геометрию в расчётном базисе с учётом периодических копий и MPI.
     void prepare(NodeScale&,const MeshPartition&,const PeriodicPartition*,const ResidualFrame&,
-                 const Processes&,Scale,MeshIndex rows);
+                 const Processes&,Scale,MeshIndex rows,bool ddes);
     // Выделяет VTM лишь для SLA с включённым датчиком, включая узлы обмена.
     void host_work(NodeScale& g,MeshIndex nodes,bool vtm) {
         if (vtm) tilt_.resize(nodes);

@@ -87,7 +87,7 @@ override LDFLAGS += -fuse-ld=lld
 # CUDA вызывает строковое форматирование UCRT из состава Windows 10/11.
 # Сначала разрешаем обычные функции через тот CRT, с которым собран текущий MinGW.
 kokkos_system_crt := $(if $(findstring ucrt,$(shell $(CXX) -print-file-name=libstdc++.a)),ucrtbase,msvcrt)
-kokkos_static_runtime := "$(CUDA_HOME)/lib/x64/cudart_static.lib" -L"$(kokkos_gpu_dir)" -lvcruntime -l$(kokkos_system_crt) -lucrtbase
+kokkos_static_runtime := "$(CUDA_HOME)/lib/x64/cudart_static.lib" -L"$(kokkos_gpu_dir)" -lvcruntime -l$(kokkos_system_crt) -lucrtbase -ldxgi
 else
 kokkos_static_runtime := $(if $(filter hip,$(KOKKOS_BACKEND)),$(HIP_RUNTIME_LINK),$(CUDA_RUNTIME_LINK))
 endif
@@ -107,6 +107,12 @@ kokkos-runtime: $(KOKKOS_DEVICE_LIBRARY) | $(BIN) $(BUILD)
 	cp -f "$(dir $(KOKKOS_DEVICE_LIBRARY))$(kokkos_module)" "$(BIN)/"
 	cp -f "$(dir $(KOKKOS_DEVICE_LIBRARY))$(kokkos_module)" "$(BUILD)/"
 override LDFLAGS += -Wl,-rpath,'$$ORIGIN'
+ifeq ($(KOKKOS_BACKEND),cuda)
+ifneq ($(OS),Windows_NT)
+# Компоновщик разрешает зависимости динамического модуля в том же CUDA Toolkit, что и nvcc.
+override LDFLAGS += -Wl,-rpath-link,"$(CUDA_LIBDIR)"
+endif
+endif
 bin-runtime: kokkos-runtime
 endif
 endif

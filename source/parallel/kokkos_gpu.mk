@@ -9,7 +9,7 @@ $(gpu_units_file): $(kokkos_stamp)
 include $(gpu_units_file)
 
 gpu_objdir := $(kokkos_gpu_dir)/objects
-gpu_config_dir := $(kokkos_gpu_dir)/config-$(KOKKOS_BACKEND)
+gpu_config_dir := $(kokkos_gpu_dir)/config-$(KOKKOS_BACKEND)$(if $(filter Windows_NT,$(OS)),-mingw)
 gpu_config := $(gpu_config_dir)/KokkosCore_config.h
 $(gpu_objdir):
 	@mkdir -p "$@"
@@ -29,6 +29,7 @@ endif
 gpu_cmake_flags := -DKokkos_ENABLE_HIP=ON -DKokkos_ARCH_$(hip_arch_$(HIP_ARCH))=ON -DCMAKE_CXX_FLAGS=--offload-arch=$(HIP_ARCH)
 else ifeq ($(OS),Windows_NT)
 gpu_config_cxx := $(KOKKOS_GPU_CXX)
+gpu_cmake_flags += -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_LIBRARY_PATH="$(CUDA_HOME)/lib/x64"
 else
 gpu_config_cxx := $(kokkos_source)/bin/nvcc_wrapper
 gpu_config_env := NVCC_WRAPPER_DEFAULT_ARCH=sm_$(CUDA_ARCH) NVCC_WRAPPER_NVCC="$(KOKKOS_GPU_CXX)" NVCC_WRAPPER_DEFAULT_COMPILER="$(CXX)"
@@ -43,7 +44,7 @@ $(gpu_config): $(kokkos_stamp) source/parallel/kokkos_gpu.mk | $(llvm_ready)
 	    -DKokkos_ENABLE_LIBDL=OFF || { $(RM) "$@"; exit 1; }
 	@test -s "$@" && touch "$@"
 
-gpu_units := $(gpu_core_units) source/parallel/device_work.cpp source/parallel/device_runtime.cpp source/parallel/device_memory.cpp tests/device_cases.cpp
+gpu_units := $(gpu_core_units) source/parallel/device_work.cpp $(wildcard source/parallel/device_work_*.cpp) source/parallel/device_runtime.cpp source/parallel/device_memory.cpp tests/device_cases.cpp
 # Для исходников Aero сохраняем расширение в имени объекта и его .d.
 # После переименования .cu в .cpp make не подключит зависимости прежнего исходника.
 gpu_object = $(gpu_objdir)/$(if $(filter $(gpu_core_units),$(1)),$(basename $(notdir $(1))),$(notdir $(1))).o
@@ -64,20 +65,20 @@ else
 ifeq ($(KOKKOS_BACKEND),hip)
 gpu_flags += -x hip --offload-arch=$(HIP_ARCH) -fPIC -fvisibility=hidden
 else
-gpu_flags += -x cu -arch=sm_$(CUDA_ARCH) --extended-lambda --expt-relaxed-constexpr -Xcompiler=-fPIC,-fvisibility=hidden
+gpu_flags += -ccbin "$(CXX)" -x cu -arch=sm_$(CUDA_ARCH) --extended-lambda --expt-relaxed-constexpr -Xcompiler=-fPIC,-fvisibility=hidden
 endif
 $(kokkos_device_objects): $(gpu_config) source/parallel/kokkos_gpu.mk | $(gpu_objdir)
 	$(call action,Compiling,$(gpu_unit))
 	"$(KOKKOS_GPU_CXX)" $(gpu_flags) -MD -MP -MF "$(@:.o=.d).tmp" -MT "$@" -c "$(gpu_unit)" -o "$@.tmp"
 	mv "$(@:.o=.d).tmp" "$(@:.o=.d)"
 	mv "$@.tmp" "$@"
+endif
 gpu_deps := $(wildcard $(kokkos_device_objects:.o=.d))
 -include $(gpu_deps)
 
 # После перехода со старой сборки (или удаления .d) один раз восстановим зависимости.
 .PHONY: gpu_missing_dependencies
 $(filter-out $(gpu_deps:.d=.o),$(kokkos_device_objects)): gpu_missing_dependencies
-endif
 
 $(KOKKOS_DEVICE_LIBRARY): $(kokkos_device_objects) $(gpu_units_file)
 ifeq ($(STATIC_LINK),1)
