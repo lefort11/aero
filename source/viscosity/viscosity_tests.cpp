@@ -186,7 +186,9 @@ void check_mixed_coordinates(const Processes& world,bool implicit,bool renumbere
     }
     aero_test::require(aes.use_coordinate_geometry(implicit),"mixed mesh must exercise coordinate AES");
     aes.finish_device_geometry();
-    check_coordinate_pairs(aes,nodes,implicit && !renumbered);
+    // Явная и неявная схемы используют общую связность, если номера совпадают.
+    // При перенумерации обеим схемам нужны исходные номера для чтения координат.
+    check_coordinate_pairs(aes,nodes,!renumbered);
     if (renumbered) return;
 #ifdef AERO_WITH_KOKKOS_GPU
     check_each_device([&](int device) {
@@ -539,6 +541,7 @@ int main(int argc, char** argv) {
         check_affine_hex(1.);
         check_affine_hex(.001);
         check_mixed_coordinates(world,false);
+        check_mixed_coordinates(world,false,true);
         check_mixed_coordinates(world,true);
         check_mixed_coordinates(world,true,true);
         check_mixed_coordinates(world,true,false,true);
