@@ -77,6 +77,15 @@ def check(args, case):
     common = [f"--input={case}", "main:time_scheme=euler", "main:final_time=.04", "main:cfl=4",
               "cfl:cfl_init=4", "cfl:cfl_max=4", "cfl:cfl_num_steps=3", "main:report_every=2"]
     mpi = [args.mpiexec, "-n", "2", args.aero]
+    # При смене порядка CFL возвращается к начальному. Даже без отчётов каждый
+    # переход должен появиться в журнале ровно один раз на весь MPI-расчёт.
+    log = run([*mpi, f"--input={case}", f"--output={case / 'mp-alpha'}", f"main:mesh={archive}",
+               "main:time_scheme=euler", "main:final_time=.04", "main:reconstruction=mp5",
+               "main:stabilization=cfl", "main:report_every=0",
+               "main:steps_fo=2", "cfl:cfl_init=.125", "cfl:cfl_max=.5", "cfl:cfl_num_steps=1"])
+    changes = [tuple(map(float, row)) for row in re.findall(r"^CFL (\S+) -> (\S+) \| MP alpha = (\S+)$", log, re.M)]
+    expected = [(.125, .25, 3), (.25, .125, 4), (.125, .25, 3), (.25, .5, 1)]
+    assert measurements.compare(changes, "==", expected), log
     for mode in ("off", "cfl", "low", "on"):
         reference = None
         for parallel in (False, True):
@@ -111,6 +120,7 @@ def check(args, case):
             log = run([args.aero, *common, f"main:mesh={mesh}", f"--output={case / 'quiet'}",
                        "main:stabilization=cfl", "main:report_every=0"])
             assert "CFL 4 -> 2 |" in log, log
+            assert "CFL 4 -> 2" in log.splitlines() and "MP alpha" not in log, log
         print("OK stabilization", mode)
     check_boundary_retry(args, case, mesh, archive)
 

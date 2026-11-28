@@ -24,6 +24,8 @@
 # При visualization = tecplot, vtk рядом с pressure_000037.fields появятся pressure_000037.plt
 # и pressure_000037.vtk. Без этого параметра пишется только основной снимок.
 # Параметр format управляет кодировкой .fields. Файлы .plt и .vtk всегда двоичные.
+# Для отдельного снимка команда visfield grid.mesh pressure_000037.fields создаёт
+# рядом pressure_000037.plt со статическими зонами. Для анимации добавьте --transient.
 # layout — local (по умолчанию, отдельные файлы рангов) или global
 # (общий файл в исходной нумерации). Для общего вывода MPI используйте
 # layout = global, format = binary и сетку .mdec версии 4 или новее.

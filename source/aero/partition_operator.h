@@ -107,7 +107,7 @@ public:
     // Пересобираем матрицу только при ручном изменении потока. Для BDF2 переносим предыдущий слой.
     void set_flux_weights(double upwind, double hybrid);
     // Обновляет CFL и согласованный с интегратором параметр MP.
-    void set_courant(double cfl, bool implicit_time);
+    void set_courant(double previous_cfl, double cfl, bool implicit_time);
     // Сохраняет поле перед попыткой шага или восстанавливает его после отказа.
     void copy_backup(std::vector<double>& state, std::vector<double>& backup, bool restore);
     // Собирает номера узлов с недопустимым газодинамическим состоянием.
@@ -128,7 +128,7 @@ public:
     // Вычисляет потоки на принадлежащих процессу поверхностях и получает остальные от соседей.
     bool assemble_fluxes(const std::vector<double>& u, const std::vector<double>& initial,
                          SolverTimings& timing, bool trial = false, bool retry_boundary = false,
-                         bool solve_trial_sa = false, bool validated_gas = false);
+                         bool intermediate_explicit = false, bool validated_gas = false);
     // Находит допустимый шаг по собственным узлам и берёт минимум по всем процессам.
     double cfl_step(double cfl);
     // После отказа повторяем ту же попытку с половиной фактически использованного шага.
@@ -281,9 +281,10 @@ private:
     void prepare_sa_convection(const turbulence::Step&) const;
     // Собирает оператор SA с учётом уже подготовленных потоков и строк.
     double evaluate_sa(const std::vector<double>& state,SolverTimings& timing,bool rates_ready=false,bool rows_ready=false,
-                     bool reference_only=false);
+                     bool reference_only=false,bool intermediate_explicit=false);
     // Решает стадию SA с учётом готовности потоков и диффузионных строк.
-    double solve_sa_stage(const std::vector<double>& state,bool rates_ready,bool rows_ready,bool reference_only);
+    double solve_sa_stage(const std::vector<double>& state,bool rates_ready,bool rows_ready,bool reference_only,
+                          bool intermediate_explicit);
     std::unique_ptr<PartitionTransfers> turbulence_exchange_; // Те же владельцы узлов, один скаляр на запись.
     std::unique_ptr<PartitionTransfers> sa_edge_exchange_; // Одна поправка на общее ребро MPI.
     // Использовать газовый шаблон для конвекции SA.

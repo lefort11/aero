@@ -11,6 +11,7 @@ namespace aero {
 namespace turbulence {
 // Все индексы и указатели относятся к одной подобласти и одному исполнителю.
 struct Transport {
+    bool collect_cfl=true; // Внутренней явной стадии нужен только остаток при известном dt.
     // Узловая оценка масштаба турбулентности.
     NodalFilter filter;
     GasFaces gas_faces; // При компактном размещении SA не хранит вторую таблицу тех же граней.
@@ -164,6 +165,19 @@ struct Transport {
             add_pairs(stencil.terms,row,stride,base_element,base_node,w,diffusion,diagonal);
         }
     }
+    // Собирает одну строку диффузии внутри элемента. На гексаэдре число пар
+    // известно при компиляции. Периодические копии обрабатывает общий коэффициент.
+    template<unsigned vertices>
+    AERO_HOST_DEVICE void diffuse_cell(const viscosity::CellView& cell,unsigned local,double w,
+                                       double& jump,double& absolute_sum) const {
+        const unsigned local_vertices=vertices ? vertices : cell.count;
+        for (unsigned j=0;j<local_vertices;++j) {
+            const double weight=diffusion_weight(shared_geometry,cell,local,j,heat_to_diffusion);
+            if (weight==0.) continue;
+            jump+=weight*(sa.w[cell.node[j]]-w);
+            if (collect_cfl) absolute_sum+=::fabs(weight);
+        }
+    }
     // Обход соответствует порядку заполнения плиток: сначала элементы узла,
     // внутри элемента — вершины по исходному номеру. Множитель вязкости
     // применяем к сумме по элементу один раз, как и при чтении готовой плитки.
@@ -173,15 +187,11 @@ struct Transport {
             const unsigned local=static_cast<unsigned>(entry%8);
             const auto& cell=cells[e];
             double jump=0., absolute_sum=0.;
-            for (unsigned j=0; j<cell.count; ++j) {
-                const double weight=diffusion_weight(shared_geometry,cell,local,j,heat_to_diffusion);
-                if (weight==0.) continue;
-                jump+=weight*(sa.w[cell.node[j]]-w);
-                absolute_sum+=::fabs(weight);
-            }
+            if (cell.count==8) diffuse_cell<8>(cell,local,w,jump,absolute_sum);
+            else diffuse_cell<0>(cell,local,w,jump,absolute_sum);
             const double mean=sa.diffusion.element_mean[e];
             rate+=mean*jump;
-            diagonal+=::fabs(mean)*absolute_sum;
+            if (collect_cfl) diagonal+=::fabs(mean)*absolute_sum;
         }
     }
     // Схема первого порядка по потоку массы сохраняет постоянное nu_tilde и при
@@ -229,7 +239,7 @@ struct Transport {
                 jump = inlet-w;
             }
             advection += incoming * jump;
-            diagonal += incoming;
+            if (collect_cfl) diagonal+=incoming;
             if (convection_correction && edge) {
                 // Владелец ребра вычислил добавочный поток один раз. После смены
                 // нормали два узла получают противоположные вклады в перенос rho*nu_tilde.
@@ -237,7 +247,7 @@ struct Transport {
                 advection -= outward;
                 // При явном шаге учитываем дополнительный отбор из узла в ограничении CFL.
                 // На входящей грани неотрицательность уже обеспечивает неотрицательное значение на грани.
-                if (!reuse_gas && !save_rotation && incoming == 0. && outward > 0. && w > 0.)
+                if (collect_cfl && !reuse_gas && !save_rotation && incoming == 0. && outward > 0. && w > 0.)
                     diagonal += outward / w;
             }
             double jump_u[3]{};
@@ -278,7 +288,7 @@ struct Transport {
         }
         const double source=source_rate_from_chi(w,chi,damp,rotation,inverse);
         sa.rate[i] = (advection + diffusion) * inv_volume + cb2 / sigma * grad2 + source * w;
-        sa.diagonal[i] = diagonal * inv_volume + ::fabs(source);
+        sa.diagonal[i]=collect_cfl ? diagonal*inv_volume+::fabs(source) : 0.;
     }
     // Геометрия площадок едина для всей подобласти. У осевой площадки
     // нужна одна компонента площади, у произвольной — все компоненты.

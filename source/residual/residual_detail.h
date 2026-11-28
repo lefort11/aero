@@ -14,39 +14,6 @@ namespace aero {
 namespace residual_detail {
 using Index = ReconstructionIndex;
 
-// Запись списка узла хранит номер поверхности и направление её нормали относительно узла.
-struct OrientedFace {
-    Index encoded; // Младший бит отмечает нормаль, направленную внутрь контрольного объёма.
-
-    // Создаёт ссылку на площадку с положительной ориентацией для текущего узла.
-    AERO_HOST_DEVICE static OrientedFace outward(Index face) { return {2 * face}; }
-    // Создаёт ссылку на площадку с отрицательной ориентацией для текущего узла.
-    AERO_HOST_DEVICE static OrientedFace inward(Index face) { return {2 * face + 1}; }
-    // При плотном обходе k уже является номером грани. Выделенная группа
-    // или подобласть MPI передаёт свой список; для GPU достаточно его адреса.
-    AERO_HOST_DEVICE Index face() const { return encoded / 2; }
-
-    // Приводит компоненту сохранённого потока к наружной нормали этого узла.
-    AERO_HOST_DEVICE double outward_flux(double component) const {
-        return (encoded & 1) ? -component : component;
-    }
-};
-// Младший бит ориентации хранится вместе с номером площадки, как в исходном графе.
-struct OrientedFace32 {
-    // Номер площадки с закодированным знаком ориентации.
-    std::uint32_t encoded;
-    // Распакованный тип для чтения записи ядром.
-    using View=OrientedFace;
-    // Бит ориентации тоже должен помещаться в упакованное слово.
-    static bool fits(OrientedFace f) { return f.encoded<=UINT32_MAX; }
-    // Сужает только предварительно проверенное кодированное вхождение.
-    static OrientedFace32 pack(OrientedFace f) { return {static_cast<std::uint32_t>(f.encoded)}; }
-    // Сохраняет исходный широкий формат.
-    AERO_HOST_DEVICE static OrientedFace view(OrientedFace f) { return f; }
-    // Расширяет номер вместе с битом ориентации перед адресной арифметикой.
-    AERO_HOST_DEVICE static OrientedFace view(OrientedFace32 f) { return {f.encoded}; }
-};
-using FaceIncidence=CompactTable<OrientedFace,OrientedFace32>;
 #if !defined(__CUDACC_RTC__) && !defined(AERO_RESIDUAL_KERNEL_ONLY)
 // Переводит вектор площади в базис компонент импульса решателя.
 void project_surface(Surface&, CvVector area, unsigned dimension, const ResidualFrame&);
@@ -661,7 +628,7 @@ AERO_HOST_DEVICE inline bool integrate_flux(unsigned width, double measure, Eule
 }
 
 // Решатель использует скорости и давления, которые уже вычислены при ограничении следов.
-template <bool roe_2d = false, bool states_only = false>
+template <bool roe_2d = false, bool states_only = false, unsigned fixed_roe_dim = roe_2d ? 2 : 0>
 KOKKOS_FORCEINLINE_FUNCTION bool solve_edge_flux(const Geometry& g, const Surface& surface,
                                               const double* left, const double* right,
                                               const euler_detail::InterfaceGas& nodal_gas,
@@ -669,7 +636,7 @@ KOKKOS_FORCEINLINE_FUNCTION bool solve_edge_flux(const Geometry& g, const Surfac
                                               EulerFluxResult& out, unsigned nodal_lf_dim = 0) {
     // Для LF первого порядка размерность выбирается перед обходом рёбер. Тогда
     // компилятор знает число компонент при проекции потока и при его интегрировании.
-    const unsigned dim = nodal_lf_dim ? nodal_lf_dim : (roe_2d ? 2 : g.dim);
+    const unsigned dim = fixed_roe_dim ? fixed_roe_dim : (nodal_lf_dim ? nodal_lf_dim : g.dim);
     EdgeTraces local;
     double speed;
     if (!states_only && physical) {
@@ -686,8 +653,8 @@ KOKKOS_FORCEINLINE_FUNCTION bool solve_edge_flux(const Geometry& g, const Surfac
     }
     const euler_detail::FaceStates face = {dim, left, right, surface.area, g.options.gamma, g.options.upw_coeff};
     // Матрица Роу заморожена по узлам ребра. К ней прикладывается скачок ограниченных следов.
-    const auto status = roe_2d || (!nodal_lf_dim && g.options.solver == ResidualSolver::Roe)
-        ? roe_detail::RoeFlux::combine<roe_2d ? 2 : 0>(face, nodal_gas, physical->left, physical->right, speed, &out,g.options.entropy_fix)
+    const auto status = fixed_roe_dim || (!nodal_lf_dim && g.options.solver == ResidualSolver::Roe)
+        ? roe_detail::RoeFlux::combine<fixed_roe_dim>(face, nodal_gas, physical->left, physical->right, speed, &out,g.options.entropy_fix)
         : euler_detail::RusanovFlux::combine(face, trace_gas, physical->left, physical->right, speed, &out);
     return status == EulerStatus::Success && integrate_flux(dim + 2, surface.measure, out);
 }
@@ -703,9 +670,10 @@ AERO_HOST_DEVICE inline bool copy_face_normal(unsigned dim, const double (&sourc
 }
 
 // Из полей узлов собирает физические величины для базиса, ограничителя и потока первого порядка.
-template <bool packed_plane = false>
+template <bool packed_plane = false, unsigned fixed_dim = packed_plane ? 2 : 0>
 AERO_HOST_DEVICE inline bool edge_gas(const Geometry& g, Index edge, const Surface& surface, const double* begin,
                                       const double* end, euler_detail::InterfaceGas& base) {
+    const unsigned dim = fixed_dim ? fixed_dim : g.dim;
     // Для упакованного плоского шаблона нормали и узловой газ подготовлены вместе с сеткой.
     if (packed_plane || g.packed.gas) {
         base.left = g.packed.gas[surface.begin];
@@ -714,11 +682,11 @@ AERO_HOST_DEVICE inline bool edge_gas(const Geometry& g, Index edge, const Surfa
             return false;
         if (packed_plane || g.packed.normals) {
             const auto& n = g.packed.normals[edge];
-            return copy_face_normal(packed_plane ? 2u : g.dim, n.axis, base.normal);
+            return copy_face_normal(dim, n.axis, base.normal);
         }
-        return euler_unit_direction(g.dim, surface.area, base.normal) == EulerStatus::Success;
+        return euler_unit_direction(dim, surface.area, base.normal) == EulerStatus::Success;
     }
-    return euler_detail::read_interface_states(g.dim, begin, end, surface.area, g.options.gamma,
+    return euler_detail::read_interface_states(dim, begin, end, surface.area, g.options.gamma,
                                                base.left, base.right, base.normal) == EulerStatus::Success;
 }
 
@@ -881,6 +849,12 @@ KOKKOS_FORCEINLINE_FUNCTION bool integrated_edge_flux(const Geometry& g, Index e
     const double* begin = g.node_row(field, surface.begin);
     const double* end = g.node_row(field, surface.end);
     euler_detail::InterfaceGas base;
+    // В объёмном потоке первого порядка обе стороны совпадают с узлами.
+    // Передаём постоянную размерность общим операциям газа и Роу, чтобы
+    // пять компонент скачка и потока размещались в регистрах на CPU и GPU.
+    if (nodal_only && !roe_2d && !nodal_lf_dim && g.dim == 3 && g.options.solver == ResidualSolver::Roe)
+        return edge_gas<false,3>(g, edge, surface, begin, end, base) &&
+               solve_edge_flux<false,true,3>(g, surface, begin, end, base, base, nullptr, out);
     if (!edge_gas(g, edge, surface, begin, end, base))
         return false;
     EulerRoeBasis basis{};

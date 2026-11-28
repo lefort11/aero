@@ -3,7 +3,9 @@ visfield — экспорт в бинарные Tecplot 360 и VTK Legacy
 
 Из корня проекта:
   bin/visfield.exe grid.mesh grid.plt
+  bin/visfield.exe grid.mesh result_000100.fields
   bin/visfield.exe grid.mesh result_000100.fields result_000100.plt
+  bin/visfield.exe grid.mesh result_000100.fields --transient
   bin/visfield.exe grid.mesh result_000100.fields result_000100.plt --threads 4
   bin/visfield.exe grid.mesh grid.vtk
   bin/visfield.exe grid.mesh result_000100.fields result_000100.vtk
@@ -14,7 +16,9 @@ visfield — экспорт в бинарные Tecplot 360 и VTK Legacy
   MESH        внутренняя сетка AEROMESH v2/v3 или файл среза .submesh
   FIELDS      необязательный файл полей AEROFIELDS v1
   OUTPUT      выходной путь. Расширение .vtk выбирает VTK, .plt — Tecplot.
-              При другом расширении сохраняется прежний режим Tecplot.
+              Для входного name.fields выходной путь можно опустить. В том же каталоге
+              появится name.plt. Например, out/jet.0002.fields даст out/jet.0002.plt.
+              При явном указании всех трёх путей снимок может иметь любое расширение.
 
 Для .vtk используется двоичный UNSTRUCTURED_GRID в формате Legacy 4.2.
 В ParaView откройте .vtk, нажмите Apply и выберите нужное поле.
@@ -24,7 +28,7 @@ visfield — экспорт в бинарные Tecplot 360 и VTK Legacy
 время записывается в массив TIME. Параметр --threads управляет подготовкой Tecplot.
 Описание общей реализации находится в source/io/visualization/README.md.
 
-При вызове с двумя путями для .plt создаётся статическая зона Cells с координатами
+При экспорте одной сетки в .plt создаётся статическая зона Cells с координатами
 X, Y, Z и связностью исходных отрезков, полигонов или многогранников.
 
 На входе автоматически распознаются Text, Binary и Lzma независимо от
@@ -41,6 +45,10 @@ X, Y, Z и связностью исходных отрезков, полиго�
 Координаты X,Y,Z берутся непосредственно из сетки и сохраняются
 для всех размерностей. Значения полей и строки единиц не пересчитываются.
 При экспорте в Tecplot время записывается в SolutionTime, шаг — в Aero.Step.
+Обычный вызов visfield создаёт статические зоны. После Data → Create Zone → Duplicate
+исходная зона и её копия отображаются в Zone Style отдельными строками.
+Для анимации нескольких снимков укажите --transient при каждом преобразовании.
+Тогда Tecplot связывает зоны одной серии по StrandID и показывает для них общую строку со звёздочкой.
 Оба режима сохраняют SHA-256 сетки в метаданных зоны.
 Каждый компонент поля становится отдельной переменной float64.
 

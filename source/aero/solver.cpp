@@ -221,9 +221,10 @@ public:
         if (command.change_steady_steps) set_steady_steps(command.local_time_step, command.local_time_step_max_ratio);
         if (command.reset) reset_marks();
         if (command.change_cfl) {
+            const double previous_cfl = courant();
             run_.stabilization = command.limits;
             courant_.configure(command.limits, command.cfl);
-            op_.set_courant(courant(), run_.uses_implicit_time());
+            op_.set_courant(previous_cfl, courant(), run_.uses_implicit_time());
             runtime_settings_ = true;
             accepted_fluxes_ = false;
         }
@@ -249,6 +250,7 @@ public:
 
     // Фиксирует успешный шаг и обновляет параметры следующей попытки.
     void accepted(bool startup_finished = false) {
+        const double previous_cfl = courant();
         // Последний принятый шаг первого порядка уже попал в отчёт со своим CFL.
         // В recovery записываем CFL следующего шага и новый счётчик успешных шагов.
         if (startup_finished) {
@@ -258,7 +260,7 @@ public:
             if (!world_.rank)
                 std::cout << "First-order startup complete: restarting CFL at " << initial << '\n';
         } else if (!courant_.accept()) return;
-        op_.set_courant(courant(), run_.uses_implicit_time());
+        op_.set_courant(previous_cfl, courant(), run_.uses_implicit_time());
         accepted_fluxes_ = false;
         if (run_.stabilization.mode == "low" && have_marks_ &&
             courant() >= .99 * run_.stabilization.maximum) {
@@ -292,7 +294,7 @@ public:
             }
             const double previous_cfl = courant();
             courant_.reject();
-            op_.set_courant(courant(), run_.uses_implicit_time());
+            op_.set_courant(previous_cfl, courant(), run_.uses_implicit_time());
             // При повторе уменьшаем поле шагов отказавшей попытки. Новый старт
             // по геометрическому CFL мог увеличить dt там, где auto уже его сократил.
             const bool auto_retry = run_.local_time_step == LocalStepMode::Auto;
@@ -384,8 +386,9 @@ public:
         }
         if (!(in >> value >> count) || mode != run_.stabilization.mode)
             throw std::runtime_error("Incompatible checkpoint stabilization mode");
+        const double previous_cfl = courant();
         courant_.configure(run_.stabilization, value, count);
-        op_.set_courant(value, run_.uses_implicit_time());
+        op_.set_courant(previous_cfl, value, run_.uses_implicit_time());
         for (auto* group : {&master_low_, &report_failed_}) {
             if (!(in >> count)) throw std::runtime_error("Invalid checkpoint cell count");
             for (Id i = 0, node; i < count; ++i) {
@@ -583,7 +586,9 @@ private:
     void advance_explicit(const TimeStep& step, SolverTimings& timing) {
         // Пересчитывает пространственную невязку для текущей явной стадии.
         const auto assemble = [&](double) {
-            op_.assemble_fluxes(fields_.current, fields_.initial, timing, false, run_.stabilization.active());
+            // Первый остаток и CFL уже готовы на принятом слое. Внутри SSPRK3
+            // та же невязка обновляет поле при ранее выбранном шаге по времени.
+            op_.assemble_fluxes(fields_.current,fields_.initial,timing,false,run_.stabilization.active(),true);
         };
         // Применяет выбранное обновление рабочих полей текущего этапа решателя.
         const auto update = [&](explicit_detail::StepStage stage) {

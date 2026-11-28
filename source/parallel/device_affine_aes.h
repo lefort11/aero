@@ -11,6 +11,7 @@ using viscosity::Gradient;
 using row_loop::for_indices;
 // На каждый элемент назначены 32 исполнителя: восемь вершин для каждой из четырёх компонент.
 struct Workspace {
+    Geometry metric; // Общая копия коэффициентов одной ячейки для всех её исполнителей.
     // Узловые значения для обработки гексаэдра.
     FixedMatrix<double,4,8> value;
     // Средние компоненты градиента.
@@ -21,6 +22,8 @@ struct Workspace {
 // Командное ядро вязких градиентов аффинного гексаэдра.
 template<class Space>
 struct Apply {
+    // Каждые 32 исполнителя ведут свою ячейку. Соседние ячейки делят одну команду.
+    enum : unsigned { lanes = 32, cells_per_team = 8 };
     // Метрики аффинной геометрии.
     const Geometry *geometry;
     // Таблица ячеек в выбранном формате индексов.
@@ -34,6 +37,17 @@ struct Apply {
     MeshIndex first_vertex;
     // Первая ячейка текущей плитки.
     MeshIndex first_cell;
+    MeshIndex cell_count; // Число действительных ячеек в текущей плитке.
+
+    // Копируем смежные слова геометрии одним совместным чтением. Копия
+    // сохраняет представление каждого double, включая знаки нулевых коэффициентов.
+    KOKKOS_INLINE_FUNCTION static void load_metric(const Geometry& source, Geometry& destination, unsigned lane) {
+        static_assert(sizeof(Geometry)%sizeof(double)==0,"Affine geometry must contain whole words");
+        const auto* from=reinterpret_cast<const unsigned char*>(&source);
+        auto* to=reinterpret_cast<unsigned char*>(&destination);
+        for (unsigned word=lane; word<sizeof(Geometry)/sizeof(double); word+=lanes)
+            ::memcpy(to+word*sizeof(double),from+word*sizeof(double),sizeof(double));
+    }
 
     // При постоянном поле приращения от первого узла точно нулевые.
     KOKKOS_INLINE_FUNCTION static double mean_gradient(const Geometry &g, const double *v, unsigned axis) {
@@ -90,12 +104,25 @@ struct Apply {
     }
     // Совместно вычисляет градиенты одного гексаэдра потоками команды GPU.
     KOKKOS_INLINE_FUNCTION void operator()(const typename Kokkos::TeamPolicy<Space>::member_type &team) const {
-        const MeshIndex e = first_cell + static_cast<unsigned>(team.league_rank());
-        const unsigned tid = team.team_rank(), i = tid % 8, m = tid / 8;
-        const auto &g = geometry[e];
+        const unsigned thread = static_cast<unsigned>(team.team_rank());
+        const unsigned slot = thread % cells_per_team, tid = thread / cells_per_team, i = tid % 8, m = tid / 8;
+        const MeshIndex index = static_cast<MeshIndex>(team.league_rank()) * cells_per_team + slot;
+        // Неполная команда участвует во всех барьерах. Лишние исполнители читают
+        // последнюю ячейку в свою часть общей памяти и пропускают запись результата.
+        const MeshIndex e = first_cell + (index < cell_count ? index : cell_count - 1);
+        const auto &source = geometry[e];
         const auto &cell = cells[e];
-        const auto local = g.node[i];
-        auto &w = *static_cast<Workspace *>(team.team_shmem().get_shmem(sizeof(Workspace)));
+        const auto local = source.node[i];
+        auto *work = static_cast<Workspace *>(team.team_shmem().get_shmem(cells_per_team * sizeof(Workspace)));
+        auto &w = work[slot];
+        // Для переноса каждая группа из 32 соседних потоков читает одну запись.
+        // После барьера соседние исполнители считают одну компоненту разных ячеек.
+        const auto read_slot=thread/lanes;
+        const auto read_index=static_cast<MeshIndex>(team.league_rank())*cells_per_team+read_slot;
+        const auto read_cell=first_cell+(read_index<cell_count ? read_index : cell_count-1);
+        load_metric(geometry[read_cell],
+                    work[read_slot].metric,thread%lanes);
+        const auto &g=w.metric;
         const auto &point = gas[cell.node[local]];
         w.value(m, i) = m == 3 ? point.pressure_over_density : point.velocity[m];
         team.team_barrier();
@@ -107,6 +134,7 @@ struct Apply {
         if (m < 3 && i < 4)
             w.force(m, i) = force(g, w, m, i);
         team.team_barrier();
+        if (index >= cell_count) return;
         auto &out = gradients[cell.first_vertex - first_vertex + local];
         if (m == 3)
             out.heat = heat_flux(g, cell, w.value.row(3), i);
@@ -118,14 +146,17 @@ struct Apply {
 template<class Space>
 inline void gradients(const Space &exec, const viscosity::Operator &g, Gradient *output, MeshIndex first_cell,
                       MeshIndex cells, MeshIndex first_vertex) {
-    if (g.tetra.cells) {
+    if (g.tetra.cells && first_cell>=g.affine_cells) {
         coordinate_aes::gradients(exec,g,output,first_cell,cells,first_vertex);
         return;
     }
-    const auto policy =
-        Kokkos::TeamPolicy<Space>(exec, static_cast<int>(cells), 32).set_scratch_size(0, Kokkos::PerTeam(sizeof(Workspace)));
+    if (!cells) return;
+    using Kernel = Apply<Space>;
+    const auto teams = (cells - 1) / Kernel::cells_per_team + 1;
+    const auto policy = Kokkos::TeamPolicy<Space>(exec, static_cast<int>(teams), Kernel::lanes * Kernel::cells_per_team)
+        .set_scratch_size(0, Kokkos::PerTeam(Kernel::cells_per_team * sizeof(Workspace)));
     Kokkos::parallel_for("Aero: affine AES", policy,
-                         Apply<Space>{g.affine, g.cells, g.gas, output, g.stencil.pair_heat, first_vertex, first_cell});
+                         Kernel{g.affine, g.cells, g.gas, output, g.stencil.pair_heat, first_vertex, first_cell, cells});
 }
 // Одни и те же границы плиток нужны при сборке невязки и матрицы. Потребитель
 // ставит все операции текущей плитки в очередь Kokkos до повторной записи её буферов.

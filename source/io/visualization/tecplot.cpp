@@ -128,6 +128,8 @@ struct Plan {
     BinaryColumns* disk = nullptr; // Для общей зоны MPI значения читаются из завершённых столбцов файла.
     // Число потоков подготовки файла.
     int threads;
+    // Снимки решателя образуют временные серии, одиночный экспорт может запросить статические зоны.
+    bool time_strands;
     // Контрольная сумма исходной сетки для метаданных.
     std::string mesh_sha256;
     // Переменные в порядке выходного файла.
@@ -141,7 +143,7 @@ struct Plan {
     // Подготавливает переменные, зоны и связи для записи Tecplot.
     Plan(const Mesh& mesh, const FieldSnapshot* snapshot, const Options& options, bool verify_mesh = true,
          BinaryColumns* columns = nullptr)
-        : disk(columns), threads(workers(options)) {
+        : disk(columns), threads(workers(options)), time_strands(options.time_strands) {
         if (snapshot) {
             if (verify_mesh) snapshot->check_mesh(mesh);
             mesh_sha256 = snapshot->mesh_sha256;
@@ -168,7 +170,7 @@ struct Plan {
     }
 
     // Стеночный снимок хранит исходный номер, три координаты и Cp в пяти узловых столбцах.
-    explicit Plan(const FieldSnapshot& wall) : threads(workers(Options())), mesh_sha256(wall.mesh_sha256) {
+    explicit Plan(const FieldSnapshot& wall) : threads(workers(Options())), time_strands(true), mesh_sha256(wall.mesh_sha256) {
         Zone zone;
         zone.name = "Wall";
         zone.source = FieldLocation::Node;
@@ -490,12 +492,11 @@ private:
     std::size_t used_;
 };
 // Описание зоны задаёт тип сетки, расположение переменных и размеры связности.
-void write_zone_header(Writer& writer, const Plan& plan, const FieldSnapshot* snapshot, std::size_t i) {
-    const Zone& z = plan.zones[i];
+void write_zone_header(Writer& writer, const Plan& plan, const Zone& z, const FieldSnapshot* snapshot, I32 strand) {
     writer.f32(299);
     writer.string(z.name);
     writer.i32(-1);
-    writer.i32(snapshot ? static_cast<I32>(i) : -1);
+    writer.i32(strand);
     writer.f64(snapshot ? snapshot->time : 0.0);
     writer.i32(-1);
     writer.i32(z.type);
@@ -617,8 +618,12 @@ void write_plan(std::ostream& out, const Plan& plan, const FieldSnapshot* snapsh
     writer.i32(static_cast<I32>(plan.variables.size()));
     for (const Variable& v : plan.variables)
         writer.string(v.name);
-    for (std::size_t i = 0; i < plan.zones.size(); ++i)
-        write_zone_header(writer, plan, snapshot, i);
+    for (std::size_t i = 0; i < plan.zones.size(); ++i) {
+        // В двоичном PLT v112 статическая зона имеет StrandID = -1, первая серия — 0.
+        // Для статической зоны Tecplot создаст отдельную строку Zone Style при дублировании.
+        const I32 strand = snapshot && plan.time_strands ? static_cast<I32>(i) : -1;
+        write_zone_header(writer, plan, plan.zones[i], snapshot, strand);
+    }
     write_field_attributes(writer, plan);
     writer.f32(357); // Маркер конца заголовков PLT v112.
     std::vector<char> bytes(65536 * sizeof(double));

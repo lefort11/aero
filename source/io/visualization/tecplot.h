@@ -15,12 +15,14 @@ public:
     // Создаёт исключение с переданным диагностическим сообщением.
     explicit ExportError(const std::string& message) : std::runtime_error(message) {}
 };
-// Число потоков экспорта Tecplot; ноль использует стандартную настройку OpenMP.
+// Настройки подготовки зон и записи Tecplot.
 struct Options {
     // Ноль выбирает стандартное число потоков OpenMP (OMP_NUM_THREADS). В последовательной сборке работает один поток.
     int threads;
-    // Выбирает стандартное число потоков экспорта.
-    Options() : threads(0) {}
+    // Объединяет снимки каждой зоны во временную серию Tecplot при совместной загрузке.
+    bool time_strands;
+    // Библиотечный экспорт снимков по умолчанию сохраняет серии для анимации.
+    Options() : threads(0), time_strands(true) {}
 };
 // Сообщает, собрана ли утилита с поддержкой OpenMP.
 bool openmp_available() noexcept;

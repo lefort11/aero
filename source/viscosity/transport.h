@@ -8,13 +8,14 @@
 #include "../turbulence/sa.h"
 #include "../turbulence/nodal_filter.h"
 #include "../turbulence/hex_filter.h"
+#include "../turbulence/subgrid/node_scale.h"
 #endif
 
 namespace aero {
 namespace viscosity {
 // Внутри шага BDF скаляр SA уточняется при фиксированном газе. Этап указывает,
 // какие данные устарели и нужно ли уже собирать газовую невязку.
-enum class Evaluation { Full, CurrentMaterial, LesClosure, DdesGasOnly, FilterOnly, BeforeSaIterations, AfterSaUpdate, AfterSaFixedGas, RowsOnly };
+enum class Evaluation { Full, CurrentMaterial, LesClosure, DdesGasOnly, FilterOnly, BeforeSaIterations, AfterSaUpdate, AfterSaFixedGas, RowsOnly, FinishNodeFilter };
 // Один план для CPU и GPU. Газ может уже быть подготовлен сборкой конвективного
 // потока. Здесь определяем, какие действия выполнить после получения газа.
 struct EvaluationPlan {
@@ -138,6 +139,7 @@ struct GradientTile {
 };
 // Представление геометрии и материалов для вычисления вязких и турбулентных вкладов.
 struct Operator {
+    bool collect_cfl=true; // Оценка диффузионного шага нужна на принятом слое и в неявных итерациях.
     // Число направлений производной.
     unsigned dim;
     // Параметры молекулярного переноса.
@@ -147,6 +149,12 @@ struct Operator {
     turbulence::View sa;
     // Параметры подсеточной модели.
     turbulence::LesSettings les;
+    turbulence::NodeScale node_scale; // Геометрия подсеточных масштабов узлов газовой сетки.
+    bool exchange_node_tilt; // На нескольких рангах перед осреднением VTM требуется обмен.
+    // Проверяет, требуется ли датчик наклона вихря для выбранного масштаба.
+    AERO_HOST_DEVICE bool uses_node_vtm() const {
+        return les.scale==turbulence::Scale::Sla && les.switch_on_vtm;
+    }
     // Предвычисленные метрики элементов для фильтра.
     const turbulence::FilterCell* filters;
     const turbulence::FilterExtent* filter_extents; // Для упакованного GPU-фильтра нужны только размеры и координаты.
@@ -286,7 +294,12 @@ struct Operator {
         turbulence::VelocityGradient gradient{};
         const unsigned count=fixed_count ? fixed_count : cells[e].count;
         const double weight=fixed_count==8 ? .125 : cells[e].inverse_count;
-        const double speed=mean_velocity_gradient<3,fixed_count>(basis,cells[e].node,1,count,gradient);
+        // В плитке номера одинаковых локальных вершин соседних гексаэдров лежат
+        // подряд. Модель и порядок обхода узлов общие с обычной связностью AES.
+        const auto& table=hex_filter;
+        const double speed=fixed_count==8 && table.nodes ?
+            mean_velocity_gradient<3,8>(basis,table.nodes+table.first(e,8),table.lanes,8,gradient) :
+            mean_velocity_gradient<3,fixed_count>(basis,cells[e].node,1,count,gradient);
         finish_sample<ddes>(e,extent,count,3,gradient,speed,sizes.gradient_sum,sizes.volume*weight);
     }
     // Вычисляет вклад фильтра LES/DDES по компактной геометрии.
@@ -295,8 +308,13 @@ struct Operator {
         const auto shape=filter_indices[e];
         if (coordinate_filters) {
             const auto& sizes=coordinate_filters[shape];
-            const CoordinateFilter extent{sizes,tetra.position,tetra.cells[e],sizes.vol_length};
-            if (mean_areas.forms) {
+            // На сетке с общими номерами фильтр и AES читают одну связность.
+            // Координатный AES может дополнительно иметь периодические копии.
+            const auto vertices=affine ? VolumeCellView{{cells[e].node,nullptr},0} : tetra.cells[e];
+            const CoordinateFilter extent{sizes,tetra.position,vertices,sizes.vol_length};
+            if (affine)
+                sample_compact_cell<ddes,8>(e,AffineBasis{affine[e]},extent,sizes);
+            else if (mean_areas.forms) {
                 const auto count=fixed_count ? fixed_count : cells[e].count;
                 const MeanAreaBasis basis(mean_areas,tetra,e,count,sizes.volume);
                 sample_compact_cell<ddes,fixed_count>(e,basis,extent,sizes);
@@ -348,7 +366,7 @@ struct Operator {
     // Вычисляет узловой масштаб и коэффициенты турбулентного фильтра.
     AERO_HOST_DEVICE turbulence::NodalFilter nodal_filter() const {
         return {offsets,incidence,les_volumes,cell_gradient_norm,samples,no_slip,
-                eddy_nu,skip_ddes_filter ? nullptr : sa.ddes,les,c_des,fixed_ddes_length};
+                eddy_nu,(skip_ddes_filter || node_scale.active) ? nullptr : sa.ddes,les,c_des,fixed_ddes_length};
     }
 #endif
     // Размеры узловых, элементных и рабочих таблиц оператора.
@@ -360,6 +378,7 @@ struct Operator {
     // Число плиток вычисления градиентов.
     MeshIndex gradient_tile_count;
     const AffineHex* affine; // Сокращённый оператор по элементам, когда полная таблица не помещается на GPU.
+    MeshIndex affine_cells=0; // Число начальных ячеек с готовой аффинной геометрией.
     VolumeCoordinates tetra;    // При дефиците памяти напряжения восстанавливаются по координатам на карте.
     GradientStencil stencil; // Геометрические данные принадлежат тому же исполнителю, что и поле.
     // Границы списков инцидентности и соответствующие индексы.
@@ -389,6 +408,55 @@ struct Operator {
     AERO_HOST_DEVICE void gather_filter(MeshIndex node) const {
         nodal_filter().gather<ddes>(node);
         if (!ddes && material_nodes) cache_material(node,gas[node].density*eddy_nu[node],les_pr_ratio,0.);
+    }
+    // Вычисляет градиент, основную длину и местный кинематический VTM в одном узле.
+    template<bool ddes,unsigned dimension>
+    AERO_HOST_DEVICE void sample_node(MeshIndex n) const {
+        // Sigma имеет нулевую частоту в одном и двух измерениях.
+        if (!ddes && dim!=3) {
+            eddy_nu[n]=0.;
+            if (uses_node_vtm()) node_scale.tilt[n]=0.;
+            else if (material_nodes) cache_material(n,0.,les_pr_ratio,0.);
+            return;
+        }
+        if (!(node_scale.volume[n]>0.)) return;
+        turbulence::VelocityGradient grad{};
+        const double floor=node_scale.gradient(n,dimension,gas,grad);
+        const double magnitude=turbulence::normalize_gradient(grad);
+        const turbulence::NodeScale::Extent extent{node_scale,n,dimension};
+        const auto sample=turbulence::filter_scale(grad,extent,0,les,magnitude>0. ? floor/magnitude : 0.);
+        if (ddes) {
+            sa.ddes[n]={c_des*::sqrt(sample.value),magnitude*::sqrt(turbulence::gradient_square(grad,dimension))};
+        } else {
+            eddy_nu[n]=no_slip[n] ? 0. : les.c_sigma*les.c_sigma*sample.value*(magnitude*turbulence::sigma_rate(grad));
+        }
+        if (uses_node_vtm()) {
+            // Величины nu_t и nu имеют одинаковую нормировку. Для SA отношение
+            // динамических вязкостей совпадает с отношением кинематических.
+            const double turbulent=ddes ? sa.nodal_material[n].eddy_mu : 0.;
+            const double molecular=gas[n].mu;
+            node_scale.tilt[n]=!ddes || sample.tilt==0. ? sample.tilt :
+                turbulent>0. ? sample.tilt*::fmax(1.,.2*molecular/turbulent) : max_finite_double;
+        } else if (!ddes && material_nodes) cache_material(n,gas[n].density*eddy_nu[n],les_pr_ratio,0.);
+    }
+    // Применяет F_KH после обмена узловым датчиком, когда известны все соседи.
+    AERO_HOST_DEVICE void finish_node_filter(MeshIndex n) const {
+        const double factor=turbulence::kh_factor(node_scale.mean_tilt(n),les.f_kh_lim);
+        if (c_des>0.) {
+            auto& point=sa.ddes[n];
+            // В варианте Шура (формула 6) порог epsilon относится к 1-f_d.
+            // В защищённом слое остаётся геометрическая длина без множителя F_KH.
+            if (les.sla_shield_epsilon>0.) {
+                const auto properties=sa.nodal_material[n];
+                const double nu=properties.nu+sa.w[n]*properties.damping;
+                if (point.protected_fraction(sa.inverse_distance[n],nu,turbulence::kappa)>les.sla_shield_epsilon) return;
+            }
+            point.grid_length*=factor;
+        }
+        else {
+            eddy_nu[n]*=factor*factor;
+            if (material_nodes) cache_material(n,gas[n].density*eddy_nu[n],les_pr_ratio,0.);
+        }
     }
     // Обновляет молекулярные и вихревые коэффициенты для переноса SA.
     AERO_HOST_DEVICE void prepare_sa_material(MeshIndex node) const {
@@ -466,8 +534,9 @@ struct Operator {
         if (model==Mixing::Sa || (model==Mixing::General && sa.active)) {
             // Газ и SA используют одни вершины. Средние для диффузии SA готовим
             // при том же чтении узлов, что и напряжения и тепловой поток газа.
-            sa.diffusion.molecular_mean[index]=molecular_sum*cell.inverse_count;
-            sa.diffusion.element_mean[index]=sa.diffusion.molecular_mean[index]+working_sum*cell.inverse_count;
+            const double molecular=molecular_sum*cell.inverse_count;
+            if (sa.diffusion.molecular_mean) sa.diffusion.molecular_mean[index]=molecular;
+            sa.diffusion.element_mean[index]=molecular+working_sum*cell.inverse_count;
         }
         average.extra_heat *= cell.inverse_count;
 #endif
@@ -481,20 +550,23 @@ struct Operator {
     template<unsigned count,bool scalar>
     AERO_HOST_DEVICE void average_cached_material(MeshIndex e) const {
         const unsigned lanes=material_lanes;
-        const auto* vertices=material_vertices+(e/lanes)*count*lanes+e%lanes;
+        const auto vertices=material_vertices ?
+            IndexArray<MeshIndex>(material_vertices+(e/lanes)*count*lanes+e%lanes) : cells[e].node;
+        const unsigned stride=material_vertices ? lanes : 1;
+        const unsigned axes=count==8 ? 3 : dim;
         Material mean{};
         double diffusivity=0.;
         for (unsigned k=0; k<count; ++k) {
-            const auto& point=material_nodes[vertices[k*lanes]];
+            const auto& point=material_nodes[vertices[k*stride]];
             mean.mu+=point.mu;
             mean.extra_heat+=point.extra_heat;
-            for (unsigned i=0; i<dim; ++i) mean.mu_velocity[i]+=point.mu_velocity[i];
+            for (unsigned i=0; i<axes; ++i) mean.mu_velocity[i]+=point.mu_velocity[i];
             if (scalar) diffusivity+=point.scalar_diffusion;
         }
         const double weight=1./count;
         mean.mu*=weight;
         mean.extra_heat*=weight;
-        for (unsigned i=0; i<dim; ++i) mean.mu_velocity[i]*=weight;
+        for (unsigned i=0; i<axes; ++i) mean.mu_velocity[i]*=weight;
         if (scalar) sa.diffusion.element_mean[e]=weight*diffusivity;
         material[e]=mean;
     }
@@ -525,11 +597,13 @@ struct Operator {
                 mode==Gradients::Reuse ? gradient_cache[k] : stencil.vertex_gradient<d>(cells[e],i,gas);
             if (mode==Gradients::Save) gradient_cache[k]=gradient;
             average.add_flux(d, gradient, result.residual);
-            double diffusion_mu=average.mu;
+            if (collect_cfl) {
+                double diffusion_mu=average.mu;
 #ifdef AERO_HAS_TURBULENCE
-            diffusion_mu+=::fmax(0.,average.extra_heat);
+                diffusion_mu+=::fmax(0.,average.extra_heat);
 #endif
-            result.cfl_rate += diffusion_mu * cells[e].diffusion[i];
+                result.cfl_rate+=diffusion_mu*cells[e].diffusion[i];
+            }
         }
     }
     // Продолжаем сумму, только когда предыдущая группа уже записала часть строки.
@@ -539,7 +613,7 @@ struct Operator {
         Row result{};
         if (partial && first!=offsets[node]) result=rows[node];
         add_row_range<d,mode>(result,first,end,first_vertex);
-        if (!partial || end==offsets[node+1]) result.cfl_rate*=2./gas[node].density;
+        if (collect_cfl && (!partial || end==offsets[node+1])) result.cfl_rate*=2./gas[node].density;
         rows[node]=result;
     }
     // Собирает вязкую невязку и диффузионное ограничение CFL одного узла.

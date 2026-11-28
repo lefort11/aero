@@ -108,8 +108,39 @@ bool Aes::use_affine_geometry() {
     const size_t reduced=cells_.size()*sizeof(AffineHex)+metrics_.size()*sizeof(double);
     if (reduced>=dense) return false;
     prepare_compact_geometry();
+#ifdef AERO_HAS_TURBULENCE
+    prepare_affine_filter_coordinates();
+#endif
     return true;
 }
+
+#ifdef AERO_HAS_TURBULENCE
+// На неподвижной сетке достаточно хранить координаты каждого узла один раз.
+// Исходный фильтр использует разности в локальном базисе. После поворота осей
+// или склейки периодических вершин те же индексы могут давать другие числа.
+void Aes::prepare_affine_filter_coordinates() {
+    if (filter_extents_.empty() || tetra_cells_.size()!=cells_.size() ||
+        tetra_position_.size()>=8*filter_extents_.size()) return;
+    const auto groups=std::min<MeshIndex>(64,cells_.size());
+    std::vector<unsigned char> exact(groups,1);
+    parallel_for(groups,[&](MeshIndex group) {
+        for (MeshIndex e=cells_.size()*group/groups;e<cells_.size()*(group+1)/groups;++e) {
+            const auto& cell=cells_[e];
+            const auto origin=tetra_position_[tetra_cells_[e].vertex[0]];
+            for (unsigned i=0;i<cell.count;++i) {
+                const auto n=tetra_cells_[e].vertex[i];
+                const Coordinate delta=tetra_position_[n]-origin;
+                if (cell.node[i]!=n || std::memcmp(&delta,&affine_input_[e].position[i],sizeof(delta))) {
+                    exact[group]=0;
+                    return;
+                }
+            }
+        }
+    },2);
+    if (std::find(exact.begin(),exact.end(),0)!=exact.end()) return;
+    coordinate_filters_.assign(filter_extents_.begin(),filter_extents_.end());
+}
+#endif
 
 // Коэффициенты тепла нужны газу и SA при обоих способах хранения геометрии.
 void Aes::prepare_compact_geometry() {
@@ -122,15 +153,35 @@ void Aes::prepare_compact_geometry() {
 
 // Завершает подготовку и размещение геометрии вязкого оператора на устройстве.
 void Aes::finish_device_geometry() {
-    if (compact_geometry_ && !coordinate_geometry_) {
-        affine_.resize(cells_.size());
-        parallel_for(cells_.size(),[&](MeshIndex e) {
+    const MeshIndex count=compact_geometry_ && !coordinate_geometry_ ? cells_.size() : affine_prefix_;
+    if (count) {
+        affine_.resize(count);
+        parallel_for(count,[&](MeshIndex e) {
             Element element{};
             std::copy_n(affine_input_[e].position,8,element.position);
             affine_[e]=make_affine_hex(element,cells_[e],affine_input_[e].mean,metrics_);
         });
     }
     release_device_geometry_input();
+}
+
+// Обе раскладки дают один вязкий оператор. Граница проходит между плитками,
+// поэтому координатное и аффинное ядро записывают непересекающиеся градиенты.
+bool Aes::cache_affine_tiles(MeshIndex available) {
+    affine_prefix_=0;
+#ifdef AERO_HAS_TURBULENCE
+    if (coordinate_geometry_ && coordinate_all_hex_ && !implicit_coordinates_ &&
+        op_.node_scale.active && op_.c_des>0. && !gradient_tiles_.empty() && available>256) {
+        const MeshIndex capacity=(available-256)/sizeof(AffineHex);
+        for (const auto& tile:gradient_tiles_) {
+            if (tile.first_cell+tile.cells>capacity) break;
+            affine_prefix_=tile.first_cell+tile.cells;
+        }
+    }
+#else
+    (void)available;
+#endif
+    return affine_prefix_!=0;
 }
 
 // Исходная нумерация вершин повторяется на многих элементах. Только список из
@@ -192,8 +243,8 @@ bool Aes::use_coordinate_geometry(bool implicit) {
 #endif
     coordinate_all_hex_=std::all_of(cells_.begin(),cells_.end(),[](const Cell& cell) { return cell.count==8; });
     implicit_coordinates_=implicit;
+    share_coordinate_nodes();
     if (implicit) {
-        share_coordinate_nodes();
         // Во время сборки Якобиана буфер узловых строк свободен. Если группа
         // помещается целиком, вычисляем геометрию один раз для всех пяти столбцов.
         // На большой сетке исходные группы уже помещаются и пересчёт списка не нужен.
@@ -370,7 +421,15 @@ void Aes::prepare(const MeshPartition& part, const PeriodicPartition* seam, cons
     std::vector<std::vector<MeshIndex>> by_node;
     bool parallel_cells = world.size == 1 && mesh.cell_count >= 8192;
 #ifdef AERO_HAS_TURBULENCE
-    parallel_cells = parallel_cells && !op_.computes_les();
+    parallel_cells = parallel_cells && (!op_.computes_les() || op_.node_scale.active);
+    if (op_.node_scale.active && op_.c_des>0.) {
+        ddes_nodes_.resize(rows);
+        if (op_.fixed_ddes_length) for (MeshIndex n=0;n<rows;++n) {
+            const double length=op_.les.scale==turbulence::Scale::Vol ?
+                op_.node_scale.volume_length(n,op_.dim) : op_.node_scale.edge_length[n];
+            ddes_nodes_[n].grid_length=op_.c_des*length;
+        }
+    }
 #endif
     if (!parallel_cells) world.local([&] { by_node.resize(rows); });
     GradientBuilder gradients;
@@ -384,11 +443,11 @@ void Aes::prepare(const MeshPartition& part, const PeriodicPartition* seam, cons
         MeanGradient mean{};
         MeanGradient* requested=keep_affine_input_ ? &mean : nullptr;
 #ifdef AERO_HAS_TURBULENCE
-        if (op_.computes_les()) requested=&mean;
+        if (op_.computes_les() && !op_.node_scale.active) requested=&mean;
 #endif
         Cell cell = prepare_cell(gradients,e,mesh.dimension,gamma,op_.law.prandtl,metrics_,requested);
 #ifdef AERO_HAS_TURBULENCE
-        if (op_.computes_les()) {
+        if (op_.computes_les() && !op_.node_scale.active) {
             auto shape=filter_by_shape.emplace(cell.first_pair,filters_.size());
             filter_indices_.push_back(shape.first->second);
             if (shape.second) {
@@ -482,7 +541,7 @@ void Aes::prepare(const MeshPartition& part, const PeriodicPartition* seam, cons
             incidence_.insert(incidence_.end(),row.begin(),row.end());
             offsets_.push_back(incidence_.size());
 #ifdef AERO_HAS_TURBULENCE
-            if (op_.computes_les()) {
+            if (op_.computes_les() && !op_.node_scale.active) {
                 double sum=0., squared_length=0.;
                 for (MeshIndex entry:row) {
                     const auto e=entry/8;
@@ -504,7 +563,7 @@ void Aes::prepare(const MeshPartition& part, const PeriodicPartition* seam, cons
         // Если вся локальная сетка состоит из прямоугольных гексаэдров,
         // выписываем восемь номеров в одинаковом геометрическом порядке.
         // На GPU одновременные обращения соседних потоков лежат подряд.
-        if (op_.computes_les() && op_.dim==3 && !cells_.empty() &&
+        if (op_.computes_les() && !op_.node_scale.active && op_.dim==3 && !cells_.empty() &&
             std::all_of(filters_.begin(),filters_.end(),[](const turbulence::FilterCell& f){return f.rectangular_box;})) {
             bool narrow=true;
             for (const auto& cell:cells_)
@@ -623,7 +682,15 @@ void Aes::allocate_host(MeshIndex nodes) {
         op_.gradient_cache=gradient_cache_.data();
     }
 #ifdef AERO_HAS_TURBULENCE
-    if (op_.computes_les()) {
+    if (op_.node_scale.active && op_.computes_les()) {
+        node_scale_storage_.host_work(op_.node_scale,nodes,op_.uses_node_vtm());
+        op_.no_slip=wall.data();
+        if (op_.c_des>0.) op_.sa.ddes=ddes_nodes_.data();
+        else {
+            eddy_nu_.resize(nodes);
+            op_.eddy_nu=eddy_nu_.data();
+        }
+    } else if (op_.computes_les()) {
         samples_.resize(cells_.size());
         if (op_.c_des>0.) {
             cell_gradient_norm_.resize(cells_.size());
@@ -649,9 +716,11 @@ void Aes::allocate_host(MeshIndex nodes) {
 }
 // После явной стадии на одном процессе узловая вязкость уже готова.
 // В остальных случаях пересчитываем её по текущему полю, включая узлы соседей.
-void Aes::evaluate(const double* state, const EulerState* cached, bool gas_is_current, Evaluation phase) {
+void Aes::evaluate(const double* state, const EulerState* cached, bool gas_is_current, Evaluation phase,bool collect_cfl) {
     host_parallel::ensure_runtime();
-    execution::evaluate(host_parallel::Execution(),op_,state,cached,phase,!gas_is_current && op_.needs_gas(phase));
+    auto stage=op_;
+    stage.collect_cfl=collect_cfl;
+    execution::evaluate(host_parallel::Execution(),stage,state,cached,phase,!gas_is_current && stage.needs_gas(phase));
 }
 }
 }

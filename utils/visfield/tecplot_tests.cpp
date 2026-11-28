@@ -143,6 +143,8 @@ struct DecodedZone {
     std::string name;
     // Код типа и размеры прочитанных разделов зоны.
     I32 type, nodes, cells, faces, total_face_nodes;
+    // Считанный из PLT номер временной серии, значение -1 обозначает статическую зону.
+    I32 strand;
     // Прочитанное расчётное время.
     double time;
     // Атрибуты размещения переменных и прочитанные массивы связности.
@@ -190,7 +192,7 @@ public:
             DecodedZone z;
             z.name = string();
             integer();
-            integer();
+            z.strand = integer();
             z.time = real64();
             integer();
             z.type = integer();
@@ -478,6 +480,39 @@ void register_zones() {
 
 // Проверки экспорта через командную строку, обработки ошибок и защиты файлов.
 void register_cli() {
+    add("CLI derives PLT name and exports independently stylable zones", [] {
+        Temp input, results, explicit_output;
+        results.path += ".step 123";
+        aero_test::TestFile output(results.path + ".plt");
+        results.path += ".FiElDs";
+        const Mesh mesh = polygon();
+        const auto snapshot = fields(mesh);
+        mesh.write(input.path);
+        snapshot.write(results.path);
+        const auto original = read_file(results.path);
+        require(cli({"visfield", input.path, results.path, "--threads", "1"}) == 0, "Default PLT path");
+        require(read_file(results.path) == original, "Source .fields preserved");
+        const auto bytes = read_file(output.path);
+        const PltReader exported(bytes);
+        check_fields(mesh, snapshot, exported);
+        for (const auto& zone : exported.zones)
+            require(zone.strand == -1, "Every standalone zone must have its own field map");
+        require(cli({"visfield", input.path, results.path, explicit_output.path}) == 0 &&
+                read_file(explicit_output.path) == bytes, "Explicit output has the same static zones");
+
+        // Исходную сетку также защищаем, когда вычисленное имя PLT совпало с её путём.
+        mesh.write(output.path);
+        const auto geometry = read_file(output.path);
+        require(cli({"visfield", output.path, results.path}) == 1 &&
+                read_file(output.path) == geometry, "Derived output must not overwrite the mesh");
+
+        require(cli({"visfield", input.path, results.path, "--transient", "--threads", "1"}) == 0, "Time series export");
+        const auto series_bytes = read_file(output.path);
+        const PltReader series(series_bytes);
+        check_fields(mesh, snapshot, series);
+        for (std::size_t i = 0; i < series.zones.size(); ++i)
+            require(series.zones[i].strand == static_cast<I32>(i), "Separate time strand for each zone");
+    });
     add("VTK Legacy geometry and field payload", [] {
         Temp input, results, output;
         output.path += ".vtk";
@@ -570,6 +605,7 @@ void register_cli() {
                         "Coordinate variables");
                 require(geometry.zones.size() == 1, "Single geometry zone");
                 const DecodedZone& z = geometry.zones.front();
+                require(z.strand == -1, "Geometry zone is static");
                 require(z.name == "Cells" && z.type == expected.type && z.cells == expected.cells &&
                             z.nodes == expected.nodes,
                         "Native cell zone");

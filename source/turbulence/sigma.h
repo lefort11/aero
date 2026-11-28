@@ -28,6 +28,7 @@ struct LesSettings {
     }
     bool switch_on_vtm = true; // В SLA учитываем наклон вихря относительно тензора деформаций.
     double f_kh_lim = .1;      // Нижний предел множителя F_KH.
+    double sla_shield_epsilon=0.; // Положительное значение включает ограниченный вариант Шура для SA-DDES.
     double c_sigma = 1.35;     // Константа модели Никуд.
 };
 using VelocityGradient = FixedMatrix<double,3,3>; // Строка i содержит производные компоненты скорости u_i.
@@ -137,6 +138,23 @@ AERO_HOST_DEVICE inline double transverse_square(const Coordinate& axis, const C
     const Coordinate projection=cross3(axis,diagonal);
     return dot3(projection,projection);
 }
+
+// Хранит пять наибольших квадратов длин. Пятая пара задаёт границу для всех
+// непроверенных пар, первые четыре остаются кандидатами на поперечный диаметр.
+struct LongestPairs {
+    double square[5]={-1.,-1.,-1.,-1.,-1.}; // Квадраты длин в убывающем порядке.
+    unsigned left[5]{},right[5]{}; // Локальные номера концов каждой пары.
+    // Вставляет пару с сохранением порядка, включая равные длины разных пар.
+    AERO_HOST_DEVICE void consider(unsigned i,unsigned j,double value) {
+        if (value<=square[4]) return;
+        unsigned k=4;
+        while (k && value>square[k-1]) {
+            square[k]=square[k-1]; left[k]=left[k-1]; right[k]=right[k-1];
+            --k;
+        }
+        square[k]=value; left[k]=i; right[k]=j;
+    }
+};
 
 // Четыре длиннейшие пары часто определяют весь диаметр. Геометрия задаёт только
 // способ чтения пары: по номерам вершин или из таблицы готовых диагоналей.
@@ -262,19 +280,13 @@ struct FilterCell : FilterExtent {
     void prepare_diameter_bound(unsigned count) {
         bounded_diameter=count>=5;
         if (!bounded_diameter) return;
-        double length[5]={-1.,-1.,-1.,-1.,-1.};
-        unsigned char pair[5]{};
+        LongestPairs pairs;
         for (unsigned i=1;i<count;++i) for (unsigned j=0;j<i;++j) {
             const Coordinate d=position[i]-position[j];
-            const double square=dot3(d,d);
-            for (unsigned k=0;k<5;++k) if (square>length[k]) {
-                for (unsigned l=4;l>k;--l) { length[l]=length[l-1]; pair[l]=pair[l-1]; }
-                length[k]=square; pair[k]=static_cast<unsigned char>(8*i+j);
-                break;
-            }
+            pairs.consider(i,j,dot3(d,d));
         }
-        for (unsigned i=0;i<4;++i) longest_pairs[i]=pair[i];
-        remaining_length2=length[4];
+        for (unsigned i=0;i<4;++i) longest_pairs[i]=static_cast<unsigned char>(8*pairs.left[i]+pairs.right[i]);
+        remaining_length2=pairs.square[4];
     }
     // В проекции центр симметрии сохраняется. Диаметр равен удвоенному
     // максимальному расстоянию от центра: на гексаэдре достаточно четырёх диагоналей.
@@ -417,7 +429,7 @@ AERO_HOST_DEVICE inline LesSample filter_scale(const VelocityGradient& g, const 
     const double rotation=square>1.e-290 ? ::sqrt(square) : coordinate_length(axis);
     // У почти безвихревого поля направление может задаваться одной ошибкой округления
     // при сложении вкладов вершин. Как и для точно нулевого ротора, берём объёмный масштаб.
-    if (rotation<=rotation_floor) return {cell.vol_length*cell.vol_length,0.};
+    if (rotation<=rotation_floor) return {cell.length_squared(Scale::Vol,count,Coordinate{}),0.};
     // Одна нормировка для трёх компонент. Если обратная длина переполняется,
     // деление каждой компоненты на длину сохраняет направление слабого вихря.
     if (rotation >= DBL_MIN) {

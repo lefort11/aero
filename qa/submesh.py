@@ -65,7 +65,9 @@ def check(case, mpi):
             geometry = grid if name == "volume" else case / f"{name}.submesh"
             for ext in ("plt", "vtk"):
                 converted = dest / f"converted.{ext}"
-                run([program("visfield"), geometry, dest / f"{name}.fields", converted])
+                # При прямой записи решатель присваивает зонам Tecplot номера временных серий.
+                options = ["--transient"] if ext == "plt" else []
+                run([program("visfield"), geometry, dest / f"{name}.fields", converted, *options])
                 assert measurements.compare(converted.read_bytes(), "==", (dest / f"{name}.{ext}").read_bytes())
         for part in (sorted(dest.glob("rank-*-of-*")) if distributed else [dest]):
             fields = part / "fields" if distributed else part

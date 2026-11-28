@@ -7,6 +7,7 @@
 #include <functional>
 #ifdef AERO_HAS_TURBULENCE
 #include "../turbulence/storage.h"
+#include "../turbulence/subgrid/storage.h"
 #endif
 
 namespace aero {
@@ -35,6 +36,18 @@ public:
     }
     // Владеет рабочими полями переноса SA и геометрией диффузии.
     turbulence::Storage turbulence_field;
+    // Связывает все подсеточные масштабы с контрольными ячейками газового оператора.
+    void configure_node_scale(const MeshPartition& part,const PeriodicPartition* seam,const ResidualFrame& frame,
+                              const Processes& world,turbulence::GasFaces graph,MeshIndex edges,MeshIndex rows,
+                              const double* volume) {
+        if (op_.les.scale==turbulence::Scale::Off) return;
+        auto& grid=op_.node_scale;
+        grid.volume=volume;
+        grid.graph=graph;
+        grid.edges=edges;
+        op_.exchange_node_tilt=world.size>1;
+        node_scale_storage_.prepare(grid,part,seam,frame,world,op_.les.scale,rows);
+    }
     // Готовит граничные и внутренние площадки конвективного переноса SA.
     template<class Grid> void prepare_sa_faces(const Grid& grid,bool host) {
         turbulence_field.prepare_faces(grid,op_.sa,host);
@@ -74,6 +87,36 @@ public:
     // Исходная нумерация вершин повторяется на многих элементах. Только список из
     // тетраэдров общий для такой нумерации, координаты каждой ячейки индивидуальны.
     bool use_coordinate_geometry(bool implicit=false);
+    // Заполняет свободную часть бюджета готовыми аффинными плитками явного DDES.
+    bool cache_affine_tiles(MeshIndex available);
+    // Сохраняет узловой материал, но берёт номера вершин из основной таблицы ячеек.
+    bool try_material_cells() {
+#ifdef AERO_HAS_TURBULENCE
+        if (packed_material_ && op_.node_scale.active && op_.c_des>0.) {
+            material_from_cells_=true;
+            return true;
+        }
+#endif
+        return false;
+    }
+    // При тесном бюджете материал явного DDES можно осреднить по общей связности.
+    // Возвращаем прежний режим, если выигрыш памяти всё равно не вместил геометрию.
+    bool try_direct_material() {
+#ifdef AERO_HAS_TURBULENCE
+        if (packed_material_ && op_.node_scale.active && op_.c_des>0.) {
+            packed_material_=false;
+            return true;
+        }
+#endif
+        return false;
+    }
+    // Восстанавливает исходную раскладку материала после неудачной пробы размещения.
+    void restore_packed_material() {
+#ifdef AERO_HAS_TURBULENCE
+        packed_material_=true;
+        material_from_cells_=false;
+#endif
+    }
     // Проверяет использование координатной геометрии в неявном вязком операторе.
     bool uses_implicit_coordinates() const { return implicit_coordinates_; }
     // Проверяет выбор компактного представления геометрии AES.
@@ -86,7 +129,7 @@ public:
     void release_device_geometry_input() {
         std::vector<AffineInput>().swap(affine_input_);
         if (!coordinate_geometry_) {
-            std::vector<Coordinate>().swap(tetra_position_);
+            if (!uses_filter_coordinates()) std::vector<Coordinate>().swap(tetra_position_);
             std::vector<VolumeCellNodes>().swap(tetra_cells_);
         }
     }
@@ -95,7 +138,7 @@ public:
     // После явной стадии на одном процессе узловая вязкость уже готова.
     // В остальных случаях пересчитываем её по текущему полю, включая узлы соседей.
     void evaluate(const double* state, const EulerState* cached = nullptr, bool gas_is_current = false,
-                  Evaluation phase = Evaluation::Full);
+                  Evaluation phase = Evaluation::Full,bool collect_cfl=true);
     // Возвращает невладеющее представление геометрии, материалов и рабочих полей AES.
     const Operator& view() const { return op_; }
     std::vector<unsigned char> wall; // Единица у узла неподвижной теплоизолированной стенки.
@@ -108,8 +151,10 @@ public:
         g.cells = upload_records<Cell32>(storage,cells_.size(),cells_.data());
         // При подсчёте памяти известен размер таблицы. Заполняем её на CPU
         // только после выбора размещения, если она действительно нужна карте.
-        g.affine=compact_geometry_ && !coordinate_geometry_ ?
-            storage.template allocate<AffineHex>(g.cell_count,affine_.data()) : nullptr;
+        g.affine_cells=compact_geometry_ && !coordinate_geometry_ ? g.cell_count : affine_prefix_;
+        g.affine=storage.template allocate<AffineHex>(g.affine_cells,affine_.data());
+        if (uses_filter_coordinates() && !coordinate_geometry_)
+            g.tetra.position=storage.upload(tetra_position_);
         if (coordinate_geometry_) {
             g.element_order=true; // Градиенты упорядочены по вершинам каждого элемента.
             // При полной идентичности номеров точек в каждом элементе используем
@@ -136,7 +181,11 @@ public:
         g.material = storage.template allocate<Material>(g.cell_count);
         g.rows = scratch ? scratch->rows : storage.template allocate<Row>(g.row_count);
 #ifdef AERO_HAS_TURBULENCE
-        if (g.computes_les()) {
+        if (g.node_scale.active && g.computes_les()) {
+            node_scale_storage_.upload(g.node_scale,storage,state_nodes,g.uses_node_vtm());
+            if (g.c_des>0.) g.sa.ddes=storage.upload(ddes_nodes_);
+            else g.eddy_nu=storage.template allocate<double>(state_nodes);
+        } else if (g.computes_les()) {
             g.box_nodes=storage.upload(box_nodes_);
             // Координатный фильтр берёт узлы из основной связности. Плитку номеров
             // оставляем, только если её использует упакованный фильтр или явный перенос SA.
@@ -155,7 +204,7 @@ public:
             // После этого та же память нужна коэффициентам потока. У пробного газа
             // Ньютон сохраняет собранные строки отдельно; после отката коэффициенты
             // вычисляются из восстановленного состояния перед использованием.
-            const bool share_filter=implicit_coordinates_ && g.c_des>0.;
+            const bool share_filter=(implicit_coordinates_ || cache_material_) && g.c_des>0.;
             static_assert(sizeof(Material)>=sizeof(turbulence::LesSample)+sizeof(double),
                           "AES material workspace is too small for DDES samples");
             g.samples=share_filter ? reinterpret_cast<turbulence::LesSample*>(g.material) :
@@ -173,7 +222,8 @@ public:
         if (packed_material_) {
             // Фильтр и вязкий поток обходят исходные вершины в одном порядке.
             // Уже загруженную таблицу номеров гексаэдра используем для обоих обходов.
-            g.material_vertices=hex_nodes_.empty() ? storage.upload(material_vertices_) : g.hex_filter.nodes;
+            g.material_vertices=material_from_cells_ ? nullptr :
+                                hex_nodes_.empty() ? storage.upload(material_vertices_) : g.hex_filter.nodes;
             g.material_nodes=storage.template allocate<Operator::NodalMaterial>(state_nodes);
         }
         if (g.sa.active) turbulence_field.upload(g.sa,storage,compact_geometry_);
@@ -189,6 +239,14 @@ public:
         return g;
     }
 private:
+    // У аффинного оператора фильтр может читать координаты непосредственно из сетки.
+    bool uses_filter_coordinates() const {
+#ifdef AERO_HAS_TURBULENCE
+        return !coordinate_filters_.empty();
+#else
+        return false;
+#endif
+    }
     // Подготавливает геометрические коэффициенты на целой сетке без фильтра LES.
     void prepare_local_cells(const MeshPartition&, const PeriodicPartition*, const ResidualFrame&, const Locate&);
     // Превращает локальные номера пар из каждого блока в номера общей таблицы.
@@ -207,6 +265,7 @@ private:
     std::vector<AffineInput> affine_input_;
     // Метрики аффинных гексаэдров.
     std::vector<AffineHex> affine_;
+    MeshIndex affine_prefix_=0; // Число ячеек начальных плиток с готовыми коэффициентами.
     bool compact_geometry_=false; // Выбирает раскладку до выделения таблицы на CPU.
     // Коэффициенты тепла нужны газу и SA при обоих способах хранения геометрии.
     void prepare_compact_geometry();
@@ -245,6 +304,9 @@ private:
     // Сохранённые элементные градиенты.
     std::vector<Gradient> gradient_cache_;
 #ifdef AERO_HAS_TURBULENCE
+    // Подключает координаты сетки к фильтру при точном совпадении его локальных вершин.
+    turbulence::NodeScaleStorage node_scale_storage_; // Геометрия SGS на контрольных объёмах узлов.
+    void prepare_affine_filter_coordinates();
     // Готовит геометрию гексаэдрального фильтра LES/DDES.
     void prepare_hex_filter();
     // На произвольной сетке ориентацию каждого тетраэдра определяем по фактическим
@@ -259,6 +321,7 @@ private:
     // Формирует связи элементов с узлами для осреднения материальных коэффициентов.
     void prepare_material_vertices();
     bool packed_material_ = false; // План GPU предусматривает плитки вершин и кэш узловых коэффициентов.
+    bool material_from_cells_=false; // При тесном бюджете общая связность заменяет отдельные плитки вершин.
     // Управляют кэшем материала и использованием вязкости SA.
     bool cache_material_=false, material_from_sa_=false;
     // Номера вершин при кэшировании узловых коэффициентов.

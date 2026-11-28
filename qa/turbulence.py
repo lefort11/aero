@@ -256,16 +256,20 @@ def rans_to_ddes(case, args):
     print("OK RANS checkpoint to DDES: gas and nu_tilde, fresh time averages and BDF history", flush=True)
 
 
-def ddes(case,args):
+def ddes(case,args,uneven=False):
     """Независимо проверяет сеточные масштабы по источнику SA, затем перенос и recovery."""
     case.mkdir()
     configure(case,args,3,decompose=False)
     # Вытягиваем куб по y и сжимаем по z, чтобы min, max, vol и проекции различались.
     mesh=case/"grid.mesh"
     lines=mesh.read_text().splitlines()
-    for axis,multiplier in (("Y",2.),("Z",.5)):
+    def position(x):
+        """На периодическом стыке создаёт два разных шага для проверки узловых min и max."""
+        return x+.25*x*(1.-x)+.2*math.sin(2*math.pi*x)/(2*math.pi) if uneven else x
+
+    for axis,multiplier in (("X",1.),("Y",2.),("Z",.5)):
         row=lines.index(axis)+1
-        lines[row]=" ".join(str(float(x)*multiplier) for x in lines[row].split())
+        lines[row]=" ".join(str(position(float(x))*multiplier) for x in lines[row].split())
     mesh.write_text("\n".join(lines)+"\n")
     bc=case/"bc.txt"
     bc.write_text(bc.read_text().replace("translation 0 1 0","translation 0 2 0")
@@ -279,7 +283,9 @@ def ddes(case,args):
                                  "ux=.3*sin(pi*y)\nuy=.14*sin(2*pi*x)\nuz=.05*sin(4*pi*z)\n")
     coords=nodes(mesh,3)
     origin=coords.index((0.,0.,0.))
-    h=min(x for x,y,z in coords if x>0.)
+    hp=min(x for x,y,z in coords if x>0.)
+    hm=1.-max(x for x,y,z in coords if x<1.)
+    h=.5*(hp+hm)  # Расстояние между центрами соседних элементов по первой оси.
     # На начале координат ось вихря вертикальна, VTM нулевой. Начальная рабочая
     # вязкость однородна: в первом шаге Эйлера остаётся только известный источник.
     dt=1.e-5
@@ -289,7 +295,7 @@ def ddes(case,args):
     nu=.001
     ft2=1.2*math.exp(-.5*(w/nu)**2)
     fv2=1.-(w/nu)/(1.+(w/nu)*(.21*nu/w))
-    omega=abs(.14-.3/2.)*math.sin(2*math.pi*h)/h
+    omega=abs(.14-.3/2.)*(math.sin(2*math.pi*hp)+math.sin(2*math.pi*hm))/(hp+hm)
     def one_step(model_length,rotation):
         s=w/(.41*model_length)**2
         shear=max(.3*rotation,rotation+s*fv2)
@@ -301,12 +307,15 @@ def ddes(case,args):
         return w*(1.+dt*source)
 
     projected=h*math.sqrt(5./3.)
-    for scale,length in (("min",.5*h),("max",2.*h),("vol",h),("Delta_omega",math.sqrt(2.)*h),
+    for scale,length in (("min",.5*min(hp,hm)),("max",2.*max(hp,hm)),("vol",h),("Delta_omega",math.sqrt(2.)*h),
                          ("Delta_omega_tilde",projected),("sla",.1*projected)):
         opts=common+[f"turbulence:subgridscale={scale}",f"main:final_time={dt}"]
         result=solve(case,args,"ddes-"+scale,options=opts)
         assert measurements.error_below(abs(result["nu_tilde"][origin]-one_step(.65*length,omega)), 3.e-14),scale
         compare_backends(case,args,"ddes-"+scale,result,opts)
+
+    if uneven:
+        return  # Остальные проверки интеграторов и восстановления используют базовую сетку.
 
     options=["main:time_scheme=bdf2","gas:reynolds=1000","turbulence:subgridscale=sla","main:final_time=.003"]
     full=solve(case,args,"ddes-bdf2",options=options)
@@ -515,6 +524,7 @@ if __name__=="__main__":
             raise SystemExit(0)
         rans_to_ddes(Path(work)/"rans-to-ddes", args)
         ddes(Path(work)/"ddes",args)
+        ddes(Path(work)/"ddes-uneven",args,uneven=True)
         ddes_steady(Path(work)/"ddes-steady",args)
         ddes_warped(Path(work)/"ddes-warped",args)
         ddes_mixed(Path(work)/"ddes-mixed",args)

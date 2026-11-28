@@ -185,7 +185,7 @@ struct Storage {
         if (host && !w.empty()) {
             nodal_material.resize(w.size());
             v.nodal_material = nodal_material.data();
-            work.resize((implicit_work ? 7 : 6) * w.size());
+            work.resize(work_fields() * w.size());
             v.w = w.data();
             v.inverse_distance = distance.data();
             bind_work(v, work.data(), w.size());
@@ -200,9 +200,12 @@ struct Storage {
         v.backup = data + 2 * n;
         v.rate = data + 3 * n;
         v.diagonal = data + 4 * n;
-        v.rotation = data + 5 * n;
+        v.rotation = implicit_work ? data + 5 * n : nullptr;
         if (implicit_work) v.plain_update=data+6*n;
     }
+    // В явном шаге ротор сразу входит в источник SA. Сохранённый ротор и
+    // направление поправки нужны лишь внутренним итерациям неявного шага.
+    size_t work_fields() const { return implicit_work ? 7u : 5u; }
     // Переносит подготовленные геометрию и коэффициенты SA на GPU.
     template <class Device> void upload(View &v, Device &device,bool share_faces=false) const {
         v.nodal_material = device.template allocate<View::Material>(w.size());
@@ -230,11 +233,11 @@ struct Storage {
         // Связность и постоянные коэффициенты уже загружены вязким оператором.
         // Для SA на карте дополнительно нужны только средние вязкости элементов.
         v.diffusion = {};
-        v.diffusion.molecular_mean = device.template allocate<double>(element_count);
+        v.diffusion.molecular_mean = device.template allocate<double>(implicit_work ? element_count : 0);
         v.diffusion.element_mean = device.template allocate<double>(element_count);
         v.w = device.upload(w);
         v.inverse_distance = device.upload(distance);
-        bind_work(v, device.template allocate<double>((implicit_work ? 7 : 6) * w.size()), w.size());
+        bind_work(v, device.template allocate<double>(work_fields() * w.size()), w.size());
     }
 };
 }

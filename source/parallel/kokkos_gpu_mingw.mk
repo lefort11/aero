@@ -17,6 +17,7 @@ $(gpu_host_objects): private gpu_host_pass =
 
 # В файлах зависимостей Clang пишет букву диска с двоеточием, которое
 # MSYS make принимает за разделитель правила. Здесь задаём заголовки явно.
+$(filter %/device_work.cpp.o %/device_cases.cpp.o,$(kokkos_device_objects)): $(wildcard source/turbulence/subgrid/*.h)
 $(kokkos_device_objects): $(gpu_config) $(gpu_overlay) $(wildcard source/*/*.h) tests/device_cases.h source/parallel/kokkos_gpu_mingw.mk
 	$(call action,Compiling,$(gpu_unit))
 	PATH="$(CUDA_HOME)/bin:$$PATH" "$(gpu_driver)" $(gpu_flags) $(gpu_compile_flags) $(gpu_host_pass) -c "$(gpu_unit)" -o "$@.tmp"

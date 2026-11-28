@@ -94,7 +94,13 @@ void average_cells(const Space& exec,const Operator& g) {
 // Тип замыкания выбираем один раз на стадии, до запуска ядер Kokkos.
 template<bool ddes,unsigned dimension,class Space>
 void subgrid(const Space& exec,const viscosity::Operator& g) {
-    if (dimension==3 && g.coordinate_filters && !g.tetra.all_hex)
+    if (g.node_scale.active) {
+        for_indices(exec,"Aero: nodal SGS",g.row_count,KOKKOS_LAMBDA(Index n){g.sample_node<ddes,dimension>(n);});
+        if (g.uses_node_vtm() && !g.exchange_node_tilt)
+            for_indices(exec,"Aero: nodal SLA",g.row_count,KOKKOS_LAMBDA(Index n){g.finish_node_filter(n);});
+        return;
+    }
+    if (dimension==3 && g.coordinate_filters && g.tetra.cells && !g.tetra.all_hex)
         for_indices(exec,"Aero: mixed AES filter",g.cell_count,KOKKOS_LAMBDA(Index e){g.sample_compact_filter<ddes,0>(e);});
     else if (dimension==3 && ((g.affine && g.filter_extents) || g.coordinate_filters))
         for_indices(exec,"Aero: shared AES filter basis",g.cell_count,KOKKOS_LAMBDA(Index e){g.sample_compact_filter<ddes,8>(e);});
@@ -132,6 +138,12 @@ void launch_viscous_rows(const Space& exec, const viscosity::Operator& g) {
 template<class Space>
 void evaluate(const Space& exec,const Operator& g,const double* state,const EulerState* cached,
               Evaluation phase,bool update_gas) {
+#ifdef AERO_HAS_TURBULENCE
+    if (phase==Evaluation::FinishNodeFilter) {
+        for_indices(exec,"Aero: nodal SLA",g.row_count,KOKKOS_LAMBDA(Index n){g.finish_node_filter(n);});
+        return;
+    }
+#endif
     const viscosity::EvaluationPlan work(phase);
     work.execute(g, update_gas, [&] {
         for_indices(exec,"Aero: viscous gas",g.node_count,KOKKOS_LAMBDA(Index i) { g.prepare_gas(i,state,cached); });

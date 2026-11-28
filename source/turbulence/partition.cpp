@@ -105,6 +105,7 @@ void PartitionOperator::update_les(const std::vector<double>& state, SolverTimin
 #endif
     WallTimer timer(seconds);
     double* nu=nullptr;
+    double* tilt=nullptr;
     world_.local([&] {
 #ifdef AERO_WITH_KOKKOS_GPU
         if (gpu_) {
@@ -113,12 +114,30 @@ void PartitionOperator::update_les(const std::vector<double>& state, SolverTimin
                 gpu_->current_gas(),gpu_->stage_material_current() && phase==viscosity::Evaluation::LesClosure
                                      ? viscosity::Evaluation::FilterOnly : phase));
             nu=op.eddy_nu;
+            tilt=op.node_scale.tilt;
             return;
         }
 #endif
         aes_->evaluate(state.data(),nullptr,gas_current_ && grid_.packed.gas,phase);
         nu=aes_->view().eddy_nu;
+        tilt=aes_->view().node_scale.tilt;
     });
+    // Направление и VTM принадлежат узлу. На разделе MPI в среднем по
+    // рёбрам должны участвовать значения, рассчитанные владельцами соседей.
+    if (world_.size>1 && tilt && phase!=viscosity::Evaluation::DdesGasOnly) {
+        turbulence_exchange_->transfer(world_,{1,tilt,nullptr},device());
+        world_.local([&]{
+            const auto finish=viscosity::Evaluation::FinishNodeFilter;
+#ifdef AERO_WITH_KOKKOS_GPU
+            if (gpu_) {
+                device_work::check(device_work::aero_device_viscosity(gpu_->viscosity_view(),
+                    gpu_->active_grid().state,gpu_->current_gas(),finish));
+                return;
+            }
+#endif
+            aes_->evaluate(state.data(),nullptr,true,finish);
+        });
+    }
     if (world_.size>1 && !aes_->view().c_des) turbulence_exchange_->transfer(world_,{1,nu,nullptr},device());
 #ifdef AERO_WITH_KOKKOS_GPU
     if (gpu_ && seconds) PartitionGpu::synchronize();
@@ -129,18 +148,10 @@ void PartitionOperator::update_les(const std::vector<double>& state, SolverTimin
 // поэтому обновляем rate и diagonal; межузловые потоки и конвекция SA уже готовы.
 void PartitionOperator::refresh_accepted_ddes(const std::vector<double>& state, SolverTimings& timing) {
     if (!ddes_filter_pending_) return;
-    WallTimer timer(timing.counter(SolverTimings::LesClosure));
+    update_les(state,timing,viscosity::Evaluation::FilterOnly);
     world_.local([&] {
         // На подобласти с постоянной длиной без экранирования фильтр не участвует в источнике.
         if (aes_->view().skip_ddes_filter) return;
-        const auto phase = viscosity::Evaluation::FilterOnly;
-#ifdef AERO_WITH_KOKKOS_GPU
-        if (gpu_) {
-            device_work::check(device_work::aero_device_viscosity(gpu_->viscosity_view(),
-                gpu_->active_grid().state,gpu_->current_gas(),phase));
-        } else
-#endif
-            aes_->evaluate(state.data(),grid_.packed.gas,gas_current_,phase);
         sa_apply(sa_step(),Operation::Residual);
     });
     ddes_filter_pending_ = false;
@@ -182,14 +193,14 @@ void PartitionOperator::prepare_sa_convection(const turbulence::Step& step) cons
 }
 // При включённых замерах отделяем ядра SA от асинхронной сборки газового потока.
 double PartitionOperator::evaluate_sa(const std::vector<double> &state, SolverTimings &timing, bool rates_ready, bool rows_ready,
-                                    bool reference_only) {
+                                    bool reference_only,bool intermediate_explicit) {
     auto *seconds = timing.counter(SolverTimings::SaTransport);
 #ifdef AERO_WITH_KOKKOS_GPU
     if (gpu_ && seconds)
         PartitionGpu::synchronize();
 #endif
     WallTimer timer(seconds);
-    const double defect = solve_sa_stage(state, rates_ready, rows_ready, reference_only);
+    const double defect=solve_sa_stage(state,rates_ready,rows_ready,reference_only,intermediate_explicit);
 #ifdef AERO_WITH_KOKKOS_GPU
     if (gpu_ && seconds)
         PartitionGpu::synchronize();
@@ -207,10 +218,12 @@ void PartitionOperator::commit_sa_linear_step(double dt) {
     if (sa_linear_) sa_linear_->commit(dt,sa_history_allowed_);
 }
 // Решает текущую стадию SA с согласованием потоков и диффузии.
-double PartitionOperator::solve_sa_stage(const std::vector<double> &state, bool rates_ready, bool rows_ready, bool reference_only) {
+double PartitionOperator::solve_sa_stage(const std::vector<double> &state, bool rates_ready, bool rows_ready,
+                                         bool reference_only,bool intermediate_explicit) {
     // Для явной стадии достаточно пространственной невязки. В BDF уточняем рабочую
     // вязкость при фиксированном газе до проверки полной невязки нового слоя.
     auto s = sa_step();
+    s.transport.collect_cfl=!intermediate_explicit;
     if (!rates_ready) {
         prepare_sa_convection(s);
         world_.local([&] { sa_apply(s, Operation::Residual); });

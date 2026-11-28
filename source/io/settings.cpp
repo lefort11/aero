@@ -528,6 +528,11 @@ RunSettings read_run_settings(const RunDirectories& directories) {
                     les.f_kh_lim = number(model.take("F_KH_lim"),true);
                     if (les.f_kh_lim>1.) throw std::invalid_argument("turbulence.txt: F_KH_lim must be in [0,1]");
                 }
+                if (kind=="ddes" && les.scale==Scale::Sla && model.contains("sla_shield_epsilon")) {
+                    les.sla_shield_epsilon=number(model.take("sla_shield_epsilon"),true);
+                    if (les.sla_shield_epsilon>=1.)
+                        throw std::invalid_argument("turbulence.txt: sla_shield_epsilon must be in [0,1)");
+                }
             }
             if (kind!="les") {
                 if (run.turbulence.ddes && model.contains("c_des"))

@@ -368,6 +368,10 @@ void PartitionOperator::prepare_viscosity(const MeshPartition& part, const Perio
         }
         return local;
     };
+#ifdef AERO_HAS_TURBULENCE
+    aes_->configure_node_scale(part,seam,frame,world_,{grid_.surfaces,grid_.incidence,grid_.offsets},
+                               grid_.edges,grid_.nodes,volumes_);
+#endif
     aes_->prepare(part,seam,frame,world_,settings,grid_.options.gamma,run.mach,grid_.nodes,locate);
     world_.local([&] {
         for (Id face = grid_.edges; face < grid_.faces; ++face) {
@@ -634,8 +638,10 @@ void PartitionOperator::reserve_gpu(bool compact_buffer, GpuMemoryFit& fit, cons
         coarse_graph_=std::make_shared<multigrid::Aggregates>(grid_,owned.size(),world_.size==1 ? nullptr : owned.data());
 #endif
     // Пробует разместить рабочие данные в доступной памяти GPU.
+    bool compact_gas_cache=false;
     const auto try_layout = [&] {
         gpu_.reset(new PartitionGpu);
+        gpu_->cache_compact_gas(compact_gas_cache);
         layout_gpu(compact_buffer);
         MeshIndex coarse_bytes=0;
 #ifdef AERO_HAS_MULTIGRID
@@ -682,7 +688,27 @@ void PartitionOperator::reserve_gpu(bool compact_buffer, GpuMemoryFit& fit, cons
     };
     if (fit.failed && aes_ && aes_->use_affine_geometry()) {
         const auto previous=fit.layout_bytes;
-        try_compact_geometry();
+#ifdef AERO_HAS_TURBULENCE
+        // Узловой газ обслуживает все грани и материал явной стадии. Сначала
+        // пробуем сохранить его без массива нормалей, затем сверяем размер
+        // той же аффинной геометрии с минимальным набором рабочих массивов.
+        compact_gas_cache=!settings && world_.size==1 && aes_->view().c_des>0.;
+#endif
+        // Узловой газ использует каждое ребро. Сначала пробуем сохранить его,
+        // освобождая необязательные таблицы осреднения материальных коэффициентов.
+        const auto fit_material = [&] {
+            try_compact_geometry();
+            if (fit.failed && !settings && aes_->try_material_cells()) try_compact_geometry();
+            if (fit.failed && !settings && aes_->try_direct_material()) {
+                try_compact_geometry();
+                if (fit.failed) aes_->restore_packed_material();
+            }
+        };
+        fit_material();
+        if (fit.failed && compact_gas_cache) {
+            compact_gas_cache=false;
+            fit_material();
+        }
         std::cout << "GPU rank " << world_.rank << ": compact AES geometry, saved "
                   << previous-fit.layout_bytes << " bytes" << std::endl;
     }
@@ -690,6 +716,15 @@ void PartitionOperator::reserve_gpu(bool compact_buffer, GpuMemoryFit& fit, cons
     if (fit.failed && (!settings || coordinate_jacobian) && aes_ && aes_->use_coordinate_geometry(settings != nullptr)) {
         try_compact_geometry();
         std::cout << "GPU rank " << world_.rank << ": AES using resident vertex coordinates" << std::endl;
+        if (!settings && !fit.failed && aes_->cache_affine_tiles(fit.budget-fit.required)) {
+            // Сначала освобождаем пробный буфер, затем проверяем реальное выделение
+            // всей раскладки. При нехватке свободной памяти возвращаемся к координатам.
+            try_compact_geometry();
+            if (fit.failed) {
+                aes_->cache_affine_tiles(0);
+                try_compact_geometry();
+            }
+        }
     }
     if (aes_ && !fit.failed) aes_->finish_device_geometry();
 #endif
@@ -788,12 +823,18 @@ void PartitionOperator::set_flux_weights(double upwind, double hybrid) {
     }
 }
 
-// Обновляет CFL и согласованный с интегратором параметр MP.
-void PartitionOperator::set_courant(double cfl, bool implicit_time) {
-    grid_.stencil.mp5.alpha = mp5_alpha_for_time_scheme(cfl, implicit_time);
+// При смене CFL печатаем переход и применённый коэффициент MP, если схема его использует.
+void PartitionOperator::set_courant(double previous_cfl, double cfl, bool implicit_time) {
+    auto& mp = grid_.stencil.mp5;
+    mp.alpha = mp5_alpha_for_time_scheme(cfl, implicit_time);
 #ifdef AERO_WITH_KOKKOS_GPU
-    if (gpu_) gpu_->set_alpha(grid_.stencil.mp5.alpha);
+    if (gpu_) gpu_->set_alpha(mp.alpha);
 #endif
+    if (!world_.rank && previous_cfl != cfl) {
+        std::cout << "CFL " << previous_cfl << " -> " << cfl;
+        if (mp.enabled || mp.weno) std::cout << " | MP alpha = " << mp.alpha;
+        std::cout << std::endl;
+    }
 }
 
 // Подключает метки принудительного первого порядка.
@@ -1006,8 +1047,7 @@ void PartitionOperator::halo_host(std::vector<double>& u) {
 
 // Вычисляет потоки на принадлежащих процессу поверхностях и получает остальные от соседей.
 bool PartitionOperator::assemble_fluxes(const std::vector<double>& u, const std::vector<double>& initial,
-                                        SolverTimings& timing, bool trial, bool retry_boundary, bool solve_trial_sa, bool validated_gas) {
-    (void)solve_trial_sa;
+                                        SolverTimings& timing, bool trial, bool retry_boundary, bool intermediate_explicit, bool validated_gas) {
     if (bdf_) bdf_->invalidate_spatial_balance();
 #ifdef AERO_HAS_TURBULENCE
     if(sa_active()) sa_exchange();
@@ -1044,10 +1084,10 @@ bool PartitionOperator::assemble_fluxes(const std::vector<double>& u, const std:
         if (aes_) {
             const auto phase = viscosity::Evaluation::Full;
 #ifdef AERO_WITH_KOKKOS_GPU
-            if (gpu_) gpu_->viscous_fluxes(phase);
+            if (gpu_) gpu_->viscous_fluxes(phase,!intermediate_explicit);
             else
 #endif
-                aes_->evaluate(u.data(), grid_.packed.gas, gas_current_ && grid_.packed.gas, phase);
+                aes_->evaluate(u.data(), grid_.packed.gas, gas_current_ && grid_.packed.gas, phase,!intermediate_explicit);
         }
 #endif
 #ifdef AERO_WITH_KOKKOS_GPU
@@ -1074,7 +1114,7 @@ bool PartitionOperator::assemble_fluxes(const std::vector<double>& u, const std:
 #ifdef AERO_HAS_TURBULENCE
     // Обновляет рабочую вязкость SA вместе с пробным газовым состоянием.
     const auto update_sa=[&] {
-        if (sa_active() && sa_dt_ == 0.) evaluate_sa(u,timing);
+        if (sa_active() && sa_dt_ == 0.) evaluate_sa(u,timing,false,false,false,intermediate_explicit);
     };
 #endif
     if (world_.size == 1) {

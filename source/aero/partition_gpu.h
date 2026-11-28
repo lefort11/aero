@@ -107,6 +107,7 @@ class PartitionGpu {
     double* accepted_state_ = nullptr; // Резервная копия слоя остаётся на карте.
     double* krylov_input_ = nullptr; // Полный локальный вектор с копиями соседних узлов для A*x.
     bool gas_current_ = false; // Для цельной сетки обновление узлов готовит газ одновременно с полем.
+    bool compact_gas_cache_ = false; // В компактной раскладке сохраняем только узловые состояния Роу.
     PinnedBuffer<partition_detail::Index> error_index_; // Индекс сбоя, доступный CPU после окончания стадии.
     // Проверяет статус операции GPU и преобразует ошибку в исключение.
     static void check(aero::gpu::Status status);
@@ -121,6 +122,8 @@ class PartitionGpu {
     static double measure_flux_rate(ResidualOptions options, std::size_t faces, MeshIndex budget);
 
 public:
+    // При планировании отделяем узловой газ от необязательной таблицы нормалей всех рёбер.
+    void cache_compact_gas(bool enable) { compact_gas_cache_=enable; }
     // Инициализирует объект стандартными значениями его полей.
     PartitionGpu() = default;
     // Начальное поле неявного шага может использовать готовую копию для отката.
@@ -173,7 +176,7 @@ public:
     const residual_detail::FaceBatch* stored_faces() const { return device_faces_; }
     void fluxes(const residual_detail::FaceBatch& batch, bool first_order_start);
 #ifdef AERO_HAS_VISCOSITY
-    void viscous_fluxes(viscosity::Evaluation phase);
+    void viscous_fluxes(viscosity::Evaluation phase,bool collect_cfl=true);
 #endif
     void check_fluxes() { check_kernel("flux", true); }
     // Выполняет явную стадию собственных узлов и проверяет допустимость результата.

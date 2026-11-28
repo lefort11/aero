@@ -1,6 +1,6 @@
 #pragma once
 #include "sa.h"
-#include "../residual/residual_detail.h"
+#include "../cv/flux_surface.h"
 
 namespace aero {
 namespace turbulence {
@@ -27,7 +27,7 @@ struct GasFaces {
     // Ориентированная инцидентность узлов и площадок газа.
     residual_detail::FaceIncidence incidence;
     // Смещения узловых строк в таблице инцидентности.
-    IndexArray<residual_detail::Index> offsets;
+    IndexArray<MeshIndex> offsets;
     // Возвращает диапазон площадок данного узла в CSR-таблице.
     AERO_HOST_DEVICE RowRange row(MeshIndex node) const { return {offsets[node], offsets[node + 1]}; }
     // Формирует ориентированный вклад площадки в конвективный оператор SA.

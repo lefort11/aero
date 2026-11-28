@@ -1,0 +1,202 @@
+#include "subgrid/storage.h"
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <unordered_map>
+
+namespace aero {
+namespace turbulence {
+namespace {
+// Проецирует геометрию сетки на те же оси, что и скорость газа.
+Coordinate project(const Coordinate& point,const ResidualFrame& frame,unsigned dim) {
+    Coordinate result{};
+    for (unsigned j=0;j<dim;++j) {
+        const auto a=frame.axis[j];
+        result[j]=a.x*point[0]+a.y*point[1]+a.z*point[2];
+    }
+    return result;
+}
+// Одна физическая сущность посещается один раз для каждой примыкающей вершины.
+// Центр строим относительно первой вершины, чтобы сохранить точность на сдвинутой сетке.
+template<class Visit>
+void visit_geometry(const MeshPartition& part,const ResidualFrame& frame,const Processes& world,
+                    bool directional,Visit visit) {
+    const auto m=part.mesh.view();
+    const auto entity=[&](MeshIndex id,MeshIndexSpan vertices) {
+        const auto first=*std::min_element(vertices.begin(),vertices.end(),
+            [&](MeshIndex a,MeshIndex b){return part.nodes[a]<part.nodes[b];});
+        if (world.size>1 && part.node_owners[first]!=world.rank) return;
+        const auto origin=m.coordinate(first);
+        Coordinate delta{};
+        for(auto n:vertices) delta=delta+(m.coordinate(n)-origin);
+        const auto center=origin+delta*(1./static_cast<double>(vertices.size));
+        for(auto n:vertices)
+            visit(n,id,project(center,frame,m.dimension),project((origin-m.coordinate(n))+delta*(1./static_cast<double>(vertices.size)),frame,m.dimension),0.);
+    };
+    if (directional) {
+        for(MeshIndex c=0;c<m.cell_count;++c) entity(c,m.cell_nodes(c));
+        for(MeshIndex f=0;f<m.face_count;++f) entity(m.cell_count+f,m.face_nodes(f));
+    } else {
+        for(MeshIndex e=0;e<m.edge_count;++e) {
+            const auto a=m.edge_begin[e],b=m.edge_end[e];
+            const auto first=part.nodes[a]<part.nodes[b] ? a : b;
+            if (world.size>1 && part.node_owners[first]!=world.rank) continue;
+            const double length=coordinate_length(m.coordinate(b)-m.coordinate(a));
+            visit(a,e,Coordinate{},Coordinate{},length);
+            visit(b,e,Coordinate{},Coordinate{},length);
+        }
+    }
+}
+// При склейке узлов координаты центров нужны относительно физической копии узла.
+struct Sample {
+    MeshIndex node; // Глобальный номер расчётного узла.
+    Coordinate delta; // Смещение центра относительно примыкающей физической вершины.
+    double edge; // Длина ребра для ненаправленных min и max.
+};
+}
+// Общая нумерация на целой сетке позволяет всем узлам читать один экземпляр центра.
+// Через MPI пересылаем только требуемую геометрию владельцу соответствующего узла.
+void NodeScaleStorage::prepare(NodeScale& g,const MeshPartition& part,const PeriodicPartition* seam,
+                             const ResidualFrame& frame,const Processes& world,Scale scale,MeshIndex rows) {
+    g.active=true;
+    if (scale==Scale::Vol) return;
+    const bool directed=scale!=Scale::Min && scale!=Scale::Max;
+    if (!directed) length_.assign(rows,scale==Scale::Min ? std::numeric_limits<double>::infinity() : 0.);
+    const auto edge=[&](MeshIndex n,double length) {
+        length_[n]=scale==Scale::Min ? std::min(length_[n],length) : std::max(length_[n],length);
+    };
+    if (world.size==1 && (!seam || seam->ids.size()==part.nodes.size())) {
+        const auto slot=[&](MeshIndex n){return seam ? seam->node_dof[n] : n;};
+        if (directed) {
+            const auto mesh=part.mesh.view();
+            centers_.resize(mesh.cell_count+mesh.face_count);
+            offsets_.assign(rows+1,0);
+            visit_geometry(part,frame,world,true,[&](MeshIndex n,MeshIndex id,Coordinate center,Coordinate,double) {
+                centers_[id]=center;
+                ++offsets_[slot(n)+1];
+            });
+            for(MeshIndex i=0;i<rows;++i) offsets_[i+1]+=offsets_[i];
+            indices_.resize(offsets_.back());
+            auto next=offsets_;
+            visit_geometry(part,frame,world,true,[&](MeshIndex n,MeshIndex id,Coordinate,Coordinate,double) {
+                indices_[next[slot(n)]++]=id;
+            });
+        } else visit_geometry(part,frame,world,false,[&](MeshIndex n,MeshIndex,Coordinate,Coordinate,double length) {
+            edge(slot(n),length);
+        });
+    } else {
+        Processes::Messages outgoing(world.size);
+        std::map<MeshIndex,MeshIndex> slots;
+        const auto& ids=seam ? seam->ids : part.nodes;
+        for(MeshIndex n=0;n<ids.size();++n) slots.emplace(ids[n],n);
+        world.local([&]{
+            visit_geometry(part,frame,world,directed,[&](MeshIndex n,MeshIndex,Coordinate,Coordinate offset,double length){
+                const auto slot=seam ? seam->node_dof[n] : n;
+                const int owner=seam ? seam->owners[slot] : part.node_owners[n];
+                const Sample entry{ids[slot],offset,length};
+                outgoing[owner].append(reinterpret_cast<const char*>(&entry),sizeof(entry));
+            });
+        });
+        const auto incoming=world.exchange(outgoing);
+        world.local([&]{
+            std::vector<std::vector<Coordinate>> points(directed ? rows : 0);
+            for(const auto& data:incoming) {
+                if (data.size()%sizeof(Sample)) throw MeshError("SGS: incomplete node geometry");
+                for(size_t pos=0;pos<data.size();pos+=sizeof(Sample)) {
+                    Sample item;
+                    std::memcpy(&item,data.data()+pos,sizeof(item));
+                    const auto n=slots.at(item.node);
+                    if (directed) points[n].push_back(item.delta);
+                    else edge(n,item.edge);
+                }
+            }
+            if (directed) {
+                offsets_.push_back(0);
+                for(const auto& row:points) {
+                    centers_.insert(centers_.end(),row.begin(),row.end());
+                    offsets_.push_back(centers_.size());
+                }
+            }
+        });
+    }
+    g.centers=centers_.data();
+    g.offsets=offsets_.data();
+    g.indices=indices_.empty() ? nullptr : indices_.data();
+    g.edge_length=length_.data();
+    if (scale==Scale::Sla || scale==Scale::OmegaTilde) {
+        bounds_.resize(rows);
+        parallel_for(rows,[&](MeshIndex n) {
+            const auto begin=offsets_[n],size=offsets_[n+1]-begin;
+            if (size<5 || size>255) return;
+            LongestPairs pairs;
+            const auto list=g.points(n);
+            for(unsigned i=1;i<size;++i) for(unsigned j=0;j<i;++j) {
+                const auto d=list.point(i)-list.point(j);
+                pairs.consider(i,j,dot3(d,d));
+            }
+            auto& bound=bounds_[n];
+            bound.set_upper(pairs.square[4]);
+            for(unsigned k=0;k<4;++k) {
+                bound.left[k]=static_cast<unsigned char>(pairs.left[k]);
+                bound.right[k]=static_cast<unsigned char>(pairs.right[k]);
+            }
+        });
+        g.bounds=bounds_.data();
+        directions_.resize(rows);
+        g.directions=directions_.data();
+    }
+    compact_centers(g,part.mesh.view().cell_count);
+}
+
+// На обычной сетке центр принадлежит многим узлам. Храним повторяющееся
+// расположение номеров один раз. Порядок центров и их координаты сохраняются.
+void NodeScaleStorage::compact_centers(NodeScale& g,MeshIndex cell_count) {
+    if (indices_.empty() || centers_.size()>UINT32_MAX || indices_.size()>UINT32_MAX) return;
+    const auto rows=offsets_.size()-1;
+    const size_t before=(indices_.size()+offsets_.size())*sizeof(std::uint32_t);
+    if (rows*sizeof(CenterAddress)>=before) return;
+    std::unordered_multimap<std::uint64_t,std::uint32_t> registry;
+    std::vector<CenterAddress> address(rows);
+    std::vector<CenterPattern> patterns;
+    std::vector<std::uint32_t> relative,row;
+    for (MeshIndex n=0;n<rows;++n) {
+        const auto begin=indices_.begin()+offsets_[n],end=indices_.begin()+offsets_[n+1];
+        const auto face=std::lower_bound(begin,end,cell_count);
+        const auto split=static_cast<std::uint32_t>(face-begin);
+        const auto cell_base=begin!=face ? static_cast<std::uint32_t>(*begin) : 0u;
+        const auto face_base=face!=end ? static_cast<std::uint32_t>(*face) : 0u;
+        row.clear();
+        std::uint64_t hash=split;
+        for(auto p=begin;p!=end;++p) {
+            const auto delta=static_cast<std::uint32_t>(*p)-(p<face ? cell_base : face_base);
+            row.push_back(delta);
+            hash=(hash^delta)*UINT64_C(1099511628211);
+        }
+        auto form=static_cast<std::uint32_t>(patterns.size());
+        const auto candidates=registry.equal_range(hash);
+        for(auto p=candidates.first;p!=candidates.second;++p) {
+            const auto& candidate=patterns[p->second];
+            if (candidate.cells==split && candidate.count==row.size() &&
+                std::equal(row.begin(),row.end(),relative.begin()+candidate.first)) {
+                form=p->second;
+                break;
+            }
+        }
+        if (form==patterns.size()) {
+            patterns.push_back({static_cast<std::uint32_t>(relative.size()),split,static_cast<std::uint32_t>(row.size())});
+            relative.insert(relative.end(),row.begin(),row.end());
+            registry.emplace(hash,form);
+            if (address.size()*sizeof(CenterAddress)+patterns.size()*sizeof(CenterPattern)
+                +relative.size()*sizeof(std::uint32_t)>=before) return;
+        }
+        address[n]={cell_base,face_base,form};
+    }
+    address_.swap(address); patterns_.swap(patterns); relative_.swap(relative);
+    g.address=address_.data(); g.patterns=patterns_.data(); g.relative=relative_.data();
+    g.offsets=nullptr; g.indices=nullptr;
+    std::vector<MeshIndex>().swap(offsets_);
+    std::vector<MeshIndex>().swap(indices_);
+}
+}
+}

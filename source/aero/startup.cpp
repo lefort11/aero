@@ -102,6 +102,8 @@ void show_settings(const RunSettings& r) {
         if (t.uses_sigma()) std::cout << "\nc_sigma = " << t.les.c_sigma;
         if (t.les.scale==turbulence::Scale::Sla)
             std::cout << "\nswitch_on_vtm = " << (t.les.switch_on_vtm ? "on" : "off") << "\nF_KH_lim = " << t.les.f_kh_lim;
+        if (t.ddes && t.les.scale==turbulence::Scale::Sla && t.les.sla_shield_epsilon>0.)
+            std::cout << "\nsla_shield_epsilon = " << t.les.sla_shield_epsilon;
         std::cout << "\npr_t = " << t.prandtl;
     }
 #endif

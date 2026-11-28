@@ -200,8 +200,10 @@ void PartitionGpu::layout(residual_detail::Geometry g,
             g.packed.tiles = storage_.allocate(count, static_cast<const residual_detail::WenoEdgeTile<3>*>(g.packed.tiles));
         g.packed.remaining = storage_.allocate(g.packed.count, g.packed.remaining);
     }
+    const bool cache_normals=g.packed.state_nodes!=0;
+    if (compact_gas_cache_) g.packed.state_nodes=state_nodes;
     g.packed.gas = storage_.allocate<EulerState>(g.packed.state_nodes);
-    g.packed.normals = storage_.allocate<residual_detail::FaceNormal>(g.packed.state_nodes ? g.edges : 0);
+    g.packed.normals = storage_.allocate<residual_detail::FaceNormal>(cache_normals ? g.edges : 0);
     cache_bytes_=storage_.used-cache_start;
     // Граничные условия обращаются к исходному полю лишь на физических площадках.
     // Сохраняем отображение на CPU до замены адреса геометрии адресом устройства.
@@ -217,6 +219,7 @@ void PartitionGpu::layout(residual_detail::Geometry g,
     g.surfaces = upload_records<residual_detail::Surface32>(storage_,g.faces,g.surfaces.wide);
     g.incidence = upload_records<residual_detail::OrientedFace32>(storage_,g.offsets[g.nodes],g.incidence.wide);
     g.offsets = upload_indices(storage_,g.nodes+1,g.offsets.wide);
+    grid_.volumes = storage_.allocate(g.nodes, volumes);
     g.patches = upload_boundary_patches(storage_, g.patches);
     if (!storage_.base) compact_slopes_.prepare(g.stencil);
     const auto exceptions=compact_slopes_.bind(g.stencil);
@@ -239,6 +242,8 @@ void PartitionGpu::layout(residual_detail::Geometry g,
         g.options.wall = storage_.upload(aes_->wall);
 #ifdef AERO_HAS_TURBULENCE
         viscous_grid_.no_slip=g.options.wall;
+        viscous_grid_.node_scale.graph={g.surfaces,g.incidence,g.offsets};
+        viscous_grid_.node_scale.volume=grid_.volumes;
         // На одном процессе обновляются все узлы. Соседние значения MPI могут
         // измениться при обмене, поэтому там материал готовится после обмена.
         if (whole_mesh && g.packed.state_nodes && g.packed.state_nodes==owned.size())
@@ -247,7 +252,6 @@ void PartitionGpu::layout(residual_detail::Geometry g,
     }
 #endif
     grid_.geometry = g;
-    grid_.volumes = storage_.allocate(g.nodes, volumes);
     grid_.computed = whole_mesh ? nullptr : storage_.upload(computed);
     grid_.owned = whole_mesh ? nullptr : storage_.upload(owned);
     grid_.computed_count = computed.size();
@@ -322,6 +326,9 @@ void PartitionGpu::upload_state(const std::vector<double>& state, const std::vec
     if (grid_.geometry.packed.normals)
         residual_detail::gpu_prepare_face_normals(grid_.geometry);
 #ifdef AERO_HAS_VISCOSITY
+    if (viscous_grid_.affine_cells && viscous_grid_.tetra.cells)
+        std::cout << "GPU AES: affine cells " << viscous_grid_.affine_cells
+                  << " of " << viscous_grid_.cell_count << std::endl;
     if (viscous_grid_.tetra.cached_cells)
         device_work::check(device_work::aero_device_prepare_tetra_volumes(viscous_grid_));
 #endif
@@ -412,12 +419,14 @@ void PartitionGpu::fluxes(const residual_detail::FaceBatch& batch, bool first_or
     residual_detail::gpu_face_fluxes(batch, grid_.bad, nullptr, first_order_start ? nullptr : device_faces_);
 }
 #ifdef AERO_HAS_VISCOSITY
-void PartitionGpu::viscous_fluxes(viscosity::Evaluation phase) {
+void PartitionGpu::viscous_fluxes(viscosity::Evaluation phase,bool collect_cfl) {
 #ifdef AERO_HAS_TURBULENCE
     if (phase == viscosity::Evaluation::Full && stage_material_current())
         phase = viscosity::Evaluation::CurrentMaterial;
 #endif
-    device_work::check(device_work::aero_device_viscosity(viscous_grid_,grid_.state,grid_.geometry.packed.gas,phase));
+    auto stage=viscous_grid_;
+    stage.collect_cfl=collect_cfl;
+    device_work::check(device_work::aero_device_viscosity(stage,grid_.state,grid_.geometry.packed.gas,phase));
 }
 #endif
 // Выполняет явную стадию собственных узлов и проверяет допустимость результата.

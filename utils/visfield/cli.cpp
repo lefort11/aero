@@ -49,27 +49,28 @@ bool same_file(const char* input, const char* output) {
 }
 // Печатает синтаксис запуска и доступные параметры утилиты.
 void usage(std::ostream& out) {
-    out << "Usage: visfield MESH [FIELDS] OUTPUT.{plt,vtk} [--threads N]\n\n"
+    out << "Usage: visfield MESH OUTPUT.{plt,vtk} [--threads N]\n"
+           "       visfield MESH FIELDS [OUTPUT.{plt,vtk}] [--threads N] [--transient]\n\n"
            "  MESH        Native AEROMESH v2/v3 or a .submesh plane slice.\n"
            "  FIELDS      Optional AEROFIELDS v1: text, binary or LZMA.\n"
            "  OUTPUT      .vtk writes binary VTK Legacy. .plt writes binary Tecplot 360.\n"
+           "              With name.fields, defaults to name.plt beside the snapshot.\n"
            "  --threads N Positive thread count (default: OpenMP runtime settings).\n"
+           "  --transient Write Tecplot time strands for animation (default: static zones).\n"
            "  -h, --help  Show this help.\n\n"
            "Mesh SHA-256 must match. Coordinates use the original mesh units.\n"
            "A successful export replaces an existing output file.\n"
            "OpenMP: "
         << (tecplot::openmp_available() ? "enabled" : "disabled (one thread)") << "\n";
 }
-// Сравнивает расширение VTK без учёта регистра на всех платформах.
-bool vtk_path(const std::string& path) {
-    if (path.size() < 4) return false;
-    auto suffix = path.substr(path.size() - 4);
-    std::transform(suffix.begin(), suffix.end(), suffix.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return suffix == ".vtk";
+// Сравнивает расширение пути с заданным в нижнем регистре, включая точку.
+bool has_extension(const std::string& path, const std::string& extension) {
+    return path.size() >= extension.size() &&
+           std::equal(extension.rbegin(), extension.rend(), path.rbegin(),
+                      [](char expected, unsigned char actual) { return expected == std::tolower(actual); });
 }
 // Проверяет привязку внешнего снимка и публикует готовый VTK через временный файл.
-void export_vtk(const char* path, const Mesh& mesh, const FieldSnapshot* fields) {
+void export_vtk(const std::string& path, const Mesh& mesh, const FieldSnapshot* fields) {
     if (fields) fields->check_mesh(mesh);
     StagedFieldFile staged(path);
     std::ofstream stream(staged.temporary(), std::ios::binary);
@@ -113,23 +114,33 @@ int run_cli(int argc, const char* const* argv, std::ostream& out, std::ostream& 
             return 1;
         }
         tecplot::Options options;
-        if (end_paths < argc) {
-            if (std::string(argv[end_paths]) != "--threads" || argc - end_paths != 2) {
+        options.time_strands = false; // Обычный запуск экспортирует один снимок для работы с отдельными зонами.
+        for (int i = end_paths; i < argc; ++i) {
+            const std::string flag = argv[i];
+            if (flag == "--threads" && !options.threads && i + 1 < argc)
+                options.threads = positive(argv[++i]);
+            else if (flag == "--transient" && !options.time_strands)
+                options.time_strands = true;
+            else {
                 usage(err);
                 return 1;
             }
-            options.threads = positive(argv[end_paths + 1]);
         }
         if (!tecplot::openmp_available() && options.threads > 1)
             throw ExportError("This build has no OpenMP; use --threads 1");
-        const std::string input=argv[1];
-        const bool slice=input.size()>=8 && input.compare(input.size()-8,8,".submesh")==0;
-        const Mesh mesh = slice ? Submesh::read(input).mesh : Mesh::read(input);
-        const char* path = argv[end_paths - 1];
-        const bool vtk_output = vtk_path(path);
-        for (int i = 1; i < end_paths - 1; ++i)
-            if (same_file(argv[i], path)) throw ExportError("Output path refers to an input file");
-        if (end_paths == 4) {
+        // При двух путях расширение .fields распознаёт снимок. Для других расширений
+        // действует прежний вызов «сетка, выход». Три пути всегда заданы явно.
+        const bool default_output = end_paths == 3 && has_extension(argv[2], ".fields");
+        const bool with_fields = end_paths == 4 || default_output;
+        const std::string path = default_output ? visualization_filename(argv[2], ".plt") : argv[end_paths - 1];
+        const bool vtk_output = has_extension(path, ".vtk");
+        if (options.time_strands && (!with_fields || vtk_output))
+            throw ExportError("--transient requires a field snapshot and Tecplot output");
+        if (same_file(argv[1], path.c_str()) || (with_fields && same_file(argv[2], path.c_str())))
+            throw ExportError("Output path refers to an input file");
+        const std::string input = argv[1];
+        const Mesh mesh = has_extension(input, ".submesh") ? Submesh::read(input).mesh : Mesh::read(input);
+        if (with_fields) {
             const FieldSnapshot fields = FieldSnapshot::read(argv[2]);
             if (vtk_output) export_vtk(path, mesh, &fields);
             else tecplot::write(path, mesh, fields, options);

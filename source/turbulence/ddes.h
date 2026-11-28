@@ -16,6 +16,15 @@ struct DdesPoint {
         const double q=x*x;
         return x*(135135.+q*(17325.+q*(378.+q))) / (135135.+q*(62370.+q*(3150.+28.*q)));
     }
+    // Вычисляет 1-f_d для защиты пограничного слоя по градиенту скорости
+    // и отношению полной кинематической вязкости к квадрату расстояния до стены.
+    AERO_HOST_DEVICE double protected_fraction(double inverse_wall,double total_nu,double kappa) const {
+        if (inverse_wall<=0.) return 0.;
+        if (gradient_norm==0.) return 1.;
+        const double rd=(total_nu*inverse_wall)*(inverse_wall/gradient_norm)/(kappa*kappa);
+        const double arg=8.*rd;
+        return arg>=4. ? 1. : shielding_fraction(arg*arg*arg);
+    }
     // Формулы (6)–(8) Spalart et al., DOI 10.1007/s00162-006-0015-0.
     // inverse_wall равен нулю при отсутствии стенок и отрицателен на самой стенке.
     AERO_HOST_DEVICE double inverse_length(double inverse_wall, double total_nu, double kappa) const {
@@ -23,13 +32,10 @@ struct DdesPoint {
         if (inverse_wall==0.) return grid_length>0. ? 1./grid_length : -1.;
         const double wall_length=1./inverse_wall;
         if (grid_length>=wall_length || gradient_norm==0.) return inverse_wall;
-        const double rd=(total_nu*inverse_wall)*(inverse_wall/gradient_norm)/(kappa*kappa);
-        const double arg=8.*rd;
-        // При arg >= 4 значение tanh(arg³) округляется до единицы в double.
-        if (arg>=4.) return inverse_wall;
-        const double protected_fraction=shielding_fraction(arg*arg*arg);
+        const double protection=protected_fraction(inverse_wall,total_nu,kappa);
+        if (protection==1.) return inverse_wall;
         // Эта форма сохраняет малый сеточный масштаб вдали от стенки.
-        const double length=grid_length+protected_fraction*(wall_length-grid_length);
+        const double length=grid_length+protection*(wall_length-grid_length);
         return length>0. ? 1./length : -1.;
     }
 };

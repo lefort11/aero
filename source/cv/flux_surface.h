@@ -37,6 +37,39 @@ struct Surface32 {
         return {s.begin,s.end,s.patch,{s.area[0],s.area[1],s.area[2]},s.measure,s.use_nodal_traces};
     }
 };
+// Запись списка узла хранит номер поверхности и направление её нормали относительно узла.
+struct OrientedFace {
+    MeshIndex encoded; // Младший бит отмечает нормаль, направленную внутрь контрольного объёма.
+
+    // Создаёт ссылку на площадку с положительной ориентацией для текущего узла.
+    AERO_HOST_DEVICE static OrientedFace outward(MeshIndex face) { return {2 * face}; }
+    // Создаёт ссылку на площадку с отрицательной ориентацией для текущего узла.
+    AERO_HOST_DEVICE static OrientedFace inward(MeshIndex face) { return {2 * face + 1}; }
+    // При плотном обходе k уже является номером грани. Выделенная группа
+    // или подобласть MPI передаёт свой список; для GPU достаточно его адреса.
+    AERO_HOST_DEVICE MeshIndex face() const { return encoded / 2; }
+
+    // Приводит компоненту сохранённого потока к наружной нормали этого узла.
+    AERO_HOST_DEVICE double outward_flux(double component) const {
+        return (encoded & 1) ? -component : component;
+    }
+};
+// Младший бит ориентации хранится вместе с номером площадки, как в исходном графе.
+struct OrientedFace32 {
+    // Номер площадки с закодированным знаком ориентации.
+    std::uint32_t encoded;
+    // Распакованный тип для чтения записи ядром.
+    using View=OrientedFace;
+    // Бит ориентации тоже должен помещаться в упакованное слово.
+    static bool fits(OrientedFace f) { return f.encoded<=UINT32_MAX; }
+    // Сужает только предварительно проверенное кодированное вхождение.
+    static OrientedFace32 pack(OrientedFace f) { return {static_cast<std::uint32_t>(f.encoded)}; }
+    // Сохраняет исходный широкий формат.
+    AERO_HOST_DEVICE static OrientedFace view(OrientedFace f) { return f; }
+    // Расширяет номер вместе с битом ориентации перед адресной арифметикой.
+    AERO_HOST_DEVICE static OrientedFace view(OrientedFace32 f) { return {f.encoded}; }
+};
+using FaceIncidence=CompactTable<OrientedFace,OrientedFace32>;
 using SurfaceTable=CompactTable<Surface,Surface32>;
 }
 }
