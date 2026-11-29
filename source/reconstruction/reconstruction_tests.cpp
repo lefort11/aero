@@ -1800,6 +1800,28 @@ int main(int argc, char** argv) {
                 near(mp5::increment(f,l,c,r,alpha),left);
             }
     });
+    add("MP5-MP6 counts each partially limited side as skipped", [] {
+        const Mp5Settings settings{true, false, false, 4.};
+        // При f=4 полином проходит, при f=4.0003 он частично ограничен к нулю.
+        const double partial = 4.0003;
+        const double raw = mp5::linear(partial, 1., 0., 1.);
+        const double limited = mp5::increment(partial, 1., 0., 1., settings.alpha);
+        require(std::abs(limited) > 0. && std::abs(limited) < std::abs(raw), "Expected partial MP limiting");
+        for (bool skip_l : {false, true}) for (bool skip_r : {false, true}) {
+            const double fl = skip_l ? partial : 4., fr = skip_r ? partial : 4.;
+            const double expected = 1. - .5 * (skip_l + skip_r);
+            mp6::Correction q;
+            double left = 0., right = 0.;
+            mp6::prepare_wave<false,false>(fl,1.,0.,1.,fr,settings,.5,q,left,right);
+            near(q.active, expected, 0.);
+            left = 2.;
+            right = -3.;
+            mp6::prepare_wave<false,true>(fl,1.,0.,1.,fr,settings,.5,q,left,right);
+            near(q.active, expected, 0.);
+            near(left, 2., 0.);
+            near(right, -3., 0.);
+        }
+    });
     add("MP6 mean limiter is continuous for either sign and respects local bounds", [] {
         const double eps = mp6::mean_tolerance;
         const mp5::Bounds fixed = {0., 0.}, free = {-1., 1.};
@@ -1944,8 +1966,9 @@ int main(int argc, char** argv) {
         // Эталон вычислен прямой двухпроходной формулой при h=0.75 и alpha=1.
         const aero::FixedMatrix<double,5,5> slopes = {{.4,.3,.01,-.5,-.1, .3,.7,-.09,-.6,-.4,
                                      .7,-.3,.25,-.2,-.6, -.1,1.2,-.2,-.8,-.9, 1.,-.4,.6,.1,-.3}};
-        const aero::FixedTensor<double,3,2,5> expected = {{.349166666666667,.504166666666667,-.041166666666667,-.559166666666667,-.066666666666667,
-             .4625,.0575,.064166666666667,-.4325,-.16,
+        // В MP5 фактическое ограничение даёт active = (1, .5, 1, 1, .5).
+        const aero::FixedTensor<double,3,2,5> expected = {{.344791666666667,.495104166666667,-.042291666666667,-.562291666666667,-.054166666666667,
+             .458125,.0809375,.063041666666667,-.435625,-.1625,
             .353218333224483,.495104166666667,-.044252981410357,-.562291666666667,-.054166666666667,
              .456569000065310,.0809375,.067235962206430,-.435625,-.1625,
             .356319700409143,.495104166666667,-.046496969964287,-.562291666666667,-.054166666666667,

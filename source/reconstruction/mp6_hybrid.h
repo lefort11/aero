@@ -51,8 +51,8 @@ struct Correction {
     }
 
     // Обе стороны передают интервалы, уже содержащие принятые приращения.
-    AERO_HOST_DEVICE double prepare(double left, double right, double raw_l, double raw_r, double skip_l,
-                                    double skip_r, double center, double h, mp5::Bounds l, mp5::Bounds r) {
+    AERO_HOST_DEVICE double prepare(double left, double right, double raw_l, double raw_r, bool skip_l,
+                                    bool skip_r, double center, double h, mp5::Bounds l, mp5::Bounds r) {
         active = 1 - .5 * (skip_l + skip_r);
         ds = h * (1 + (1 - h) * active) * (center - .5 * (left + right));
         dd = .5 * h * active * ((raw_l - left) - (raw_r - right));
@@ -110,7 +110,6 @@ KOKKOS_FORCEINLINE_FUNCTION double prepare_wave(double fl, double l, double c, d
                                                         double &left, double &right) {
     const double alpha = settings.alpha;
     const mp5::Candidate raw_l(fl, l, c, r, alpha), raw_r(fr, r, c, l, alpha);
-    double skip_l = 1.-raw_l.weight, skip_r = 1.-raw_r.weight;
     // В центре обе стороны видят одну кривизну с противоположным знаком.
     // На GPU сравниваем модули конечных double по их двоичному представлению.
     const double shared = mp5::curvature<true>(c - l, r - c);
@@ -118,20 +117,23 @@ KOKKOS_FORCEINLINE_FUNCTION double prepare_wave(double fl, double l, double c, d
     // формулой LC, затем на GPU пересекаем готовые интервалы через упорядоченные ключи.
     auto bl = mp5::bounds<true, false>(fl, l, c, alpha, shared);
     auto br = mp5::bounds<true, false>(fr, r, c, alpha, -shared);
+    bool skip_l, skip_r;
     if (weno) {
         const WenoIndicators li(c, l), ri(c, r);
-        bool nonlinear_l, nonlinear_r;
         // Нулевой интервал фиксирует значение на грани даже на скачке. Для общего веса
         // сохраняем решение датчика WENO на каждой стороне.
         left = mpweno5::bounded_candidate<anchored>(fl, l, c, r, WenoIndicators(l, fl).outer, li.inner, ri.outer,
-                                          settings.correction, bl, nonlinear_l, raw_l.value, anchored ? left : 0., alpha);
+                                          settings.correction, bl, skip_l, raw_l.value, anchored ? left : 0., alpha);
         right = mpweno5::bounded_candidate<anchored>(fr, r, c, l, WenoIndicators(r, fr).outer, ri.inner, li.outer,
-                                           settings.correction, br, nonlinear_r, raw_r.value, anchored ? right : 0., alpha);
-        skip_l = nonlinear_l;
-        skip_r = nonlinear_r;
-    } else if (!anchored) {
-        left = raw_l.limited(bl);
-        right = raw_r.limited(br);
+                                           settings.correction, br, skip_r, raw_r.value, anchored ? right : 0., alpha);
+    } else {
+        const double limited_l = raw_l.limited(bl), limited_r = raw_r.limited(br);
+        skip_l = limited_l != raw_l.value;
+        skip_r = limited_r != raw_r.value;
+        if (!anchored) {
+            left = limited_l;
+            right = limited_r;
+        }
     }
     // Гибрид включает принятый базовый след каждой стороны в её интервал,
     // в том числе при частичном ограничении и после поворота локального базиса.
