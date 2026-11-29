@@ -83,6 +83,9 @@ struct RunSettings {
     Stabilization stabilization; // Управление откатом шага и локальным порядком.
     double cfl;                           // Число Куранта для шага по времени.
     bool cell_height_cfl = true;          // Шаг по высоте ячейки; false включает сумму по площадкам.
+#ifdef AERO_HAS_TURBULENCE
+    bool cfl_gas_only = false;            // Выбирать общий и локальный шаг только по уравнениям газа.
+#endif
     std::uint64_t control_every = 16; // Интервал проверки control.txt в принятых шагах. Ноль отключает управление.
     double t_fo = 0.; // До этого времени (псевдовремени для steady) весь расчёт идёт с первым порядком по пространству.
     std::uint64_t steps_fo = 0; // Число принятых шагов с первым порядком с начала расчёта.

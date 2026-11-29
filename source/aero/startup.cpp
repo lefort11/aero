@@ -83,6 +83,9 @@ void show_settings(const RunSettings& r) {
               << "\nupw_coeff = " << r.upw_coeff << "\ntrace_ratio_min = " << r.trace_ratio_min << "\ntrace_ratio_max = " << r.trace_ratio_max
               << "\ngamma = " << r.gamma << "\ncfl = " << r.cfl
               << "\ncfl_method = " << (r.cell_height_cfl ? "height" : "spectral");
+#ifdef AERO_HAS_TURBULENCE
+    std::cout << "\ncfl_gas_only = " << (r.cfl_gas_only ? "on" : "off");
+#endif
 #ifdef AERO_HAS_VISCOSITY
     if (r.viscosity.law != "off") {
         const auto& v = r.viscosity;

@@ -349,6 +349,7 @@ void PartitionOperator::prepare_viscosity(const MeshPartition& part, const Perio
         aes_.reset(new viscosity::Aes);
         if (run.use_cuda) aes_->prepare_device_geometry();
 #ifdef AERO_HAS_TURBULENCE
+        cfl_gas_only_ = run.cfl_gas_only;
         aes_->configure_les(run.turbulence,settings.prandtl,run.use_cuda,
                             world_.size==1 && !run.uses_implicit_time());
 #endif
@@ -1053,6 +1054,9 @@ void PartitionOperator::halo_host(std::vector<double>& u) {
 // Вычисляет потоки на принадлежащих процессу поверхностях и получает остальные от соседей.
 bool PartitionOperator::assemble_fluxes(const std::vector<double>& u, const std::vector<double>& initial,
                                         SolverTimings& timing, bool trial, bool retry_boundary, bool intermediate_explicit, bool validated_gas) {
+#ifndef AERO_HAS_VISCOSITY
+    (void)intermediate_explicit; // Пропуск сборки диффузионного CFL нужен только вязкому оператору.
+#endif
     if (bdf_) bdf_->invalidate_spatial_balance();
 #ifdef AERO_HAS_TURBULENCE
     if(sa_active()) sa_exchange();
@@ -1354,7 +1358,7 @@ void PartitionOperator::limit_neighbour_steps() {
 residual_detail::FluxCfl PartitionOperator::cfl_grid() const {
     const double* sa_rate = nullptr;
 #ifdef AERO_HAS_TURBULENCE
-    if (sa_active()) sa_rate = sa_step().transport.sa.diagonal;
+    if (sa_limits_step()) sa_rate = sa_step().transport.sa.diagonal;
 #endif
 #ifdef AERO_WITH_KOKKOS_GPU
     if (gpu_) {
@@ -1397,7 +1401,7 @@ double PartitionOperator::prepare_local_steps(double cfl) {
             change.targets = adaptive_step_;
             change.ceiling = hold ? 1. : adaptive_step_.max_factor;
 #ifdef AERO_HAS_TURBULENCE
-            if (sa_active()) {
+            if (sa_limits_step()) {
                 const auto sa = sa_step().transport.sa;
                 change.old_sa = sa.old;
                 change.sa = sa.w;
@@ -1412,7 +1416,7 @@ double PartitionOperator::prepare_local_steps(double cfl) {
                         stencil_rates_ ? stencil_rates_->nodes : nullptr,
                         stencil_rates_ ? stencil_rates_->stride : 0u};
 #ifdef AERO_HAS_TURBULENCE
-            if (sa_active()) feedback.sa_rate = sa_step().transport.sa.rate;
+            if (sa_limits_step()) feedback.sa_rate = sa_step().transport.sa.rate;
 #endif
         }
         const residual_detail::LocalSteadySteps steps{cfl_grid(), scale_after_limit ? 1. : cfl, change, steady_steps_->values,
@@ -1616,7 +1620,7 @@ void PartitionOperator::collect_stencil_rates(const double* sa_rate, const Euler
 #endif
     bool reconstruct_sa = false;
 #ifdef AERO_HAS_TURBULENCE
-    reconstruct_sa = sa_high_order_;
+    reconstruct_sa = sa_rate && sa_high_order_;
 #endif
     const LocalRateLimit feedback{rate_history_,bdf_->spatial_rates(),sa_rate,gas_rate_max_,sa_rate_max_,0.,true,nullptr,0};
     StencilRates work{geometry->stencil, geometry->surfaces, geometry->incidence, geometry->offsets,
@@ -1675,7 +1679,7 @@ double PartitionOperator::steady_residual(std::vector<double>& state, const std:
         if (stencil_rates_ && LocalRateLimit::review_due(rate_samples_)) {
             const double* sa_rate = nullptr;
 #ifdef AERO_HAS_TURBULENCE
-            if (sa_active()) sa_rate = sa_step().transport.sa.rate;
+            if (sa_limits_step()) sa_rate = sa_step().transport.sa.rate;
 #endif
             collect_stencil_rates(sa_rate, fields.flux);
         }

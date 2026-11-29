@@ -269,6 +269,9 @@ private:
     bool les_active() const { return aes_ && aes_->view().les.scale!=turbulence::Scale::Off && !aes_->view().c_des; }
     // Проверяет наличие активного переноса рабочей вязкости SA.
     bool sa_active() const { return aes_ && aes_->view().sa.active; }
+    // Разрешает учитывать диагональ, изменение поля и рост невязки SA при выборе шага.
+    bool sa_limits_step() const { return !cfl_gas_only_ && sa_active(); }
+    bool cfl_gas_only_ = false; // Режим CFL из main.txt для общего шага и LTS.
     // Формирует данные одного шага уравнения SA.
     turbulence::Step sa_step() const;
     // Выполняет выбранную операцию SA на CPU или GPU.

@@ -5,14 +5,12 @@
 
 namespace aero {
 namespace mp6 {
-// В базисе Роу первыми идут левая акустическая и энтропийная характеристики,
-// последней — правая акустическая. Между ними расположены d−1 поперечных характеристик.
-// В локальном векторе состояния или потока те же позиции занимают
-// касательные компоненты импульса, а последнюю позицию занимает энергия.
 enum class MeanLimit { Shared, Transverse };
-// Ограничивает центральную поправку MP6 по допустимым средним на площадке.
+// Все характеристики Роу получают общий вес. В локальных осях грани
+// касательные компоненты импульса (или его потока) ограничиваются отдельно.
+template <bool anchored>
 AERO_HOST_DEVICE inline MeanLimit face_mean_limit(unsigned component, unsigned width) {
-    return component >= 2 && component + 1 < width ? MeanLimit::Transverse : MeanLimit::Shared;
+    return anchored && component >= 2 && component + 1 < width ? MeanLimit::Transverse : MeanLimit::Shared;
 }
 
 // Ниже этого масштаба шум одной характеристики должен лишь постепенно влиять
@@ -80,8 +78,6 @@ struct Correction {
         return ::fmax(dlo, ::fmin(dhi, dd));
     }
 
-    // Поперечную компоненту ограничиваем по её собственному интервалу. Обе акустические
-    // характеристики и энтропийная используют минимальный вес по всем компонентам ребра.
     AERO_HOST_DEVICE void apply(MeanLimit limit, double weight, double &left, double &right) const {
         const bool independent = limit == MeanLimit::Transverse;
         const double proposed = independent ? ds : weight * ds;
@@ -159,9 +155,8 @@ AERO_HOST_DEVICE inline void reconstruct(const FixedMatrix<double,rows,capacity>
         const double c = slopes(0, k), l = slopes(1, k), r = slopes(2, k), fl = slopes(3, k), fr = slopes(4, k);
         const double t = prepare_wave<weno, anchored>(fl, l, c, r, fr, settings, h, corrections[k], left[k], right[k]);
         if (width > 1) {
-            // Общий коэффициент будет умножен на сдвиги акустики и энтропии.
-            // Наибольший из них задаёт масштаб влияния одной компоненты на другую.
-            if (face_mean_limit(k, width) == MeanLimit::Shared)
+            // Наибольший сдвиг среди получателей общего веса задаёт масштаб.
+            if (face_mean_limit<anchored>(k, width) == MeanLimit::Shared)
                 shared_scale = ::fmax(shared_scale, ::fabs(corrections[k].ds));
         } else {
             weight = ::fmin(weight, t);
@@ -181,7 +176,7 @@ AERO_HOST_DEVICE inline void reconstruct(const FixedMatrix<double,rows,capacity>
         }
     }
     for (unsigned k = 0; k < width; ++k)
-        corrections[k].apply(face_mean_limit(k, width), weight, left[k], right[k]);
+        corrections[k].apply(face_mean_limit<anchored>(k, width), weight, left[k], right[k]);
 }
 } // namespace mp6
 } // namespace aero

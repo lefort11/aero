@@ -1817,13 +1817,18 @@ int main(int argc, char** argv) {
                 near(left, 0., 0.);
                 near(right, 0., 0.);
 
-                // Вторая волна сама целиком допустима. Связанная компонента получает
-                // общий вес ребра, а независимая сохраняет всю свою поправку.
+                // Все характеристики получают общий вес, даже если сдвиг целиком допустим.
                 near(large.prepare(0., 0., 0., 0., false, false, .25, 1., free, free), 1.);
                 for (unsigned width : {3u, 4u, 5u})
                     for (unsigned k = 0; k < width; ++k) {
                         left = right = 0.;
-                        large.apply(mp6::face_mean_limit(k, width), weight, left, right);
+                        large.apply(mp6::face_mean_limit<false>(k, width), weight, left, right);
+                        near(left, .25 * expected, 2.e-15);
+                        near(right, .25 * expected, 2.e-15);
+
+                        // В локальных осях касательная компонента имеет собственное ограничение.
+                        left = right = 0.;
+                        large.apply(mp6::face_mean_limit<true>(k, width), weight, left, right);
                         const bool shear = (width >= 4 && k == 2) || (width == 5 && k == 3);
                         const double shift = .25 * (shear ? 1. : expected);
                         near(left, shift, 2.e-15);
@@ -1838,6 +1843,32 @@ int main(int argc, char** argv) {
     });
     add("MP5-MP6 weak transverse perturbation at an acoustic component", check_weak_transverse_mp6<false>);
     add("MPWENO5-MP6 weak transverse perturbation at an acoustic component", check_weak_transverse_mp6<true>);
+    add("MP6 blocked acoustic shift limits every transverse wave", [] {
+        for (unsigned width : {4u, 5u}) for (bool weno : {false, true}) {
+            const Mp5Settings settings{!weno, weno, weno, 4.};
+            FixedMatrix<double,5,5> slopes{};
+            // Симметричный шаблон даёт поперечным волнам только среднюю поправку.
+            const double smooth[] = {1., .75, .75, .6, .6};
+            for (unsigned k = 2; k + 1 < width; ++k)
+                for (unsigned row = 0; row < 5; ++row) slopes(row,k) = smooth[row];
+            double left[5]{}, right[5]{};
+            const auto reconstruct = [&](double h) {
+                if (weno) mp6::reconstruct<true>(slopes,width,settings,h,left,right);
+                else mp6::reconstruct<false>(slopes,width,settings,h,left,right);
+            };
+            reconstruct(0.);
+            const double base = left[2];
+            reconstruct(1.);
+            require(std::abs(left[2] - base) > 1.e-3, "Expected a nonzero transverse correction");
+            // Больший акустический сдвиг при нулевом допустимом интервале обнуляет общий вес.
+            slopes(0,0) = 2.;
+            reconstruct(1.);
+            for (unsigned k = 2; k + 1 < width; ++k) {
+                near(left[k], base);
+                near(right[k], base);
+            }
+        }
+    });
     add("MP6 includes the early MP5 increment on its own side", [] {
         const Mp5Settings settings{true, false, false, 4.};
         // При разных амплитудах оба геометрически подобных шаблона дают ноль.

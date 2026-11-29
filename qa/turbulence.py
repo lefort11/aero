@@ -1,6 +1,7 @@
 """Сверяет перенос SA, влияние турбулентной вязкости на газ и восстановление BDF2."""
 import measurements
 import math
+import re
 import shutil
 from pathlib import Path
 
@@ -81,10 +82,33 @@ def partial_jet(case, args):
     print("OK partial jet profiles and automatic reference_state from gas.txt",flush=True)
 
 
+def check_gas_only_step(case, args):
+    """Проверяет выбор первого шага на одном поле с сильным источником SA-DDES."""
+    for method in ("height", "spectral"):
+        steps = {}
+        for mode in ("default", "off", "on"):
+            command = [args.aero.resolve(), f"--input={case}", f"--output={case}/cfl-{method}-{mode}",
+                       "main:time_scheme=steady", "main:report_every=1", "main:cfl=.03",
+                       f"main:cfl_method={method}", "implicit:local_time_step=off",
+                       "implicit:steady_max_steps=1", "implicit:steady_tol=1e-14",
+                       "implicit:simplified_newton=on", "gas:reynolds=100",
+                       "turbulence:model=DDES", "turbulence:subgridscale=max", "turbulence:c_des=.12"]
+            if mode != "default":
+                command.append(f"main:cfl_gas_only={mode}")
+            log = run(command, success=False)
+            match = re.search(r"Pseudo-time = \S+\s+dt = (\S+)", log)
+            if not match or "pseudo-step limit reached before convergence" not in log:
+                raise AssertionError(log)
+            steps[mode] = float(match[1])
+        if not (steps["default"] == steps["off"] < steps["on"]):
+            raise AssertionError((method, steps))
+
+
 def shear(case, args):
     coords = configure(case, args)
     amplitude, reynolds, ratio = .1, 100., .21
     (case / "init.txt").write_text("initial_type=formula\nrho=1\nux=.1*sin(2*pi*y)\nuy=0\np=1/(1.4*.5^2)\n")
+    check_gas_only_step(case, args)
     common = ["gas:reynolds=100", "main:time_scheme=euler"]
     initial = solve(case,args,"initial",options=[*common,"main:final_time=0"])
     w0 = initial["nu_tilde"][0]

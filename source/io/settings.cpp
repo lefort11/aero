@@ -455,6 +455,10 @@ RunSettings read_run_settings(const RunDirectories& directories) {
         stable.mode = choice(main.take("stabilization"), {"off", "cfl", "low", "on"});
     if (main.contains("cfl_method"))
         run.cell_height_cfl = choice(main.take("cfl_method"), {"height", "spectral"}) == "height";
+#ifdef AERO_HAS_TURBULENCE
+    if (main.contains("cfl_gas_only"))
+        run.cfl_gas_only = choice(lowercase(main.take("cfl_gas_only")), {"on", "off"}) == "on";
+#endif
     if (!stable.active() || main.contains("cfl")) {
         const auto entry = main.take("cfl");
         run.cfl = finite_number(entry);
