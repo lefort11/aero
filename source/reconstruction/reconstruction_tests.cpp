@@ -1843,20 +1843,15 @@ int main(int argc, char** argv) {
                 near(blocked.left, 0., 0.);
                 near(blocked.right, 0., 0.);
 
-                // Все характеристики получают общий вес, даже если сдвиг целиком допустим.
+                // Для поперечной волны весь сдвиг допустим при любом общем весе.
                 near(large.prepare(0., 0., 0., 0., false, false, .25, 1., free, free), 1.);
                 for (unsigned width : {3u, 4u, 5u})
                     for (unsigned k = 0; k < width; ++k) {
-                        const auto wave = large.limited(mp6::face_mean_limit<false>(k, width), weight);
-                        near(wave.left, .25 * expected, 2.e-15);
-                        near(wave.right, .25 * expected, 2.e-15);
-
-                        // В локальных осях касательная компонента имеет собственное ограничение.
-                        const auto local = large.limited(mp6::face_mean_limit<true>(k, width), weight);
+                        const auto wave = large.limited(mp6::face_mean_limit(k, width), weight);
                         const bool shear = (width >= 4 && k == 2) || (width == 5 && k == 3);
                         const double shift = .25 * (shear ? 1. : expected);
-                        near(local.left, shift, 2.e-15);
-                        near(local.right, shift, 2.e-15);
+                        near(wave.left, shift, 2.e-15);
+                        near(wave.right, shift, 2.e-15);
                     }
             }
         }
@@ -1885,7 +1880,7 @@ int main(int argc, char** argv) {
             FixedMatrix<double,5,4> slopes{};
             for (unsigned i = 0; i < 5; ++i) slopes(row[i],0) = shoulder[reverse ? 4-i : i];
             const double smooth[] = {1.,.75,.75,.6,.6};
-            for (unsigned i = 0; i < 5; ++i) slopes(i,2) = smooth[i];
+            for (unsigned i = 0; i < 5; ++i) slopes(i,1) = smooth[i];
             double base_l[4], base_r[4], left[4], right[4];
             if (weno) {
                 mp6::reconstruct<true>(slopes,4,settings,0.,base_l,base_r);
@@ -1896,8 +1891,8 @@ int main(int argc, char** argv) {
             }
             // На плоской стороне закреплено базовое приращение. Здесь d не может
             // компенсировать s, поэтому допустим только s=d=0. Общий вес среднего
-            // обнуляет и чисто среднюю поправку поперечной характеристики.
-            for (unsigned k : {0u, 2u}) {
+            // обнуляет и чисто среднюю поправку энтропийной характеристики.
+            for (unsigned k : {0u, 1u}) {
                 near(left[k], base_l[k]);
                 near(right[k], base_r[k]);
             }
@@ -2005,29 +2000,39 @@ int main(int argc, char** argv) {
             }
         }
     });
-    add("MP6 blocked acoustic shift limits every transverse wave", [] {
+    add("MP6 shares all waves' mean bounds with acoustics and entropy and limits each shear locally", [] {
         for (unsigned width : {4u, 5u}) for (bool weno : {false, true}) {
             const Mp5Settings settings{!weno, weno, weno, 4.};
             FixedMatrix<double,5,5> slopes{};
-            // Симметричный шаблон даёт поперечным волнам только среднюю поправку.
             const double smooth[] = {1., .75, .75, .6, .6};
-            for (unsigned k = 2; k + 1 < width; ++k)
-                for (unsigned row = 0; row < 5; ++row) slopes(row,k) = smooth[row];
-            double left[5]{}, right[5]{};
-            const auto reconstruct = [&](double h) {
-                if (weno) mp6::reconstruct<true>(slopes,width,settings,h,left,right);
-                else mp6::reconstruct<false>(slopes,width,settings,h,left,right);
+            // Первая поперечная волна велика по сравнению с акустикой и энтропией.
+            // Если включить её в масштаб общего веса, запрет на другой волне ослабнет.
+            for (unsigned k = 0; k < width; ++k)
+                for (unsigned row = 0; row < 5; ++row)
+                    slopes(row,k) = (k == 2 ? 128. : 1.) * smooth[row];
+            const auto reconstruct = [&](const FixedMatrix<double,5,5>& input, double h,
+                                         double* left, double* right) {
+                if (weno) mp6::reconstruct<true>(input,width,settings,h,left,right);
+                else mp6::reconstruct<false>(input,width,settings,h,left,right);
             };
-            reconstruct(0.);
-            const double base = left[2];
-            reconstruct(1.);
-            require(std::abs(left[2] - base) > 1.e-3, "Expected a nonzero transverse correction");
-            // Больший акустический сдвиг при нулевом допустимом интервале обнуляет общий вес.
-            slopes(0,0) = 2.;
-            reconstruct(1.);
-            for (unsigned k = 2; k + 1 < width; ++k) {
-                near(left[k], base);
-                near(right[k], base);
+            double base_l[5], base_r[5], free_l[5], free_r[5];
+            reconstruct(slopes,0.,base_l,base_r);
+            reconstruct(slopes,1.,free_l,free_r);
+            for (unsigned k = 0; k < width; ++k)
+                require(std::abs(free_l[k]-base_l[k]) > 1.e-3, "Expected a nonzero mean correction");
+            for (unsigned blocked = 0; blocked < width; ++blocked) {
+                auto input = slopes;
+                for (unsigned row = 0; row < 5; ++row) input(row,blocked) = row == 0 ? 2. : 0.;
+                double left[5], right[5];
+                reconstruct(input,1.,left,right);
+                near(left[blocked], 0.);
+                near(right[blocked], 0.);
+                for (unsigned k = 0; k < width; ++k) {
+                    if (k == blocked) continue;
+                    const bool shear = k == 2 || (width == 5 && k == 3);
+                    near(left[k], shear ? free_l[k] : base_l[k]);
+                    near(right[k], shear ? free_r[k] : base_r[k]);
+                }
             }
         }
     });

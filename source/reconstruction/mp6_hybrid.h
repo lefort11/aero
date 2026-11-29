@@ -6,11 +6,10 @@
 namespace aero {
 namespace mp6 {
 enum class MeanLimit { Shared, Transverse };
-// Все характеристики Роу получают общий вес. В локальных осях грани
-// касательные компоненты импульса (или его потока) ограничиваются отдельно.
-template <bool anchored>
+// Между энтропийной и последней акустической волной стоят поперечные волны.
+// В локальных осях грани те же позиции занимают касательные компоненты импульса.
 AERO_HOST_DEVICE inline MeanLimit face_mean_limit(unsigned component, unsigned width) {
-    return anchored && component >= 2 && component + 1 < width ? MeanLimit::Transverse : MeanLimit::Shared;
+    return component >= 2 && component + 1 < width ? MeanLimit::Transverse : MeanLimit::Shared;
 }
 
 // Ниже этого масштаба шум одной характеристики должен лишь постепенно влиять
@@ -182,7 +181,7 @@ AERO_HOST_DEVICE inline void reconstruct(const FixedMatrix<double,rows,capacity>
                                                       left[k], right[k], width > 1);
         if (width > 1) {
             // Наибольший сдвиг среди получателей общего веса задаёт масштаб.
-            if (face_mean_limit<anchored>(k, width) == MeanLimit::Shared)
+            if (face_mean_limit(k, width) == MeanLimit::Shared)
                 shared_scale = ::fmax(shared_scale, ::fabs(corrections[k].ds));
         } else {
             weight = ::fmin(weight, t);
@@ -206,7 +205,7 @@ AERO_HOST_DEVICE inline void reconstruct(const FixedMatrix<double,rows,capacity>
         double smoothness = 0.;
         if (!anchored && width > 1 && q.active == .5 && q.dd != 0.)
             smoothness = curvature_agreement(slopes(3,k),slopes(1,k),slopes(0,k),slopes(2,k),slopes(4,k));
-        const LimitedCorrection change = q.limited(face_mean_limit<anchored>(k, width), weight, smoothness);
+        const LimitedCorrection change = q.limited(face_mean_limit(k, width), weight, smoothness);
         left[k] += change.keep * change.left;
         right[k] += change.keep * change.right;
     }
