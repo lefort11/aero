@@ -1800,26 +1800,31 @@ int main(int argc, char** argv) {
                 near(mp5::increment(f,l,c,r,alpha),left);
             }
     });
-    add("MP5-MP6 counts each partially limited side as skipped", [] {
+    add("MP5-MP6 averages shortcut weights and MPWENO5-MP6 counts sensor decisions", [] {
         const Mp5Settings settings{true, false, false, 4.};
-        // При f=4 полином проходит, при f=4.0003 он частично ограничен к нулю.
         const double partial = 4.0003;
         const double raw = mp5::linear(partial, 1., 0., 1.);
-        const double limited = mp5::increment(partial, 1., 0., 1., settings.alpha);
-        require(std::abs(limited) > 0. && std::abs(limited) < std::abs(raw), "Expected partial MP limiting");
-        for (bool skip_l : {false, true}) for (bool skip_r : {false, true}) {
-            const double fl = skip_l ? partial : 4., fr = skip_r ? partial : 4.;
-            const double expected = 1. - .5 * (skip_l + skip_r);
+        // Короткая граница равна нулю, масштаб равен дальнему наклону.
+        const double t = (raw/partial)*(raw/partial)/1.e-10;
+        const double partial_weight = 1. - t*t*(3. - 2.*t);
+        require(t > 0. && t < 1., "Expected a partial shortcut weight");
+        const auto weight = [&](double f) { return f == partial ? partial_weight : double(f == 4.); };
+        for (double fl : {1.,4.,partial}) for (double fr : {1.,4.,partial}) {
+            const double expected = .5*(weight(fl)+weight(fr));
             mp6::Correction q;
             double left = 0., right = 0.;
             mp6::prepare_wave<false,false>(fl,1.,0.,1.,fr,settings,.5,q,left,right);
-            near(q.active, expected, 0.);
+            near(q.active, expected, 2.e-15);
             left = 2.;
             right = -3.;
             mp6::prepare_wave<false,true>(fl,1.,0.,1.,fr,settings,.5,q,left,right);
-            near(q.active, expected, 0.);
+            near(q.active, expected, 2.e-15);
             near(left, 2., 0.);
             near(right, -3., 0.);
+            // Для MPWENO5 при f=1 датчик выбирает линейную ветвь, при f≈4 — WENO.
+            const Mp5Settings weno{false,true,true,4.};
+            mp6::prepare_wave<true,false>(fl,1.,0.,1.,fr,weno,.5,q,left,right);
+            near(q.active, .5*((fl == 1.) + (fr == 1.)), 0.);
         }
     });
     add("MP6 mean limiter is continuous for either sign and respects local bounds", [] {
@@ -1910,8 +1915,9 @@ int main(int argc, char** argv) {
             double left[4], right[4];
             if (weno) mp6::reconstruct<true>(slopes,4,settings,1.,left,right);
             else mp6::reconstruct<false>(slopes,4,settings,1.,left,right);
-            // База (0, −4/3), допустимое d равно −1/10 в MP5 и −1/6 в MPWENO5.
-            const double expected_l = weno ? -.5 : -13./30.;
+            // База (0, −4/3). У MP5 обе короткие проверки дают нулевой вес,
+            // хотя правый след попадает в полный MP-интервал. Поэтому d=0.
+            const double expected_l = weno ? -.5 : -1./3.;
             near(left[2], expected_l);
             near(right[2], -2.-expected_l);
         }
@@ -1946,6 +1952,14 @@ int main(int argc, char** argv) {
                 mp6::prepare_wave<false,false>(-10.,-8.,-1.,1.,fr,settings,1.,q,left[2],right[2]);
                 mp6::reconstruct<false>(slopes,4,settings,1.,left,right);
             }
+            if (!weno) {
+                // Обе короткие проверки MP5 отклонили полином: dD=0 и s=dS.
+                near(q.active, 0.);
+                near(q.dd, 0.);
+                near(left[2], base_l + q.ds);
+                near(right[2], base_r + q.ds);
+                continue;
+            }
             near(q.active, .5);
             const double s = std::max(q.smin,std::min(q.ds,q.smax)), d = q.limited_difference(s);
             const double es = q.ds-s, ed = q.dd-d, delta = q.ds*q.ds + q.dd*q.dd;
@@ -1957,15 +1971,15 @@ int main(int argc, char** argv) {
         }
     });
     add("MP6 applies each wave's own final weight to both traces", [] {
-        const double limited[] = {1., -1., 0., 0., -2.};
         const double free[] = {-.1, -.4, -.6, -.9, -.3};
         for (bool weno : {false, true}) {
             const Mp5Settings settings{!weno, weno, weno, 4.};
+            const double nr = weno ? 0. : 1., fr = weno ? -2. : 4.;
+            const double limited[] = {1., -1., nr, 0., fr};
             // У ограниченной волны базовые следы (0, b), active=1/2, вес среднего равен 1.
-            const double b = weno ? mpweno5::increment(-2.,0.,1.,-1.,4.,true)
-                                  : mp5::increment(-2.,0.,1.,-1.,4.);
+            const double b = weno ? mpweno5::increment(fr,nr,1.,-1.,4.,true) : 1.;
             const double ds = 1. - .5*b;
-            const double dd = .25*(mp5::linear(0.,-1.,1.,0.) - (mp5::linear(-2.,0.,1.,-1.) - b));
+            const double dd = .25*(mp5::linear(0.,-1.,1.,nr) - (mp5::linear(fr,nr,1.,-1.) - b));
             // Верхняя граница для s+2d допускает d=(b−1)/2. Только эта волна снижает keep.
             const double d = .5*(b - 1.);
             const double keep = 1. - .5*(dd-d)*(dd-d)/(ds*ds + dd*dd);
@@ -1982,9 +1996,10 @@ int main(int argc, char** argv) {
                         near(left[k], keep*(ds+d));
                         near(right[k], b + keep*(ds-d));
                     } else {
-                        // У остальных волн s=4/75, d=1/100 и собственный keep=1.
-                        near(left[k], -8./75. + (4./75. + .01));
-                        near(right[k], -.2 + (4./75. - .01));
+                        // У остальных волн s=4/75 и собственный keep=1.
+                        const double free_d = weno ? .01 : 0.;
+                        near(left[k], -8./75. + (4./75. + free_d));
+                        near(right[k], -.2 + (4./75. - free_d));
                     }
                 }
             }
@@ -2102,9 +2117,9 @@ int main(int argc, char** argv) {
         // Эталон вычислен прямой двухпроходной формулой при h=0.75 и alpha=1.
         const aero::FixedMatrix<double,5,5> slopes = {{.4,.3,.01,-.5,-.1, .3,.7,-.09,-.6,-.4,
                                      .7,-.3,.25,-.2,-.6, -.1,1.2,-.2,-.8,-.9, 1.,-.4,.6,.1,-.3}};
-        // В MP5 фактическое ограничение даёт active = (1, .5, 1, 1, .5).
-        const aero::FixedTensor<double,3,2,5> expected = {{.344791666666667,.495104166666667,-.042291666666667,-.562291666666667,-.054166666666667,
-             .458125,.0809375,.063041666666667,-.435625,-.1625,
+        // В MP5 на всех пяти волнах обе короткие проверки дают нулевой вес.
+        const aero::FixedTensor<double,3,2,5> expected = {{.349166666666667,.504166666666667,-.041166666666667,-.559166666666667,-.066666666666667,
+             .4625,.0575,.064166666666667,-.4325,-.16,
             .353218333224483,.495104166666667,-.044252981410357,-.562291666666667,-.054166666666667,
              .456569000065310,.0809375,.067235962206430,-.435625,-.1625,
             .356319700409143,.495104166666667,-.046496969964287,-.562291666666667,-.054166666666667,

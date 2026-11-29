@@ -71,7 +71,7 @@ AERO_HOST_DEVICE inline double curvature_agreement(double fl, double l, double c
 // Второй проход уже знает общий для ребра коэффициент ограничения среднего наклона.
 struct Correction {
     double ds, dd;       // Требуемые поправки к среднему и полуразности приращений.
-    double active;       // Доля сторон (0, 1/2 или 1), участвующих в первой поправке.
+    double active;       // Средняя активность сторон: непрерывная в MP5, 0, 1/2 или 1 в MPWENO5.
     double smin, smax;   // Допустимое пересечение для среднего с учётом обеих сторон.
     double coupling;     // C из интервала [1,2] в связанных ограничениях.
     double min1, max1;   // Границы для s + C*d.
@@ -87,8 +87,8 @@ struct Correction {
     }
 
     // Обе стороны передают интервалы, уже содержащие принятые приращения.
-    AERO_HOST_DEVICE double prepare(double left, double right, double raw_l, double raw_r, bool skip_l,
-                                    bool skip_r, double center, double h, mp5::Bounds l, mp5::Bounds r,
+    AERO_HOST_DEVICE double prepare(double left, double right, double raw_l, double raw_r, double skip_l,
+                                    double skip_r, double center, double h, mp5::Bounds l, mp5::Bounds r,
                                     double mode_factor = 2.) {
         active = 1 - .5 * (skip_l + skip_r);
         ds = h * (1 + (1 - h) * active) * (center - .5 * (left + right));
@@ -161,7 +161,7 @@ KOKKOS_FORCEINLINE_FUNCTION double prepare_wave(double fl, double l, double c, d
     data.left.bounds.include(left);
     data.right.bounds.include(right);
     const double coupling = !anchored && vector_wave ? mode_coupling(fl,l,c,r,fr) : 2.;
-    return correction.prepare(left,right,data.left.raw,data.right.raw,data.left.skip,data.right.skip,
+    return correction.prepare(left,right,data.left.raw,data.right.raw,data.left.skip_weight,data.right.skip_weight,
                               c,h,data.left.bounds,data.right.bounds,coupling);
 }
 

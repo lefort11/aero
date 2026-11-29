@@ -202,8 +202,8 @@ AERO_HOST_DEVICE inline double increment(double outer, double inner, double cent
     return candidate.limited(bounds(outer,inner,center,alpha,curvature(center-inner,opposite-center)));
 }
 
-// Гибриду нужны также исходный линейный кандидат, границы и решение стороны.
-struct SideData { double raw; Bounds bounds; bool skip; };
+// Доля пропуска первой поправки MP6 равна 1−w в MP5 и флагу нелинейной ветви в MPWENO5.
+struct SideData { double raw; Bounds bounds; double skip_weight; };
 struct PairData { SideData left, right; };
 
 // В полном двумерном шаблоне наклоны уже в регистрах. Левой и правой стороне
@@ -222,9 +222,8 @@ AERO_HOST_DEVICE inline void pair(double fl, double nl, double center, double nr
     const auto finish = [&](const Candidate& candidate, double outer, double inner, double curv, SideData* side) {
         if (!side && candidate.weight == 1.) return candidate.value;
         const Bounds interval = bounds<packed,false>(outer,inner,center,alpha,curv);
-        const double value = candidate.limited(interval);
-        if (side) *side = {candidate.value, interval, value != candidate.value};
-        return value;
+        if (side) *side = {candidate.value, interval, 1. - candidate.weight};
+        return candidate.limited(interval);
     };
     left = finish(l,fl,nl,shared,data ? &data->left : nullptr);
     right = finish(r,fr,nr,-shared,data ? &data->right : nullptr);

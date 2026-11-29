@@ -139,7 +139,7 @@ struct Side {
     AERO_HOST_DEVICE double trace(bool correction, mp5::SideData* data = nullptr, double anchor = 0.) const {
         const bool nonlinear = indicators.nonlinear<packed>();
         const double raw = mp5::linear(outer,inner,center,opposite);
-        if (data) *data = {raw, bounds, nonlinear};
+        if (data) *data = {raw, bounds, nonlinear ? 1. : 0.};
         return anchored ? anchor : selected_trace<packed>(nonlinear,raw,correction);
     }
 };
