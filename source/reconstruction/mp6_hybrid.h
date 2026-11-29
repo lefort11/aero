@@ -36,20 +36,23 @@ struct LimitedCorrection {
     double keep;         // Доля поправки, разрешённая датчиком этой компоненты.
 };
 
-// Пять наклонов одной характеристики направлены вдоль ребра. При общем
-// знаке ограничиваем s±d границами сторон. При M≤0.8 используем s±2d.
-AERO_HOST_DEVICE inline double mode_coupling(double fl, double l, double c, double r, double fr) {
-    constexpr double threshold = .8;
-    double variation = ::fabs(fl) + ::fabs(l) + ::fabs(c) + ::fabs(r) + ::fabs(fr);
-    if (variation == 0.) return 2.;
-    if (variation > max_finite_double) {
-        // Пять конечных наклонов могут дать переполнение суммы модулей.
-        fl *= .125; l *= .125; c *= .125; r *= .125; fr *= .125;
-        variation = ::fabs(fl) + ::fabs(l) + ::fabs(c) + ::fabs(r) + ::fabs(fr);
-    }
-    const double monotonicity = ::fabs(fl + l + c + r + fr) / variation;
-    const double t = ::fmax(0., ::fmin(1., (monotonicity - threshold) / (1. - threshold)));
-    return 2. - t*t*(3. - 2.*t);
+// Для одной гармоники на равномерном шаблоне все три значения
+// B_i = u_i² − u_{i−1} u_{i+1} совпадают. Их разброс задаёт датчик J₂.
+AERO_HOST_DEVICE inline double shock_indicator(double fl, double l, double c, double r, double fr) {
+    double slopes[5] = {fl, l, c, r, fr};
+    double scale = 0.;
+    for (unsigned i = 0; i < 5; ++i)
+        scale = ::fmax(scale, ::fabs(slopes[i]));
+    if (scale == 0.) return 0.;
+    for (unsigned i = 0; i < 5; ++i)
+        slopes[i] /= scale;
+
+    const double left   = slopes[1]*slopes[1] - slopes[0]*slopes[2];
+    const double center = slopes[2]*slopes[2] - slopes[1]*slopes[3];
+    const double right  = slopes[3]*slopes[3] - slopes[2]*slopes[4];
+    const double low = ::fmin(left, ::fmin(center, right));
+    const double high = ::fmax(left, ::fmax(center, right));
+    return ::fmin(1., high - low);
 }
 
 // Разности соседних наклонов оценивают кривизну на четырёх участках шаблона.
@@ -72,7 +75,7 @@ struct Correction {
     double ds, dd;       // Требуемые поправки к среднему и полуразности приращений.
     double active;       // Средняя активность сторон: непрерывная в MP5, 0, 1/2 или 1 в MPWENO5.
     double smin, smax;   // Допустимое пересечение для среднего с учётом обеих сторон.
-    double coupling;     // C из интервала [1,2] в связанных ограничениях.
+    double coupling;     // Коэффициент при d в связанных ограничениях. Для MP6 равен 2.
     double min1, max1;   // Границы для s + C*d.
     double min2, max2;   // Границы для s - C*d.
 
@@ -143,7 +146,7 @@ struct Correction {
 template <bool weno, bool anchored>
 KOKKOS_FORCEINLINE_FUNCTION double prepare_wave(double fl, double l, double c, double r, double fr,
                                                         Mp5Settings settings, double h, Correction &correction,
-                                                        double &left, double &right, bool vector_wave = true) {
+                                                        double &left, double &right) {
     mp5::PairData data;
     if (weno) {
         mpweno5::pair<true,anchored>(fl,l,c,r,fr,settings.alpha,settings.correction,left,right,&data);
@@ -159,9 +162,8 @@ KOKKOS_FORCEINLINE_FUNCTION double prepare_wave(double fl, double l, double c, d
     // в том числе при частичном ограничении и после поворота локального базиса.
     data.left.bounds.include(left);
     data.right.bounds.include(right);
-    const double coupling = !anchored && vector_wave ? mode_coupling(fl,l,c,r,fr) : 2.;
     return correction.prepare(left,right,data.left.raw,data.right.raw,data.left.skip_weight,data.right.skip_weight,
-                              c,h,data.left.bounds,data.right.bounds,coupling);
+                              c,h,data.left.bounds,data.right.bounds,2.);
 }
 
 // Каждая строка хранит разности всех компонент. Порядок строк — центральная,
@@ -178,7 +180,7 @@ AERO_HOST_DEVICE inline void reconstruct(const FixedMatrix<double,rows,capacity>
     for (unsigned k = 0; k < width; ++k) {
         const double c = slopes(0, k), l = slopes(1, k), r = slopes(2, k), fl = slopes(3, k), fr = slopes(4, k);
         const double t = prepare_wave<weno, anchored>(fl, l, c, r, fr, settings, h, corrections[k],
-                                                      left[k], right[k], width > 1);
+                                                      left[k], right[k]);
         if (width > 1) {
             // Наибольший сдвиг среди получателей общего веса задаёт масштаб.
             if (face_mean_limit(k, width) == MeanLimit::Shared)
@@ -205,9 +207,13 @@ AERO_HOST_DEVICE inline void reconstruct(const FixedMatrix<double,rows,capacity>
         double smoothness = 0.;
         if (!anchored && width > 1 && q.active == .5 && q.dd != 0.)
             smoothness = curvature_agreement(slopes(3,k),slopes(1,k),slopes(0,k),slopes(2,k),slopes(4,k));
-        const LimitedCorrection change = q.limited(face_mean_limit(k, width), weight, smoothness);
-        left[k] += change.keep * change.left;
-        right[k] += change.keep * change.right;
+        const MeanLimit limit = face_mean_limit(k, width);
+        const LimitedCorrection change = q.limited(limit, weight, smoothness);
+        double keep = change.keep;
+        if (!anchored && width > 1 && limit == MeanLimit::Shared)
+            keep *= 1. - shock_indicator(slopes(3,k), slopes(1,k), slopes(0,k), slopes(2,k), slopes(4,k));
+        left[k] += keep * change.left;
+        right[k] += keep * change.right;
     }
 }
 } // namespace mp6

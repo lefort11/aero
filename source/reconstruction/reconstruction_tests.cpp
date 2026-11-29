@@ -1862,49 +1862,54 @@ int main(int argc, char** argv) {
     });
     add("MP5-MP6 weak transverse perturbation at an acoustic component", check_weak_transverse_mp6<false>);
     add("MPWENO5-MP6 weak transverse perturbation at an acoustic component", check_weak_transverse_mp6<true>);
-    add("MP6 mode coupling follows signed variation at the threshold and inside the transition", [] {
-        near(mp6::mode_coupling(0.,0.,0.,0.,0.), 2.);
-        for (double scale : {-2., 1.e-200, 1.e200}) {
-            near(mp6::mode_coupling(0.,scale,0.,2.*scale,scale), 1.);
-            near(mp6::mode_coupling(scale,-scale,-scale,scale,scale), 2.);
-            near(mp6::mode_coupling(9.*scale,-scale,0.,0.,0.), 2.);          // M=0.8
-            near(mp6::mode_coupling(0.,0.,37.*scale,-3.*scale,0.), 1.84375); // M=0.85
-            near(mp6::mode_coupling(0.,0.,0.,-scale,19.*scale), 1.5);        // M=0.9
+    add("MP6 harmonic sensor detects jumps and preserves single harmonics", [] {
+        near(mp6::shock_indicator(0.,0.,0.,0.,0.), 0.);
+        for (double a : {-2., 1.e-300, 1.e300}) {
+            near(mp6::shock_indicator(a,a,a,a,a), 0.);
+            near(mp6::shock_indicator(-2.*a,-a,0.,a,2.*a), 0.);
+            near(mp6::shock_indicator(0.,0.,a,0.,0.), 1.);
+            near(mp6::shock_indicator(0.,a,0.,a,0.), 1.); // Разброс 2 ограничивается единицей.
+            near(mp6::shock_indicator(0.,.5*a,a,.5*a,0.), .5);
+            for (double frequency : {.37, 1.1, 2.4}) for (double phase : {.2, 1.7}) {
+                const auto g = [=](int i) { return a*std::sin(phase+frequency*i); };
+                near(mp6::shock_indicator(g(-2),g(-1),g(0),g(1),g(2)), 0., 4.e-15);
+            }
         }
     });
-    add("MP6 respects a fixed MP side on a monotone shock shoulder", [] {
+    add("MP6 returns the base on a shock shoulder for acoustics and entropy and retains the shear correction", [] {
         for (bool weno : {false, true}) for (bool reverse : {false, true}) {
             const Mp5Settings settings{!weno,weno,true,3.};
             const double shoulder[] = {0.,0.,1.,1.,1.}; // От дальней левой до дальней правой точки.
             const unsigned row[] = {3,1,0,2,4};
-            FixedMatrix<double,5,4> slopes{};
-            for (unsigned i = 0; i < 5; ++i) slopes(row[i],0) = shoulder[reverse ? 4-i : i];
-            const double smooth[] = {1.,.75,.75,.6,.6};
-            for (unsigned i = 0; i < 5; ++i) slopes(i,1) = smooth[i];
-            double base_l[4], base_r[4], left[4], right[4];
+            FixedMatrix<double,5,5> slopes{};
+            for (unsigned i = 0; i < 5; ++i) for (unsigned k = 0; k < 5; ++k)
+                slopes(row[i],k) = shoulder[reverse ? 4-i : i];
+            double base_l, base_r, scalar_l, scalar_r, left[5], right[5];
             if (weno) {
-                mp6::reconstruct<true>(slopes,4,settings,0.,base_l,base_r);
-                mp6::reconstruct<true>(slopes,4,settings,1.,left,right);
+                mp6::reconstruct<true>(slopes,1,settings,0.,&base_l,&base_r);
+                mp6::reconstruct<true>(slopes,1,settings,1.,&scalar_l,&scalar_r);
+                mp6::reconstruct<true>(slopes,5,settings,1.,left,right);
             } else {
-                mp6::reconstruct<false>(slopes,4,settings,0.,base_l,base_r);
-                mp6::reconstruct<false>(slopes,4,settings,1.,left,right);
+                mp6::reconstruct<false>(slopes,1,settings,0.,&base_l,&base_r);
+                mp6::reconstruct<false>(slopes,1,settings,1.,&scalar_l,&scalar_r);
+                mp6::reconstruct<false>(slopes,5,settings,1.,left,right);
             }
-            // На плоской стороне закреплено базовое приращение. Здесь d не может
-            // компенсировать s, поэтому допустим только s=d=0. Общий вес среднего
-            // обнуляет и чисто среднюю поправку энтропийной характеристики.
-            for (unsigned k : {0u, 1u}) {
-                near(left[k], base_l[k]);
-                near(right[k], base_r[k]);
+            // Один и тот же шаблон даёт J₂=1 на каждой волне. Скалярный путь
+            // возвращает полную поправку с прежним покомпонентным keep.
+            require(std::abs(scalar_l-base_l) + std::abs(scalar_r-base_r) > .01, "Expected a shear correction");
+            for (unsigned k = 0; k < 5; ++k) {
+                const bool shear = k == 2 || k == 3;
+                near(left[k], shear ? scalar_l : base_l);
+                near(right[k], shear ? scalar_r : base_r);
             }
         }
     });
     add("MP6 retains the four-cell harmonic correction", [] {
         // Пять последовательных наклонов синусоиды: 1, 1, −1, −1, 1.
-        // M=1/5, поэтому даже при закреплённой левой границе действует
-        // исходное ограничение s±2d. При h=1 допустим весь сдвиг s=−1/3.
+        // J₂=0. При h=1 ограничения s±2d допускают полный сдвиг s=−1/3.
         FixedMatrix<double,5,4> slopes{};
         const double column[] = {-1.,1.,-1.,1.,1.};
-        for (unsigned i = 0; i < 5; ++i) slopes(i,2) = column[i];
+        for (unsigned i = 0; i < 5; ++i) slopes(i,0) = column[i];
         for (bool weno : {false,true}) {
             const Mp5Settings settings{!weno,weno,true,3.};
             double left[4], right[4];
@@ -1913,8 +1918,8 @@ int main(int argc, char** argv) {
             // База (0, −4/3). У MP5 обе короткие проверки дают нулевой вес,
             // хотя правый след попадает в полный MP-интервал. Поэтому d=0.
             const double expected_l = weno ? -.5 : -1./3.;
-            near(left[2], expected_l);
-            near(right[2], -2.-expected_l);
+            near(left[0], expected_l);
+            near(right[0], -2.-expected_l);
         }
     });
     add("MP6 curvature agreement on smooth slopes and jumps", [] {
@@ -1987,14 +1992,17 @@ int main(int argc, char** argv) {
                 if (weno) mp6::reconstruct<true>(slopes,width,settings,1.,left,right);
                 else mp6::reconstruct<false>(slopes,width,settings,1.,left,right);
                 for (unsigned k = 0; k < width; ++k) {
+                    const bool shear = (k == 2 && width >= 4) || (k == 3 && width == 5);
                     if (k == limiter) {
-                        near(left[k], keep*(ds+d));
-                        near(right[k], b + keep*(ds-d));
+                        const double retained = keep * (shear ? 1. : weno ? 3./4. : 11./16.);
+                        near(left[k], retained*(ds+d));
+                        near(right[k], b + retained*(ds-d));
                     } else {
                         // У остальных волн s=4/75 и собственный keep=1.
                         const double free_d = weno ? .01 : 0.;
-                        near(left[k], -8./75. + (4./75. + free_d));
-                        near(right[k], -.2 + (4./75. - free_d));
+                        const double retained = shear ? 1. : 25./81.;
+                        near(left[k], -8./75. + retained*(4./75. + free_d));
+                        near(right[k], -.2 + retained*(4./75. - free_d));
                     }
                 }
             }
@@ -2053,8 +2061,7 @@ int main(int argc, char** argv) {
                 const double rm = std::max(right, 0.), rp = std::max(-right, 0.);
                 // Проверяем границы обеих связанных поправок. Если по ошибке
                 // включить левое значение также справа, хотя бы одна проверка упадёт.
-                const double coupling = mp6::mode_coupling(fl,0.,0.,0.,fr);
-                const double a = .5*(coupling+1.), b = .5*(coupling-1.);
+                const double a = 1.5, b = .5;
                 near(actual.min1, -(a*lm + b*rp), 1.e-20);
                 near(actual.max1,   a*lp + b*rm,  1.e-20);
                 near(actual.min2, -(a*rm + b*lp), 1.e-20);
@@ -2075,8 +2082,7 @@ int main(int argc, char** argv) {
         near(right, expected_r, 1.e-14*std::abs(expected_r));
         const double lm=std::max(expected_l,0.), lp=std::max(-expected_l,0.);
         const double rm=std::max(expected_r,0.), rp=std::max(-expected_r,0.);
-        const double coupling = mp6::mode_coupling(-1.5e-5,0.,0.,0.,.3);
-        const double a = .5*(coupling+1.), b = .5*(coupling-1.);
+        const double a = 1.5, b = .5;
         near(characteristic.min1, -(a*lm+b*rp), 1.e-14*(lm+rp));
         near(characteristic.max1,   a*lp+b*rm,  1.e-14*(lp+rm));
         // После поворота базовые значения слева и справа задаёт вызывающий код.
@@ -2119,16 +2125,17 @@ int main(int argc, char** argv) {
     });
     add("MP6 coupled wave correction and MPWENO5 switch", [] {
         // Один несимметричный шаблон содержит гладкие и ограниченные волны.
-        // Эталон вычислен прямой двухпроходной формулой при h=0.75 и alpha=1.
+        // Эталон вычислен прямым пересечением интервалов при h=0.75 и alpha=1.
+        // Разброс трёх нормированных B для компонент 0, 1, 4 равен 9/50, 17/144, 56/81.
         const aero::FixedMatrix<double,5,5> slopes = {{.4,.3,.01,-.5,-.1, .3,.7,-.09,-.6,-.4,
                                      .7,-.3,.25,-.2,-.6, -.1,1.2,-.2,-.8,-.9, 1.,-.4,.6,.1,-.3}};
         // В MP5 на всех пяти волнах обе короткие проверки дают нулевой вес.
-        const aero::FixedTensor<double,3,2,5> expected = {{.349166666666667,.504166666666667,-.041166666666667,-.559166666666667,-.066666666666667,
-             .4625,.0575,.064166666666667,-.4325,-.16,
-            .353218333224483,.495104166666667,-.044252981410357,-.562291666666667,-.054166666666667,
-             .456569000065310,.0809375,.067235962206430,-.435625,-.1625,
-            .356319700409143,.495104166666667,-.046496969964287,-.562291666666667,-.054166666666667,
-             .454708179754514,.0809375,.068748185830593,-.435625,-.1625}};
+        const aero::FixedTensor<double,3,2,5> expected = {{.352316666666667,.497378472222222,-.041166666666667,-.559166666666667,-.094320987654321,
+             .46565,.050711805555556,.064166666666667,-.4325,-.187654320987654,
+            .358514041193917,.489385850694444,-.044252981410357,-.562291666666667,-.090462962962963,
+             .460786580053554,.071382378472222,.067235962206430,-.435625,-.188425925925926,
+            .362486272284030,.489385850694444,-.046496969964287,-.562291666666667,-.090462962962963,
+             .459260707398701,.071382378472222,.068748185830593,-.435625,-.188425925925926}};
         for (unsigned mode=0; mode<3; ++mode) {
             const Mp5Settings settings = {mode==0, mode!=0, mode==2, 1.};
             double left[5], right[5];
