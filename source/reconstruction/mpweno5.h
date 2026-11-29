@@ -135,30 +135,34 @@ struct Side {
         return limited<packed>(value);
     }
     // Выбирает кандидат своей стороны до ограничения.
-    AERO_HOST_DEVICE double trace(bool correction) const {
-        return selected_trace(indicators.nonlinear(),mp5::linear(outer,inner,center,opposite),correction);
+    template<bool packed = false, bool anchored = false>
+    AERO_HOST_DEVICE double trace(bool correction, mp5::SideData* data = nullptr, double anchor = 0.) const {
+        const bool nonlinear = indicators.nonlinear<packed>();
+        const double raw = mp5::linear(outer,inner,center,opposite);
+        if (data) *data = {raw, bounds, nonlinear};
+        return anchored ? anchor : selected_trace<packed>(nonlinear,raw,correction);
     }
 };
 
 // Собираем одну сторону из её дальнего наклона и уже известных ближних
 // индикаторов. У правой стороны вызывающий код меняет направление и знак кривизны.
-template <bool packed = false>
+template <bool packed = false, bool packed_curvature = packed>
 AERO_HOST_DEVICE inline Side prepare_side(double outer, double inner, double center, double opposite,
                                            double alpha, double curvature, WenoIndicators near,
                                            WenoIndicators across) {
     return {outer, inner, center, opposite, {WenoIndicators(inner, outer).outer, near.inner, across.outer},
-            mp5::bounds<packed>(outer, inner, center, alpha, curvature), mp5::bound(inner,center,alpha)};
+            mp5::bounds<packed,packed_curvature>(outer, inner, center, alpha, curvature), mp5::bound(inner,center,alpha)};
 }
 
 // Для обеих сторон исходные пять наклонов одни и те же. Сохраняем пару ближних
 // индикаторов и центральную кривизну перед тем, как изменить направление шаблона.
-template <bool packed = false>
+template <bool packed = false, bool packed_curvature = packed>
 AERO_HOST_DEVICE inline void prepare_pair(double fl, double nl, double c, double nr, double fr, double alpha,
                                           Side& left, Side& right) {
     const WenoIndicators l(c, nl), r(c, nr);
     const double curvature = mp5::curvature<packed>(c - nl, nr - c);
-    left = prepare_side<packed>(fl, nl, c, nr, alpha, curvature, l, r);
-    right = prepare_side<packed>(fr, nr, c, nl, alpha, -curvature, r, l);
+    left = prepare_side<packed,packed_curvature>(fl, nl, c, nr, alpha, curvature, l, r);
+    right = prepare_side<packed,packed_curvature>(fr, nr, c, nl, alpha, -curvature, r, l);
 }
 
 // Неограниченный кандидат отдельной стороны; флаг датчика нужен и при нулевом интервале.
@@ -176,22 +180,6 @@ AERO_HOST_DEVICE inline double candidate(double fl, double nl, double c, double 
     return weighted_value(beta, Polynomials::from_slopes(fl, nl, c, nr), correction);
 }
 
-// Гибрид MP6 использует и ограниченный след, и выбор датчика до ограничения.
-template <bool anchored>
-AERO_HOST_DEVICE inline double bounded_candidate(double fl, double nl, double c, double nr, double b1,
-                                                 double b2, double b3, bool correction, mp5::Bounds bounds,
-                                                 bool& selected, double linear_value, double anchor, double alpha) {
-    const Side side = {fl, nl, c, nr, {b1, b2, b3}, bounds, mp5::bound(nl,c,alpha)};
-    // MP6 использует решение датчика при расчёте общей поправки даже тогда,
-    // когда нулевой интервал уже определил след. Поэтому проверяем датчик первым.
-    selected = side.indicators.nonlinear<true>();
-    // При восстановлении по осям сетки исходное значение на этой стороне уже известно.
-    // В осях грани нужен только датчик активности для разностной моды MP6.
-    if (anchored)
-        return anchor;
-    return side.selected_trace<true>(selected,linear_value,correction);
-}
-
 // Для разреженного шаблона солвер может запросить только одну сторону.
 AERO_HOST_DEVICE inline double increment(double fl, double nl, double c, double nr, double alpha,
                                          bool correction) {
@@ -201,12 +189,13 @@ AERO_HOST_DEVICE inline double increment(double fl, double nl, double c, double 
 }
 
 // Вычисляет левый и правый следы MPWENO5 с общими промежуточными данными.
+template<bool packed = false, bool anchored = false>
 AERO_HOST_DEVICE inline void pair(double fl, double nl, double c, double nr, double fr, double alpha,
-                                  bool correction, double& left, double& right) {
+                                  bool correction, double& left, double& right, mp5::PairData* data = nullptr) {
     Side l, r;
-    prepare_pair(fl, nl, c, nr, fr, alpha, l, r);
-    left = l.trace(correction);
-    right = r.trace(correction);
+    prepare_pair<packed,false>(fl, nl, c, nr, fr, alpha, l, r);
+    left = l.trace<packed,anchored>(correction,data ? &data->left : nullptr,anchored ? left : 0.);
+    right = r.trace<packed,anchored>(correction,data ? &data->right : nullptr,anchored ? right : 0.);
 }
 } // namespace mpweno5
 } // namespace aero

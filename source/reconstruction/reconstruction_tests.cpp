@@ -1862,7 +1862,101 @@ int main(int argc, char** argv) {
     });
     add("MP5-MP6 weak transverse perturbation at an acoustic component", check_weak_transverse_mp6<false>);
     add("MPWENO5-MP6 weak transverse perturbation at an acoustic component", check_weak_transverse_mp6<true>);
-    add("MP6 shares the smallest final weight across all waves on both traces", [] {
+    add("MP6 mode coupling follows signed variation at the threshold and inside the transition", [] {
+        near(mp6::mode_coupling(0.,0.,0.,0.,0.), 2.);
+        for (double scale : {-2., 1.e-200, 1.e200}) {
+            near(mp6::mode_coupling(0.,scale,0.,2.*scale,scale), 1.);
+            near(mp6::mode_coupling(scale,-scale,-scale,scale,scale), 2.);
+            near(mp6::mode_coupling(9.*scale,-scale,0.,0.,0.), 2.);          // M=0.8
+            near(mp6::mode_coupling(0.,0.,37.*scale,-3.*scale,0.), 1.84375); // M=0.85
+            near(mp6::mode_coupling(0.,0.,0.,-scale,19.*scale), 1.5);        // M=0.9
+        }
+    });
+    add("MP6 respects a fixed MP side on a monotone shock shoulder", [] {
+        for (bool weno : {false, true}) for (bool reverse : {false, true}) {
+            const Mp5Settings settings{!weno,weno,true,3.};
+            const double shoulder[] = {0.,0.,1.,1.,1.}; // От дальней левой до дальней правой точки.
+            const unsigned row[] = {3,1,0,2,4};
+            FixedMatrix<double,5,4> slopes{};
+            for (unsigned i = 0; i < 5; ++i) slopes(row[i],0) = shoulder[reverse ? 4-i : i];
+            const double smooth[] = {1.,.75,.75,.6,.6};
+            for (unsigned i = 0; i < 5; ++i) slopes(i,2) = smooth[i];
+            double base_l[4], base_r[4], left[4], right[4];
+            if (weno) {
+                mp6::reconstruct<true>(slopes,4,settings,0.,base_l,base_r);
+                mp6::reconstruct<true>(slopes,4,settings,1.,left,right);
+            } else {
+                mp6::reconstruct<false>(slopes,4,settings,0.,base_l,base_r);
+                mp6::reconstruct<false>(slopes,4,settings,1.,left,right);
+            }
+            // На плоской стороне закреплено базовое приращение. Здесь d не может
+            // компенсировать s, поэтому допустим только s=d=0. Общий вес среднего
+            // обнуляет и чисто среднюю поправку поперечной характеристики.
+            for (unsigned k : {0u, 2u}) {
+                near(left[k], base_l[k]);
+                near(right[k], base_r[k]);
+            }
+        }
+    });
+    add("MP6 retains the four-cell harmonic correction", [] {
+        // Пять последовательных наклонов синусоиды: 1, 1, −1, −1, 1.
+        // M=1/5, поэтому даже при закреплённой левой границе действует
+        // исходное ограничение s±2d. При h=1 допустим весь сдвиг s=−1/3.
+        FixedMatrix<double,5,4> slopes{};
+        const double column[] = {-1.,1.,-1.,1.,1.};
+        for (unsigned i = 0; i < 5; ++i) slopes(i,2) = column[i];
+        for (bool weno : {false,true}) {
+            const Mp5Settings settings{!weno,weno,true,3.};
+            double left[4], right[4];
+            if (weno) mp6::reconstruct<true>(slopes,4,settings,1.,left,right);
+            else mp6::reconstruct<false>(slopes,4,settings,1.,left,right);
+            // База (0, −4/3), допустимое d равно −1/10 в MP5 и −1/6 в MPWENO5.
+            const double expected_l = weno ? -.5 : -13./30.;
+            near(left[2], expected_l);
+            near(right[2], -2.-expected_l);
+        }
+    });
+    add("MP6 curvature agreement on smooth slopes and jumps", [] {
+        near(mp6::curvature_agreement(1.,1.,1.,1.,1.), 1.);
+        near(mp6::curvature_agreement(-4.,-2.,0.,2.,4.), 1.);
+        near(mp6::curvature_agreement(0.,0.,1.,0.,0.), 0.);
+        near(mp6::curvature_agreement(0.,1.,1.,2.,3.), 0.);
+        near(mp6::curvature_agreement(0.,1.,2.,3.,7.), 0.);
+        for (double scale : {-2., 1.e-6, 3.}) {
+            near(mp6::curvature_agreement(0.,2.*scale,4.*scale,7.*scale,11.*scale), 1./3.);
+            near(mp6::curvature_agreement(11.*scale,7.*scale,4.*scale,2.*scale,0.), 1./3.);
+        }
+    });
+    add("MP6 discounts only the clipped difference for a smooth characteristic", [] {
+        for (bool weno : {false, true}) {
+            const Mp5Settings settings{!weno, weno, true, 3.};
+            const double fr = weno ? 8. : 6.;
+            const double column[] = {-1.,-8.,1.,-10.,fr};
+            FixedMatrix<double,5,4> slopes{};
+            for (unsigned row = 0; row < 5; ++row) slopes(row,2) = column[row];
+            double base_l, base_r;
+            if (weno) mpweno5::pair(-10.,-8.,-1.,1.,fr,3.,true,base_l,base_r);
+            else mp5::pair(-10.,-8.,-1.,1.,fr,3.,base_l,base_r);
+            mp6::Correction q;
+            double left[4]{}, right[4]{};
+            if (weno) {
+                mp6::prepare_wave<true,false>(-10.,-8.,-1.,1.,fr,settings,1.,q,left[2],right[2]);
+                mp6::reconstruct<true>(slopes,4,settings,1.,left,right);
+            } else {
+                mp6::prepare_wave<false,false>(-10.,-8.,-1.,1.,fr,settings,1.,q,left[2],right[2]);
+                mp6::reconstruct<false>(slopes,4,settings,1.,left,right);
+            }
+            near(q.active, .5);
+            const double s = std::max(q.smin,std::min(q.ds,q.smax)), d = q.limited_difference(s);
+            const double es = q.ds-s, ed = q.dd-d, delta = q.ds*q.ds + q.dd*q.dd;
+            // Крайние модули кривизны 2 и 7 дают g=1/21.
+            const double keep = 1.-.5*(es*es + (20./21.)*ed*ed)/delta;
+            require(keep > 1.-.5*(es*es+ed*ed)/delta && s != 0., "Expected less damping");
+            near(left[2], base_l + keep*(s+d));
+            near(right[2], base_r + keep*(s-d));
+        }
+    });
+    add("MP6 applies each wave's own final weight to both traces", [] {
         const double limited[] = {1., -1., 0., 0., -2.};
         const double free[] = {-.1, -.4, -.6, -.9, -.3};
         for (bool weno : {false, true}) {
@@ -1889,8 +1983,8 @@ int main(int argc, char** argv) {
                         near(right[k], b + keep*(ds-d));
                     } else {
                         // У остальных волн s=4/75, d=1/100 и собственный keep=1.
-                        near(left[k], -8./75. + keep*(4./75. + .01));
-                        near(right[k], -.2 + keep*(4./75. - .01));
+                        near(left[k], -8./75. + (4./75. + .01));
+                        near(right[k], -.2 + (4./75. - .01));
                     }
                 }
             }
@@ -1939,10 +2033,12 @@ int main(int argc, char** argv) {
                 const double rm = std::max(right, 0.), rp = std::max(-right, 0.);
                 // Проверяем границы обеих связанных поправок. Если по ошибке
                 // включить левое значение также справа, хотя бы одна проверка упадёт.
-                near(actual.min1, -(1.5*lm + .5*rp), 1.e-20);
-                near(actual.max1,   1.5*lp + .5*rm,  1.e-20);
-                near(actual.min2, -(1.5*rm + .5*lp), 1.e-20);
-                near(actual.max2,   1.5*rp + .5*lm,  1.e-20);
+                const double coupling = mp6::mode_coupling(fl,0.,0.,0.,fr);
+                const double a = .5*(coupling+1.), b = .5*(coupling-1.);
+                near(actual.min1, -(a*lm + b*rp), 1.e-20);
+                near(actual.max1,   a*lp + b*rm,  1.e-20);
+                near(actual.min2, -(a*rm + b*lp), 1.e-20);
+                near(actual.max2,   a*rp + b*lm,  1.e-20);
             }
         }
     });
@@ -1959,8 +2055,10 @@ int main(int argc, char** argv) {
         near(right, expected_r, 1.e-14*std::abs(expected_r));
         const double lm=std::max(expected_l,0.), lp=std::max(-expected_l,0.);
         const double rm=std::max(expected_r,0.), rp=std::max(-expected_r,0.);
-        near(characteristic.min1, -(1.5*lm+.5*rp), 1.e-14*(lm+rp));
-        near(characteristic.max1,   1.5*lp+.5*rm,  1.e-14*(lp+rm));
+        const double coupling = mp6::mode_coupling(-1.5e-5,0.,0.,0.,.3);
+        const double a = .5*(coupling+1.), b = .5*(coupling-1.);
+        near(characteristic.min1, -(a*lm+b*rp), 1.e-14*(lm+rp));
+        near(characteristic.max1,   a*lp+b*rm,  1.e-14*(lp+rm));
         // После поворота базовые значения слева и справа задаёт вызывающий код.
         // Используем разные знаки и модули, чтобы обнаружить перестановку сторон.
         left = 2.e-6;
@@ -1981,15 +2079,22 @@ int main(int argc, char** argv) {
             const mp5::Bounds bl = {left-.3, left+.7}, br = {right-.6, right+.2};
             const double center = .5*(left+right) + std::sin(.31*i)*(i%3 ? 2. : 1.e-8);
             const bool skip_l = i%2 == 0, skip_r = i%5 == 0;
-            mp6::Correction reduced;
-            const double w = reduced.prepare(left, right, .1, -.4, skip_l, skip_r, center, .75, bl, br);
-            const double lo = std::max(std::min(0., reduced.ds), -mp6::Correction::upper_mean(
-                                            -reduced.min1, -reduced.min2, -reduced.dd));
-            const double hi = std::min(std::max(0., reduced.ds), mp6::Correction::upper_mean(
-                                            reduced.max1, reduced.max2, reduced.dd));
-            near(reduced.smin, lo, 0.);
-            near(reduced.smax, hi, 0.);
-            near(w, mp6::mean_weight(reduced.ds, lo, hi), 0.);
+            for (double coupling : {1., 1.5, 2.}) {
+                mp6::Correction q;
+                const double w = q.prepare(left,right,.1,-.4,skip_l,skip_r,center,.75,bl,br,coupling);
+                const double dlo = std::min(0., q.dd), dhi = std::max(0., q.dd);
+                const double lo = std::max({std::min(0.,q.ds), .5*(q.min1+q.min2),
+                                            q.min1-coupling*dhi, q.min2+coupling*dlo});
+                const double hi = std::min({std::max(0.,q.ds), .5*(q.max1+q.max2),
+                                            q.max1-coupling*dlo, q.max2+coupling*dhi});
+                near(q.smin, lo);
+                near(q.smax, hi);
+                near(w, mp6::mean_weight(q.ds, lo, hi));
+                const double s = std::max(lo,std::min(hi,.7*q.ds));
+                const double low_d = std::max({dlo, (q.min1-s)/coupling, (s-q.max2)/coupling});
+                const double high_d = std::min({dhi, (q.max1-s)/coupling, (s-q.min2)/coupling});
+                near(q.limited_difference(s), std::max(low_d,std::min(high_d,q.dd)));
+            }
         }
     });
     add("MP6 coupled wave correction and MPWENO5 switch", [] {

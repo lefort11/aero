@@ -202,22 +202,32 @@ AERO_HOST_DEVICE inline double increment(double outer, double inner, double cent
     return candidate.limited(bounds(outer,inner,center,alpha,curvature(center-inner,opposite-center)));
 }
 
+// Гибриду нужны также исходный линейный кандидат, границы и решение стороны.
+struct SideData { double raw; Bounds bounds; bool skip; };
+struct PairData { SideData left, right; };
+
 // В полном двумерном шаблоне наклоны уже в регистрах. Левой и правой стороне
 // нужна одна центральная кривизна с противоположными знаками.
+template<bool packed = false>
 AERO_HOST_DEVICE inline void pair(double fl, double nl, double center, double nr, double fr, double alpha,
-                                  double &left, double &right) {
+                                  double &left, double &right, PairData* data = nullptr) {
     const Candidate l(fl, nl, center, nr, alpha), r(fr, nr, center, nl, alpha);
     left = l.value;
     right = r.value;
     // На гладком ребре оба полинома обычно проходят короткую проверку.
     // Только отклонённому следу нужны кривизна и полный интервал MP.
-    if (l.weight == 1. && r.weight == 1.)
+    if (!data && l.weight == 1. && r.weight == 1.)
         return;
-    const double shared = curvature(center - nl, nr - center);
-    if (l.weight != 1.)
-        left = l.limited(bounds(fl,nl,center,alpha,shared));
-    if (r.weight != 1.)
-        right = r.limited(bounds(fr,nr,center,alpha,-shared));
+    const double shared = curvature<packed>(center - nl, nr - center);
+    const auto finish = [&](const Candidate& candidate, double outer, double inner, double curv, SideData* side) {
+        if (!side && candidate.weight == 1.) return candidate.value;
+        const Bounds interval = bounds<packed,false>(outer,inner,center,alpha,curv);
+        const double value = candidate.limited(interval);
+        if (side) *side = {candidate.value, interval, value != candidate.value};
+        return value;
+    };
+    left = finish(l,fl,nl,shared,data ? &data->left : nullptr);
+    right = finish(r,fr,nr,-shared,data ? &data->right : nullptr);
 }
 } // namespace mp5
 } // namespace aero
