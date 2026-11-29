@@ -32,6 +32,11 @@ AERO_HOST_DEVICE inline double mean_weight(double ds, double low, double high, d
     const double allowed = ::fmax(0., ::fmin(magnitude, ds > 0. ? limit : -limit));
     return 1. - (magnitude - allowed) / scale;
 }
+struct LimitedCorrection {
+    double left, right;  // Допустимые поправки s+d и s−d до блендинга.
+    double keep;         // Доля поправки, разрешённая датчиком этой компоненты.
+};
+
 // Первый проход сохраняет допустимые интервалы двух связанных мод.
 // Второй проход уже знает общий для ребра коэффициент ограничения среднего наклона.
 struct Correction {
@@ -78,17 +83,14 @@ struct Correction {
         return ::fmax(dlo, ::fmin(dhi, dd));
     }
 
-    AERO_HOST_DEVICE void apply(MeanLimit limit, double weight, double &left, double &right) const {
+    AERO_HOST_DEVICE LimitedCorrection limited(MeanLimit limit, double weight) const {
         const bool independent = limit == MeanLimit::Transverse;
         const double proposed = independent ? ds : weight * ds;
         // Малый сдвиг слабо влияет на соседние компоненты. Для него самого
         // обязательно местное ограничение, прежде чем выберем разностную поправку.
         const double s = ::fmax(smin, ::fmin(smax, proposed));
-        if (dd == 0 && ds == s && s >= smin && s <= smax) {
-            left += s;
-            right += s;
-            return;
-        }
+        if (dd == 0 && ds == s && s >= smin && s <= smax)
+            return {s, s, 1.};
         // При выбранном s обе границы дают разрешённый интервал для d. Берём ближайшее к цели dd.
         const double d = limited_difference(s);
         const double delta = ds * ds + dd * dd;
@@ -98,8 +100,7 @@ struct Correction {
             const double es = ds - s, ed = dd - d;
             keep -= (1 - active) * ::fmin(1., (es * es + ed * ed) * inverse_value(delta));
         }
-        left += keep * (s + d);
-        right += keep * (s - d);
+        return {s + d, s - d, keep};
     }
 };
 
@@ -171,14 +172,24 @@ AERO_HOST_DEVICE inline void reconstruct(const FixedMatrix<double,rows,capacity>
     if (width > 1) {
         // Если маленькой компоненте запрещён сдвиг величины e, она уменьшит
         // общий сдвиг на другой компоненте не более чем на e. Её собственный
-        // допустимый интервал выдерживаем в apply, в том числе на поперечных скоростях.
+        // допустимый интервал выдерживаем при выборе s, в том числе на поперечных скоростях.
         for (unsigned k = 0; k < width; ++k) {
             const Correction& q = corrections[k];
             weight = ::fmin(weight, mean_weight(q.ds, q.smin, q.smax, shared_scale));
         }
     }
-    for (unsigned k = 0; k < width; ++k)
-        corrections[k].apply(face_mean_limit<anchored>(k, width), weight, left[k], right[k]);
+    LimitedCorrection changes[capacity];
+    double face_keep = 1.;
+    for (unsigned k = 0; k < width; ++k) {
+        changes[k] = corrections[k].limited(face_mean_limit<anchored>(k, width), weight);
+        face_keep = ::fmin(face_keep, changes[k].keep);
+    }
+    for (unsigned k = 0; k < width; ++k) {
+        // В характеристиках обе стороны используют минимум keep по всем волнам.
+        const double keep = anchored ? changes[k].keep : face_keep;
+        left[k] += keep * changes[k].left;
+        right[k] += keep * changes[k].right;
+    }
 }
 } // namespace mp6
 } // namespace aero

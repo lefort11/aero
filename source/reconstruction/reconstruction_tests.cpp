@@ -1834,27 +1834,24 @@ int main(int argc, char** argv) {
                 const double weight = small.prepare(0., 0., 0., 0., true, true, sign*x, 1., fixed, fixed);
                 const double expected = std::max(0., 1.-x/eps);
                 near(weight, expected, 2.e-15);
-                double left = 0., right = 0.;
-                small.apply(mp6::MeanLimit::Shared, weight, left, right);
-                near(left, 0., 0.);
-                near(right, 0., 0.);
+                const auto blocked = small.limited(mp6::MeanLimit::Shared, weight);
+                near(blocked.left, 0., 0.);
+                near(blocked.right, 0., 0.);
 
                 // Все характеристики получают общий вес, даже если сдвиг целиком допустим.
                 near(large.prepare(0., 0., 0., 0., false, false, .25, 1., free, free), 1.);
                 for (unsigned width : {3u, 4u, 5u})
                     for (unsigned k = 0; k < width; ++k) {
-                        left = right = 0.;
-                        large.apply(mp6::face_mean_limit<false>(k, width), weight, left, right);
-                        near(left, .25 * expected, 2.e-15);
-                        near(right, .25 * expected, 2.e-15);
+                        const auto wave = large.limited(mp6::face_mean_limit<false>(k, width), weight);
+                        near(wave.left, .25 * expected, 2.e-15);
+                        near(wave.right, .25 * expected, 2.e-15);
 
                         // В локальных осях касательная компонента имеет собственное ограничение.
-                        left = right = 0.;
-                        large.apply(mp6::face_mean_limit<true>(k, width), weight, left, right);
+                        const auto local = large.limited(mp6::face_mean_limit<true>(k, width), weight);
                         const bool shear = (width >= 4 && k == 2) || (width == 5 && k == 3);
                         const double shift = .25 * (shear ? 1. : expected);
-                        near(left, shift, 2.e-15);
-                        near(right, shift, 2.e-15);
+                        near(local.left, shift, 2.e-15);
+                        near(local.right, shift, 2.e-15);
                     }
             }
         }
@@ -1865,6 +1862,40 @@ int main(int argc, char** argv) {
     });
     add("MP5-MP6 weak transverse perturbation at an acoustic component", check_weak_transverse_mp6<false>);
     add("MPWENO5-MP6 weak transverse perturbation at an acoustic component", check_weak_transverse_mp6<true>);
+    add("MP6 shares the smallest final weight across all waves on both traces", [] {
+        const double limited[] = {1., -1., 0., 0., -2.};
+        const double free[] = {-.1, -.4, -.6, -.9, -.3};
+        for (bool weno : {false, true}) {
+            const Mp5Settings settings{!weno, weno, weno, 4.};
+            // У ограниченной волны базовые следы (0, b), active=1/2, вес среднего равен 1.
+            const double b = weno ? mpweno5::increment(-2.,0.,1.,-1.,4.,true)
+                                  : mp5::increment(-2.,0.,1.,-1.,4.);
+            const double ds = 1. - .5*b;
+            const double dd = .25*(mp5::linear(0.,-1.,1.,0.) - (mp5::linear(-2.,0.,1.,-1.) - b));
+            // Верхняя граница для s+2d допускает d=(b−1)/2. Только эта волна снижает keep.
+            const double d = .5*(b - 1.);
+            const double keep = 1. - .5*(dd-d)*(dd-d)/(ds*ds + dd*dd);
+            require(keep > 0. && keep < .999, "Expected a partially retained correction");
+            for (unsigned width : {3u, 4u, 5u}) for (unsigned limiter = 0; limiter < width; ++limiter) {
+                FixedMatrix<double,5,5> slopes{};
+                for (unsigned row = 0; row < 5; ++row) for (unsigned k = 0; k < width; ++k)
+                    slopes(row,k) = k == limiter ? limited[row] : free[row];
+                double left[5], right[5];
+                if (weno) mp6::reconstruct<true>(slopes,width,settings,1.,left,right);
+                else mp6::reconstruct<false>(slopes,width,settings,1.,left,right);
+                for (unsigned k = 0; k < width; ++k) {
+                    if (k == limiter) {
+                        near(left[k], keep*(ds+d));
+                        near(right[k], b + keep*(ds-d));
+                    } else {
+                        // У остальных волн s=4/75, d=1/100 и собственный keep=1.
+                        near(left[k], -8./75. + keep*(4./75. + .01));
+                        near(right[k], -.2 + keep*(4./75. - .01));
+                    }
+                }
+            }
+        }
+    });
     add("MP6 blocked acoustic shift limits every transverse wave", [] {
         for (unsigned width : {4u, 5u}) for (bool weno : {false, true}) {
             const Mp5Settings settings{!weno, weno, weno, 4.};
