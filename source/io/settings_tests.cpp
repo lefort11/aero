@@ -1,4 +1,5 @@
 #include "settings.h"
+#include "async_output/queue.h"
 #include "../../tests/test_checks.h"
 #include "settings_boundary.h"
 #include "fields.h"
@@ -13,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
@@ -38,6 +40,30 @@ template <class F> void rejects(F call, const std::string& fragment) {
         return;
     }
     throw std::runtime_error("expected error containing " + fragment);
+}
+
+// Удерживает первый кадр в обработке. Проверяет, что занятая им квота защищена
+// и по числу кадров, и по байтам, даже когда очередь ожидающих заданий уже пуста.
+void bounded_output(std::size_t frames, std::size_t bytes) {
+    OutputQueue queue(frames, bytes);
+    std::promise<void> started, release, preparing;
+    auto gate = release.get_future();
+    OutputSlot(&queue, 2, 1).write([&] { started.set_value(); gate.wait(); });
+    started.get_future().wait();
+    auto next = std::async(std::launch::async, [&] {
+        preparing.set_value();
+        return OutputSlot(&queue, 2, 1).background();
+    });
+    preparing.get_future().wait();
+    const auto waiting = next.wait_for(std::chrono::milliseconds(30));
+    release.set_value();
+    require(next.get() && waiting == std::future_status::timeout, "active output counts toward the limit");
+    const OutputSlot oversized(&queue, bytes/8+1, 1);
+    require(!oversized.background(), "oversized output bypasses the empty queue");
+    queue.flush();
+    OutputSlot(&queue, 1, 1).write([] { throw std::runtime_error("writer failed"); });
+    rejects([&] { queue.flush(); }, "writer failed");
+    rejects([&] { OutputSlot slot(&queue, 1, 1); }, "writer failed");
 }
 
 // Временная постановка для проверки чтения и валидации настроек.
@@ -182,8 +208,8 @@ void output_zones(const CaseFiles& files) {
     const std::string same_path = "[other]\nfile=panel.fields\nevery_steps=1\nvariables=p\n";
     const std::string numbered_path = "[other]\nfile=p_000003.fields\nsurface=wall.mesh\nmulti=2\nevery_steps=1\nvariables=p\n";
     for (const auto& invalid : std::vector<std::string>{
-             panel + "multi=2", panel + "surface=wall.mesh\nmulti=3",
-             history_zone + "format=text", history_zone + "format=lzma", history_zone + "visualization=vtk",
+             panel + "multi=2", panel + "surface=wall.mesh\nmulti=3", latest + "zip=2", latest + "zip=yes",
+             history_zone + "format=text", history_zone + "visualization=vtk",
              history_zone + same_path, same_path + history_zone, series + numbered_path, numbered_path + series,
              latest + "zone=avg", latest + "zone=bad", latest + "int=1", latest + "every_steps=3", latest + "multi=2", latest + latest,
              latest + "visualization=", latest + "visualization=vtk, vtk", latest + "visualization=unknown",
@@ -204,8 +230,12 @@ void output_zones(const CaseFiles& files) {
         files.write("output.txt", invalid);
         rejects([&] { read_output_zones(path); }, "output.txt");
     }
+    files.write("output.txt", latest + "zip=1\n" + history_zone + "zip=0\n");
+    const auto zipped = read_output_zones(path);
+    require(zipped[0].zip && !zipped[1].zip, "per-zone zip");
     files.write("output.txt", latest + "visualization=tecplot, vtk\n" + series + "every_steps=2\n");
     const auto zones = files.load().output_zones;
+    require(!zones[0].zip && !zones[1].zip, "zip defaults to zero");
     require(output_filename(zones[1], 1000000) == "p_1000000.fields", "wide step number");
     const auto mesh = Mesh::read("qa/cases/momentum_2d/grid.mesh");
     const auto bounds = read_case_boundaries("templates/bc.txt", mesh.data());
@@ -638,15 +668,18 @@ void main_and_cuda(const CaseFiles& files) {
     rejects([&] { files.load(); }, "missing backend");
     const std::string valid = base + "backend=cpu";
     files.write("main.txt",
-                valid + "\nomp_threads=3\nreport_every=17\ntrace_ratio_min=.5\ntrace_ratio_max=1.5");
+                valid + "\nomp_threads=3\nreport_every=17\ntrace_ratio_min=.5\ntrace_ratio_max=1.5"
+                        "\nzip_queue_frames=4\nzip_queue_mib=96");
     const auto configured = files.load();
     require(configured.omp_threads == 3 && configured.report_every == 17, "explicit report settings");
+    require(configured.zip_queue_frames == 4 && configured.zip_queue_mib == 96, "configured queue limits");
     require(configured.trace_ratio_min == .5 && configured.trace_ratio_max == 1.5, "trace ratio bounds");
 #ifdef _OPENMP
     require(omp_get_max_threads() == 3, "configured OpenMP runtime");
 #endif
     for (const char* entry :
-         {"omp_threads=-1", "omp_threads=1.5", "omp_threads=2147483648", "report_every=2x",
+         {"zip_queue_frames=0", "zip_queue_mib=0", "zip_queue_mib=-1", "zip_queue_mib=18446744073709551615",
+          "omp_threads=-1", "omp_threads=1.5", "omp_threads=2147483648", "report_every=2x",
           "report_every=-1", "report_every=18446744073709551616", "trace_ratio_min=-.1",
           "trace_ratio_min=1", "trace_ratio_max=1", "trace_ratio_max=nan"}) {
         files.write("main.txt", valid + "\n" + entry);
@@ -656,6 +689,7 @@ void main_and_cuda(const CaseFiles& files) {
     const auto defaults = files.load();
     require(defaults.trace_ratio_min == 0 && defaults.trace_ratio_max == 1e16, "default trace ratio bounds");
     require(defaults.gamma == 1.67 && !defaults.omp_threads && !defaults.report_every, "case defaults");
+    require(defaults.zip_queue_frames == 2 && defaults.zip_queue_mib == 128, "default queue limits");
     for (const auto& change :
          std::vector<std::pair<std::string, std::string>>{{"2e-1", "0"},
                                                           {"2e-1", "nan"},
@@ -778,6 +812,8 @@ int main() {
         const int original_threads = omp_get_max_threads();
 #endif
         arguments();
+        bounded_output(1, 128);
+        bounded_output(8, 24);
         templates_case();
         CaseFiles files;
 #ifdef AERO_HAS_VISCOSITY

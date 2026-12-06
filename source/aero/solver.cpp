@@ -889,6 +889,7 @@ void integrate_partition(const RunSettings& run, const Processes& world, unsigne
     };
     operations.checkpoint_history = [&](implicit::BdfHistory& history) {
         world.local([&] {
+            output.flush();
             if (run.implicit_settings.second_order) op.implicit_step().export_history(history);
             recovery.stabilization_state = stepper.checkpoint();
             if (sample_time) op.copy_samples(recovery.samples);

@@ -53,4 +53,24 @@ inline SurfaceElement surface_element(MeshView mesh, MeshIndex id, const Triangl
 inline SurfaceElement surface_element(MeshView mesh, MeshIndex id) {
     return surface_element(mesh,id,[](MeshIndex,MeshIndex,const Coordinate&){});
 }
+// Раздаёт узлам доли ориентированной площади, сохраняя один порядок суммирования
+// для записи источников солвером и для последующего интегрирования по примитивам.
+template<class Sign,class Add>
+void nodal_surface_areas(MeshView mesh,size_t first,size_t end,const Sign& sign,const Add& add) {
+    for (MeshIndex i=0;i<mesh.cell_count;++i) {
+        const auto nodes=mesh.cell(i).node_ids();
+        if (nodes[nodes.size-1]<first || nodes[0]>=end) continue;
+        const int orientation=sign(i);
+        const auto emit=[&](MeshIndex node,const Coordinate& area) {
+            if (node>=first && node<end) add(node-first,area,orientation);
+        };
+        const auto g=surface_element(mesh,i,[&](MeshIndex a,MeshIndex b,const Coordinate& twice_area) {
+            const auto weight=twice_area*(orientation/6.);
+            emit(a,weight);
+            emit(b,weight);
+        });
+        const auto share=g.area*(orientation/(3.*static_cast<double>(nodes.size)));
+        for (auto node:nodes) emit(node,share);
+    }
+}
 }

@@ -22,7 +22,12 @@ fwh: $(BIN)/fwh$(EXE)
 programs all: fwh
 
 .PHONY: fwh-test
-fwh-test: fwh aero
+fwh-test: fwh aero mesh_slice $(if $(filter 1,$(WITH_MPI)),meshdec)
 	$(running_test)
 	"$(PYTHON)" qa/fwh.py --aero "$(BIN)/aero$(EXE)" --fwh "$(BIN)/fwh$(EXE)" $(if $(filter 1,$(WITH_MPI)),--mpi --mpiexec "$(MPIEXEC)") $(if $(and $(filter cuda,$(KOKKOS_BACKEND)),$(MPI_BDF1_DEVICES)),--gpu-fwh "$(BIN)/fwh$(EXE)" --devices=$(MPI_BDF1_DEVICES))
-test: fwh-test
+	"$(PYTHON)" qa/fwh_terms.py --aero "$(BIN)/aero$(EXE)" --fwh "$(BIN)/fwh$(EXE)" --meshdec "$(BIN)/meshdec$(EXE)" $(if $(filter 1,$(WITH_MPI)),--mpi --mpiexec "$(MPIEXEC)") $(if $(and $(filter cuda,$(KOKKOS_BACKEND)),$(MPI_BDF1_DEVICES)),--gpu --devices=$(MPI_BDF1_DEVICES))
+.PHONY: output-precision-test
+output-precision-test: fwh aero visfield $(if $(filter 1,$(WITH_MPI)),meshdec)
+	$(running_test)
+	"$(PYTHON)" qa/output_precision.py --aero "$(BIN)/aero$(EXE)" --fwh "$(BIN)/fwh$(EXE)" --meshdec "$(BIN)/meshdec$(EXE)" $(if $(filter 1,$(WITH_MPI)),--mpi --mpiexec "$(MPIEXEC)") $(if $(and $(filter cuda,$(KOKKOS_BACKEND)),$(MPI_BDF1_DEVICES)),--gpu --devices=$(MPI_BDF1_DEVICES))
+test: fwh-test output-precision-test

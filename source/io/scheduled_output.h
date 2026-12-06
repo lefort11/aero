@@ -7,6 +7,7 @@
 #include <map>
 
 namespace aero {
+class OutputQueue;
 // Публикует готовый снимок одной операцией. При ошибке сохраняется предыдущий выходной файл.
 class StagedFieldFile {
 public:
@@ -32,7 +33,7 @@ private:
 };
 
 // Выбирает физическую или диагностическую величину для столбца вывода.
-Field output_field(const std::string& name);
+Field output_field(const std::string& name, FieldPrecision precision = FieldPrecision::Float64);
 
 // Все зоны используют общую последовательность принятых шагов и моментов записи.
 struct FieldAverage {
@@ -98,7 +99,7 @@ public:
                      std::vector<std::uint64_t> node_dof, std::size_t state_nodes, const LinearBackground& background = {});
     // Формирует выбранные поля и записывает снимок зоны в нужном формате.
     void write(const OutputZone& zone, const std::vector<unsigned>& columns, std::uint64_t step, double time,
-               const std::vector<double>& state,const diagnostic::Fields& scalars={}) const;
+               const std::vector<double>& state,const diagnostic::Fields& scalars={}, OutputQueue* queue=nullptr) const;
 
 private:
     const Mesh* mesh_ = nullptr; // Невладеющая ссылка на исходную геометрию для визуализации.

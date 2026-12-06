@@ -74,44 +74,43 @@ std::vector<int> orientations(MeshView mesh,const Surface& config) {
 
 // Квадратура по центрам либо узловая квадратура по треугольникам веера.
 // Из трёх равных долей треугольника доля вспомогательного центра распределяется между вершинами.
-std::vector<SurfaceElement> quadrature(MeshView mesh,const Surface& config,FieldLocation location,size_t first,size_t end) {
+std::vector<SurfaceElement> quadrature(MeshView mesh,const Surface& config,FieldLocation location,size_t first,size_t end,
+                                       std::vector<int>* orientation) {
     const auto sign=orientations(mesh,config);
     std::vector<SurfaceElement> result(end-first);
+    if (orientation) orientation->resize(end-first);
     if (location==FieldLocation::Cell) {
         parallel_for(result.size(),[&](size_t j) {
             auto g=surface_element(mesh,first+j);
             g.area=g.area*sign[first+j];
+            if (orientation) (*orientation)[j]=sign[first+j];
             result[j]=g;
         });
         return result;
     }
     for (size_t j=first;j<end;++j) result[j-first].center=mesh.coordinate(j);
     // Общие узлы получают суммы векторов площадей соседей в фиксированном порядке.
-    const auto add=[&](size_t node,Coordinate weight) {
-        if (node>=first && node<end) result[node-first].area=result[node-first].area+weight;
-    };
-    for (MeshIndex i=0;i<mesh.cell_count;++i) {
-        const auto nodes=mesh.cell(i).node_ids();
-        if (nodes[nodes.size-1]<first || nodes[0]>=end) continue;
-        const auto g=surface_element(mesh,i,[&](MeshIndex a,MeshIndex b,const Coordinate& twice_area) {
-            const auto weight=twice_area*(sign[i]/6.);
-            add(a,weight);
-            add(b,weight);
-        });
-        const auto share=g.area*(sign[i]/(3.*static_cast<double>(nodes.size)));
-        for (auto n:nodes) add(n,share);
-    }
+    nodal_surface_areas(mesh,first,end,[&](MeshIndex i){return sign[i];},[&](size_t node,const Coordinate& weight,int side) {
+        result[node].area=result[node].area+weight;
+        if (orientation) {
+            int& saved=(*orientation)[node];
+            if (saved && saved!=side)
+                throw FieldError(config.label+": inside gives opposite signs at a shared source node; use CELL or separate the pieces");
+            saved=side;
+        }
+    });
     return result;
 }
 }
 
-Piece::Piece(const Surface& config,const Processes& world) {
+Piece::Piece(const Surface& config,const Processes& world,const Settings& settings) {
     const bool mapped=config.mesh.size()>=8 && config.mesh.substr(config.mesh.size()-8)==".submesh";
     Mesh mesh=mapped ? Submesh::read(config.mesh).mesh : Mesh::read(config.mesh);
     if (mesh.view().dimension!=2) throw FieldError(config.label+": FW-H requires a surface in three dimensions");
     const FieldSnapshot geometry(mesh);
     FieldLocation location=FieldLocation::Cell;
     std::uint64_t last_step=0;
+    bool compact=false;
     for (const auto& path:config.history) {
         Segment segment;
         FieldReadLimits limits;
@@ -126,11 +125,20 @@ Piece::Piece(const Surface& config,const Processes& world) {
         if (!segments_.empty() && (metadata.fields.front().location!=location || ref.rho!=reference().rho ||
             ref.p!=reference().p || ref.perturbations!=reference().perturbations)) throw FieldError(path+": incompatible history segments");
         location=metadata.fields.front().location;
-        const char* names[]={"rho","ux","uy","uz","p"};
-        for (size_t c=0;c<5;++c) {
-            const auto it=std::find_if(metadata.fields.begin(),metadata.fields.end(),[&](const Field& f){return f.name==names[c];});
-            if (it==metadata.fields.end()) throw FieldError(path+": missing primary field "+names[c]);
-            segment.columns[c]=static_cast<size_t>(it-metadata.fields.begin());
+        compact=compact || ref.kind!=HistoryKind::Primitive;
+        if (ref.kind==HistoryKind::FixedNear &&
+            (settings.terms.size()!=1 || settings.terms.front()!=Term::Near))
+            throw FieldError(path+": only terms = 1/r2 is available (mass source absent)");
+        if (fixed_wind(ref.kind)) {
+            const double tolerance=1.e-12*std::max(coordinate_length(ref.wind),coordinate_length(settings.medium.wind));
+            if (coordinate_length(ref.wind-settings.medium.wind)>tolerance)
+                throw FieldError(path+": fwh.txt wind differs from the recorded source wind");
+        }
+        for (size_t c=0;c<source_columns(ref.kind);++c) {
+            const char* name=source_name(ref.kind,c);
+            const auto it=std::find_if(metadata.fields.begin(),metadata.fields.end(),[&](const Field& f){return f.name==name;});
+            if (it==metadata.fields.end()) throw FieldError(path+": missing field "+name);
+            segment.columns.push_back(static_cast<size_t>(it-metadata.fields.begin()));
         }
         for (size_t frame=0;frame<segment.file->frames();++frame) {
             const auto stamp=segment.file->stamp(frame);
@@ -152,7 +160,7 @@ Piece::Piece(const Surface& config,const Processes& world) {
     const size_t rank=static_cast<size_t>(world.rank);
     const auto boundary=[&](size_t r){return (count/ranks)*r+std::min(count%ranks,r);};
     begin_=boundary(rank);
-    points_=quadrature(mesh.view(),config,location,begin_,boundary(rank+1));
+    points_=quadrature(mesh.view(),config,location,begin_,boundary(rank+1),compact ? &orientation_ : nullptr);
 }
 
 void Piece::restrict_times(const Settings& settings,double& first,double& last) const {
@@ -166,16 +174,24 @@ void Piece::restrict_times(const Settings& settings,double& first,double& last) 
 std::vector<Source> Piece::read_sources(const Medium& medium,size_t offset,size_t count) {
     std::vector<Source> samples(product(count,knots_.size()));
     std::vector<double> raw(product(5,count));
-    const auto& ref=reference();
     size_t index=0;
     for (auto& segment:segments_) for (size_t j=0;j<segment.file->frames();++j,++index) {
-        for (size_t c=0;c<5;++c) segment.file->read_range(j,segment.columns[c],begin_+offset,count,raw.data()+c*count);
+        const auto& ref=segment.file->reference();
+        const auto width=segment.columns.size();
+        for (size_t c=0;c<width;++c) segment.file->read_range(j,segment.columns[c],begin_+offset,count,raw.data()+c*count);
         for (size_t i=0;i<count;++i) {
-            const Coordinate v={{raw[count+i],raw[2*count+i],raw[3*count+i]}};
-            const double rho=raw[i], p=raw[4*count+i];
-            if (!std::isfinite(rho) || !std::isfinite(p) || !std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2]))
-                throw FieldError("Nonfinite primary surface field");
-            samples[index*count+i]=sources(rho,v,p,points_[offset+i].area,medium.wind,ref.rho,ref.p,ref.perturbations);
+            for (size_t c=0;c<width;++c) if (!std::isfinite(raw[c*count+i])) throw FieldError("Nonfinite surface field");
+            const auto& area=points_[offset+i].area;
+            auto& out=samples[index*count+i];
+            if (ref.kind==HistoryKind::Primitive) {
+                const Coordinate v={{raw[count+i],raw[2*count+i],raw[3*count+i]}};
+                out=sources(raw[i],v,raw[4*count+i],area,medium.wind,ref.rho,ref.p,ref.perturbations);
+            } else {
+                const int sign=orientation_[offset+i];
+                out.q=width==4 ? sign*raw[i] : 0.;
+                for (size_t d=0;d<3;++d) out.b[d]=sign*raw[(width-3+d)*count+i];
+                if (ref.kind==HistoryKind::Flux) out=from_flux(out,area,medium.wind,ref.rho);
+            }
         }
     }
     return samples;
@@ -210,7 +226,8 @@ void Piece::integrate(const Settings& s,const std::vector<double>& observations,
         parallel_for(rays.size(),[&](size_t j) {
             rays[j]=propagation(s.medium,s.microphones[j/count]-points_[offset+j%count].center);
         });
-        Integral integral{samples.data(),rays.data(),knots_.data(),knots_.size(),count,m,times,inv_step};
+        const size_t rows=observations.size()*m;
+        Integral integral{samples.data(),rays.data(),knots_.data(),knots_.size(),count,m,times,inv_step,Term::Total};
 #ifdef AERO_WITH_KOKKOS_GPU
         if (device>=0) {
             gpu::DeviceArrays tile;
@@ -218,14 +235,20 @@ void Piece::integrate(const Settings& s,const std::vector<double>& observations,
             integral.source=tile.upload(samples);
             integral.rays=tile.upload(rays);
             integral.knots=gpu_knots;
-            device_work::check(aero_fwh_integrate(device,integral,pressure.size(),gpu_pressure));
+            for (size_t t=0;t<s.terms.size();++t) {
+                integral.term=s.terms[t];
+                device_work::check(aero_fwh_integrate(device,integral,rows,gpu_pressure+t*rows));
+            }
             continue;
         }
 #endif
-        parallel_for(pressure.size(),[&](size_t row) {
+        parallel_for(pressure.size(),[&](size_t entry) {
+            auto selected=integral;
+            selected.term=s.terms[entry/rows];
+            const auto row=entry%rows;
             double sum=0.;
-            for (size_t i=0;i<count;++i) sum+=integral.contribution(row,i);
-            pressure[row]+=sum;
+            for (size_t i=0;i<count;++i) sum+=selected.contribution(row,i);
+            pressure[entry]+=sum;
         },1);
     }
 #ifdef AERO_WITH_KOKKOS_GPU

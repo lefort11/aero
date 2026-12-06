@@ -18,6 +18,14 @@ struct OutputZone {
     std::string name, file;
     // Порядок полей в снимке этой зоны.
     std::vector<std::string> variables;
+    // Компактная зона содержит только одну или обе группы источников.
+    bool compact_sources() const {
+        return !variables.empty() && (variables.front()=="fwh_1r" || variables.front()=="fwh_1r2");
+    }
+    // Массовый поток нужен для дальнего члена и записывается один раз при выборе обеих групп.
+    bool source_mass() const {
+        return compact_sources() && (variables.front()=="fwh_1r" || variables.size()==2);
+    }
     std::string wall_label; // Одна физическая метка для отдельного поверхностного файла Cp.
     std::string submesh; // Путь к геометрии среза и таблице интерполяции.
     FieldLocation location = FieldLocation::Node; // Узлы поверхности или центры её ячеек.
@@ -44,6 +52,10 @@ struct OutputZone {
     bool visualize() const { return tecplot || vtk; }
     // Кодирование данных зоны при записи на диск.
     FieldFormat format = FieldFormat::Binary;
+    FieldPrecision precision = FieldPrecision::Float64; // Точность физических полей при записи этой зоны.
+    bool zip = false; // Потоковое сжатие основного .fields этой зоны без потерь.
+    // Учитывает также прежнее явное написание format = lzma.
+    bool compressed() const { return zip || format == FieldFormat::Lzma; }
 };
 
 // Отсутствие output.txt отключает запись по расписанию и позволяет читать старые постановки.

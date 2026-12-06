@@ -2,6 +2,7 @@
 #include "../../third_party/lzma/LzmaDec.h"
 #include "../../third_party/lzma/LzmaEnc.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <istream>
@@ -68,8 +69,8 @@ std::uint32_t crc32(const char* data, std::size_t size) {
 }
 
 // Подготавливает блочное сжатие и записывает начало контейнера AEROLZMA.
-LzmaOutputBuffer::LzmaOutputBuffer(std::ostream& output)
-    : output_(output), raw_(block_size), finished_(false) {
+LzmaOutputBuffer::LzmaOutputBuffer(std::ostream& output, bool fast)
+    : output_(output), raw_(fast ? block_size / 4 : block_size), finished_(false), fast_(fast) {
     write_bytes(output_, "AEROLZMA", 8);
     write_u32(output_, 1);
     setp(raw_.data(), raw_.data() + raw_.size());
@@ -80,14 +81,14 @@ void LzmaOutputBuffer::flush_block() {
     const std::size_t count = static_cast<std::size_t>(pptr() - pbase());
     if (!count)
         return;
-    std::vector<Byte> packed(packed_limit);
+    std::vector<Byte> packed(count + count / 8 + 65536);
     SizeT packed_size = packed.size();
     Byte properties[LZMA_PROPS_SIZE];
     SizeT properties_size = sizeof properties;
     CLzmaEncProps options;
     LzmaEncProps_Init(&options);
-    options.level = 5;
-    options.dictSize = block_size;
+    options.level = fast_ ? 1 : 5;
+    options.dictSize = fast_ ? static_cast<UInt32>(std::max<std::size_t>(4096, count)) : block_size;
     options.numThreads = 1;
     const SRes result =
         LzmaEncode(packed.data(), &packed_size, reinterpret_cast<const Byte*>(raw_.data()), count, &options,
@@ -133,9 +134,9 @@ void LzmaOutputBuffer::finish() {
 }
 
 // Подключает сжатый поток с ограничением общего объёма распаковки.
-LzmaInputBuffer::LzmaInputBuffer(std::istream& input, std::uint64_t max_decoded_bytes)
+LzmaInputBuffer::LzmaInputBuffer(std::istream& input, std::uint64_t max_decoded_bytes, bool at_block)
     : input_(input), remaining_(max_decoded_bytes), finished_(false) {
-    if (read_u32(input_) != 1)
+    if (!at_block && read_u32(input_) != 1)
         throw CompressionError("Unsupported LZMA container version");
 }
 // Распаковывает следующий блок при исчерпании входного буфера.

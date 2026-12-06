@@ -56,6 +56,13 @@ void entry(OutputZone& z, const std::string& key, const std::string& value, cons
     } else if (key == "every_time") {
         z.every_time = finite_real(value, where);
         if (z.every_time <= 0.) throw std::invalid_argument(where + ": expected a positive time interval");
+    } else if (key == "precision") {
+        if (value == "float32") z.precision = FieldPrecision::Float32;
+        else if (value == "float64") z.precision = FieldPrecision::Float64;
+        else throw std::invalid_argument(where + ": precision must be float32 or float64");
+    } else if (key == "zip") {
+        if (value != "0" && value != "1") throw std::invalid_argument(where + ": zip must be 0 or 1");
+        z.zip = value == "1";
     } else if (key == "append") {
         throw std::invalid_argument(where + ": remove append; use multi = 2 for a surface history");
     } else if (key == "multi") {
@@ -156,7 +163,7 @@ std::string output_filename(const OutputZone& zone, std::uint64_t step) {
 void validate_output_zones(const std::vector<OutputZone>& zones) {
     std::set<std::string> names;
     std::vector<std::pair<std::string, const OutputZone*>> paths;
-    std::set<std::string> supported={"primary","fluctuations","dp/dt"};
+    std::set<std::string> supported={"primary","fluctuations","dp/dt","fwh_1r","fwh_1r2"};
     for(unsigned c=0;c<diagnostic::ColumnCount;++c) supported.insert(diagnostic::name(c));
 #ifdef AERO_HAS_TURBULENCE
     supported.insert("turbulence");
@@ -178,14 +185,17 @@ void validate_output_zones(const std::vector<OutputZone>& zones) {
             throw std::invalid_argument(prefix + "expected 0 <= tmin <= tmax");
         if (z.location == FieldLocation::Cell && z.submesh.empty())
             throw std::invalid_argument(prefix + "location = cell needs a surface");
-        if (z.appends_history() && (z.submesh.empty() || z.format != FieldFormat::Binary || z.visualize()))
-            throw std::invalid_argument(prefix + "multi = 2 requires a binary surface zone without visualization");
+        if (z.appends_history() && (z.submesh.empty() || z.format == FieldFormat::Text || z.visualize()))
+            throw std::invalid_argument(prefix + "multi = 2 requires a surface, format=binary or lzma, and no visualization");
         std::set<std::string> used;
         for (const auto& var : z.variables)
             if (!supported.count(var) || !used.insert(var).second)
                 throw std::invalid_argument(prefix + "unknown or duplicate variable: " + var);
         if(used.count("Cp") && (used.size()!=1 || z.wall_label.empty()))
             throw std::invalid_argument(prefix+"Cp needs a separate zone with wall_label");
+        const auto groups=used.count("fwh_1r")+used.count("fwh_1r2");
+        if (groups && (groups!=used.size() || !z.appends_history() || z.average))
+            throw std::invalid_argument(prefix+"FW-H groups require a dedicated instantaneous surface history with multi=2");
         if(!used.count("Cp") && !z.wall_label.empty())
             throw std::invalid_argument(prefix+"wall_label requires variables = Cp");
         if (!z.submesh.empty() && !z.wall_label.empty())

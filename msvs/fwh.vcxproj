@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003" DefaultTargets="Build">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{F7507E09-CDF7-45C6-9108-613FB94F72D7}</ProjectGuid>
+    <Keyword>MakeFileProj</Keyword>
+    <MakeGoal>fwh</MakeGoal>
+    <ProgramName>fwh</ProgramName>
+  </PropertyGroup>
+  <Import Project="kokkos_make.props" />
+  <ItemGroup>
+    <ClCompile Include="..\utils\fwh\*.cpp" />
+    <ClInclude Include="..\utils\fwh\*.h" />
+    <ClCompile Include="..\source\parallel\device_work_fwh.cpp" />
+    <ClInclude Include="..\source\io\fwh\sources.h" />
+    <None Include="..\utils\fwh\fwh.mk" />
+    <None Include="..\utils\fwh\README.md" />
+    <None Include="..\templates\fwh.txt" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

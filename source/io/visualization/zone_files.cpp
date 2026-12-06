@@ -1,4 +1,5 @@
 #include "zone_files.h"
+#include "../async_output/queue.h"
 #include "binary_columns.h"
 #include "tecplot.h"
 #include "vtk.h"
@@ -30,7 +31,7 @@ void publish_zone_files(StagedFieldFile& native, const std::string& path, const 
                         const std::vector<std::uint64_t>* offsets) {
     if (!mesh && zone.wall_label.empty()) throw FieldError("Missing mesh for visualization: " + path);
     std::unique_ptr<BinaryColumns> columns;
-    if (offsets) columns.reset(new BinaryColumns(native.temporary(), snapshot, *offsets));
+    if (offsets) columns.reset(new BinaryColumns(native.temporary(), snapshot, *offsets, zone.compressed()));
     auto plt = zone.tecplot ? stage_visualization(path, true, mesh, snapshot, columns.get()) : nullptr;
     auto vtk_file = zone.vtk ? stage_visualization(path, false, mesh, snapshot, columns.get()) : nullptr;
     columns.reset(); // Windows требует закрыть поток перед переименованием файла.
@@ -54,8 +55,16 @@ void write_zone_files(const std::string& directory, const OutputZone& zone,
     std::replace(name.begin(), name.end(), '\\', '/');
     const auto path = directory + "/" + name;
     StagedFieldFile native(path);
-    snapshot.write(native.temporary(), zone.format);
+    snapshot.write(native.temporary(), zone.format, zone.zip);
     if (zone.visualize()) publish_zone_files(native, path, zone, mesh, snapshot);
     else native.publish(!zone.numbered());
+}
+
+// Главный поток больше не меняет готовый снимок. Сетка и конфигурация принадлежат расчёту.
+void write_zone_files(const std::string& directory, const OutputZone& zone, const Mesh* mesh,
+                      FieldSnapshot&& snapshot, const OutputSlot& slot) {
+    if (!slot.background()) return write_zone_files(directory, zone, mesh, snapshot);
+    auto frame = std::make_shared<FieldSnapshot>(std::move(snapshot));
+    slot.write([directory, &zone, mesh, frame] { write_zone_files(directory, zone, mesh, *frame); });
 }
 }

@@ -41,6 +41,11 @@ public:
     void index(MeshIndex value) { word<4>(value); }
     // Сохраняет исходное представление binary64 и знак нуля.
     void real(double value) { word<8>(number_codec::real_bits(value)); }
+    // Физическое поле занимает столько же байтов, сколько обещает заголовок SCALARS.
+    void scalar(double value,FieldPrecision precision) {
+        if (precision==FieldPrecision::Float32) word<4>(field_codec::float_bits(value));
+        else real(value);
+    }
     // Завершает бинарный массив перед следующим текстовым заголовком.
     void end() { flush(); out_.put('\n'); }
 };
@@ -165,16 +170,17 @@ void attributes(std::ostream& out, Block& block, const FieldSnapshot& snapshot, 
             if (field.location == FieldLocation::Face) name = "face." + name;
             if (field.location == FieldLocation::Edge) name = "edge." + name;
             while (!names.insert(name).second) name += "_";
-            out << "SCALARS " << vtk_name(name) << " double 1\nLOOKUP_TABLE default\n";
-            for (MeshIndex i = 0; i < start; ++i) block.real(std::numeric_limits<double>::quiet_NaN());
+            const auto precision=field.precision;
+            out << "SCALARS " << vtk_name(name) << (precision==FieldPrecision::Float32 ? " float" : " double") << " 1\nLOOKUP_TABLE default\n";
+            for (MeshIndex i = 0; i < start; ++i) block.scalar(std::numeric_limits<double>::quiet_NaN(),precision);
             if (columns) {
                 columns->visit(field, count, [&](const char* bytes, std::size_t n) {
-                    for (std::size_t i = 0; i < n; ++i) block.real(number_codec::read_real(bytes + 8*i));
+                    for (std::size_t i = 0; i < n; ++i) block.scalar(field_codec::load(bytes+field_bytes(precision)*i,precision),precision);
                 });
             } else {
-                for (MeshIndex i = 0; i < count; ++i) block.real(field.values[k * count + i]);
+                for (MeshIndex i = 0; i < count; ++i) block.scalar(field.values[k * count + i],precision);
             }
-            for (MeshIndex i = start + count; i < total; ++i) block.real(std::numeric_limits<double>::quiet_NaN());
+            for (MeshIndex i = start + count; i < total; ++i) block.scalar(std::numeric_limits<double>::quiet_NaN(),precision);
             block.end();
         }
     }

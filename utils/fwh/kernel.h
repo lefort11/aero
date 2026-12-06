@@ -1,5 +1,6 @@
 #pragma once
 #include "../../source/mesh/coordinate.h"
+#include "../../source/io/fwh/sources.h"
 #include "../../source/parallel/device_api.h"
 
 namespace aero {
@@ -33,24 +34,8 @@ inline Ray propagation(const Medium& medium, const Coordinate& r) {
             (r-medium.mach*distance)*(inverse/(s*medium.sound)), grad_s*(inverse/s)};
 }
 
-// Поверхностные источники, уже умноженные на вес квадратуры и знак нормали.
-struct Source {
-    double q;      // Массовый источник проницаемой поверхности.
-    Coordinate b;  // Дипольная нагрузка в лабораторной системе, B = L - U Q.
-};
-
-// Вычисляет Q и B для неподвижной проницаемой площадки в полном или линейном расчёте.
-inline Source sources(double density, Coordinate velocity, double pressure, const Coordinate& area,
-                      const Coordinate& wind, double rho0, double p0, bool linear) {
-    const Coordinate w = linear ? velocity : velocity-wind;
-    const double rho_prime = linear ? density : density-rho0;
-    const double p_prime = linear ? pressure : pressure-p0;
-    const double rho = linear ? rho0 : density;
-    const double wind_flux = dot3(wind,area);
-    const double mass = rho*dot3(w,area) + rho_prime*wind_flux;
-    const double flux = linear ? wind_flux : dot3(velocity,area);
-    return {mass, area*p_prime + w*(rho*flux) - wind*mass};
-}
+// Вывод суммарного давления либо одного слагаемого действующего интеграла.
+enum class Term { Total, Far, Near };
 
 // Шаги могут различаться, например около контрольной точки. Обратные интервалы считаем один раз.
 struct Knot {
@@ -68,6 +53,7 @@ struct Integral {
     size_t microphones;    // Число столбцов приёмников.
     const double* observations; // Те же времена наблюдения, что записываются в таблицу на хосте.
     double inverse_step;   // Средняя частота кадров для быстрого поиска интервала.
+    Term term;             // Выбранный вклад текущей таблицы микрофонов.
 
     // На равномерной сетке достаточно одной проверки. Иначе находим интервал двоичным поиском.
     AERO_HOST_DEVICE size_t interval(double t) const {
@@ -101,8 +87,9 @@ struct Integral {
         double sum=0.;
         for (size_t j=0;j<3;++j) {
             const auto& sample=source[(start+j)*points+point];
-            sum+=derivative[j]*(sample.q*ray.monopole+dot3(sample.b,ray.radiation))
-                +value[j]*dot3(sample.b,ray.near_field);
+            const double far=term==Term::Near ? 0. : derivative[j]*(sample.q*ray.monopole+dot3(sample.b,ray.radiation));
+            const double near=term==Term::Far ? 0. : value[j]*dot3(sample.b,ray.near_field);
+            sum+=far+near;
         }
         return sum;
     }

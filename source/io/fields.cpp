@@ -88,8 +88,6 @@ public:
             input_ = decoded_.get();
             available_ = limits.max_decoded_bytes;
             bytes(magic, 8);
-            if (std::memcmp(magic, "AEROFLDB", 8) != 0)
-                fail("LZMA fields must contain binary AEROFIELDS v1");
         }
         if (std::memcmp(magic, "AEROFIEL", 8) == 0) {
             char suffix[2];
@@ -99,9 +97,21 @@ public:
             text_ = true;
         } else if (std::memcmp(magic, "AEROFLDB", 8) != 0)
             fail("Unrecognized field signature");
-        if (u64() != 1)
+        const auto version=u64();
+        if (version!=1 && version!=2)
             fail("Unsupported field format version");
+        typed_=version==2;
         block("TEXT");
+    }
+    // В версии 2 перед значениями явно хранится ширина столбца. Версия 1 всегда содержит double.
+    FieldPrecision column_precision() {
+        if (typed_) {
+            block("PRECISION");
+            const auto width=u64();
+            if (width!=4 && width!=8) fail("Invalid field precision");
+            precision_=static_cast<FieldPrecision>(width);
+        }
+        return precision_;
     }
     // Передаёт блок байтов между представлением файла и потоком с проверкой ошибки.
     void block(const char* label) {
@@ -207,12 +217,14 @@ public:
     // При совпадении формата файла с представлением double читаем непрерывный диапазон одним блоком.
     // bytes учитывает лимит распаковки и обнаруживает усечённый файл также на этом быстром пути.
     void read_values(double* destination, std::size_t count) {
-        if (!text_ && number_codec::native_little_endian && count) {
-            bytes(reinterpret_cast<char*>(destination), count * sizeof(double));
+        if (!text_) {
+            field_codec::read([&](char* out,std::size_t n){ bytes(out,n); },destination,count,precision_);
             return;
         }
-        for (std::size_t i = 0; i < count; ++i)
-            destination[i] = real();
+        for (std::size_t i = 0; i < count; ++i) {
+            const double value=real();
+            destination[i]=precision_==FieldPrecision::Float32 ? static_cast<float>(value) : value;
+        }
     }
 
     // Пропускает ненужные значения, сохраняя контроль целостности входного потока.
@@ -224,7 +236,7 @@ public:
                 real();
             return;
         }
-        U64 size = product(count, 8);
+        U64 size = product(count, field_bytes(precision_));
         if (size > available_)
             fail("Fields exceed decoded byte limit");
         // Небольшой зазор обычно уже в буфере потока. Последовательное чтение сохраняет его,
@@ -313,6 +325,8 @@ private:
     U64 budget_, available_;
     // Выбран текстовый формат снимка.
     bool text_;
+    bool typed_=false; // Снимок версии 2 указывает ширину у каждого поля.
+    FieldPrecision precision_=FieldPrecision::Float64; // Действует только на массив значений текущего поля.
 };
 
 // Разбирает вещественное число текстового формата независимо от локали ОС.
@@ -330,11 +344,11 @@ void text_real(std::ostream& stream, double value) {
 class Writer {
 public:
     // Подключает выходной поток и задаёт независимое от локали представление чисел.
-    Writer(std::ostream& output, bool text) : output_(output), text_(text) {
+    Writer(std::ostream& output, bool text, bool typed) : output_(output), text_(text) {
         numeric_.imbue(std::locale::classic());
         numeric_ << std::setprecision(std::numeric_limits<double>::max_digits10);
         literal(text_ ? "AEROFIELDS " : "AEROFLDB");
-        u64(1);
+        u64(typed ? 2 : 1);
         if (text_)
             literal("TEXT\n");
     }
@@ -359,21 +373,9 @@ public:
         output_.write(s.data(), static_cast<std::streamsize>(s.size()));
     }
     // Записывает последовательность вещественных значений поля.
-    void values(const std::vector<double>& data, U64 count) {
+    void values(const std::vector<double>& data, U64 count,FieldPrecision precision) {
         if (!text_) {
-            // Двоичный формат хранит компоненты целыми столбцами в том же порядке, что и Field::values.
-            if (number_codec::native_little_endian) {
-                // Ограничиваем один вызов write, чтобы длина помещалась в streamsize на всех платформах.
-                for (std::size_t first = 0; first < data.size();) {
-                    const auto count_in_block = std::min<std::size_t>(data.size() - first, 65536);
-                    output_.write(reinterpret_cast<const char*>(data.data() + first),
-                                  static_cast<std::streamsize>(count_in_block * sizeof(double)));
-                    first += count_in_block;
-                }
-            } else {
-                for (double value : data)
-                    real(value);
-            }
+            field_codec::write(output_,data.data(),data.size(),precision);
             return;
         }
         // Форматируем независимые блоки параллельно, а записываем в исходной последовательности.
@@ -386,10 +388,11 @@ public:
                 [&](std::size_t part) {
                     std::ostringstream s;
                     s.imbue(std::locale::classic());
-                    s << std::setprecision(std::numeric_limits<double>::max_digits10);
+                    s << std::setprecision(precision==FieldPrecision::Float32 ? std::numeric_limits<float>::max_digits10 :
+                                                                               std::numeric_limits<double>::max_digits10);
                     const auto end = start + std::min((part + 1) * chunk, size);
                     for (std::size_t i = start + part * chunk; i < end; ++i) {
-                        text_real(s, data[i]);
+                        text_real(s, precision==FieldPrecision::Float32 ? static_cast<float>(data[i]) : data[i]);
                         if ((i + 1) % 8 == 0 || (i + 1) % count == 0)
                             s.put('\n');
                     }
@@ -440,8 +443,10 @@ private:
 };
 // Записывает содержимое снимка без внешнего сжатого контейнера.
 void write_payload(const FieldSnapshot& snapshot, std::ostream& out, bool text,
-                   std::vector<U64>* offsets = nullptr) {
-    Writer writer(out, text);
+                   std::vector<U64>* offsets = nullptr, const std::function<void()>& separate = {}) {
+    const bool typed=std::any_of(snapshot.fields.begin(),snapshot.fields.end(),
+                                [](const Field& f){return f.precision==FieldPrecision::Float32;});
+    Writer writer(out, text, typed);
     writer.block("DIMENSION");
     writer.u64(snapshot.dimension);
     writer.block("MESH_SHA256");
@@ -468,11 +473,16 @@ void write_payload(const FieldSnapshot& snapshot, std::ostream& out, bool text,
         writer.string(field.units);
         writer.block("VALUES");
         writer.u64(snapshot.entity_count(field.location));
+        if (typed) {
+            writer.block("PRECISION");
+            writer.u64(field_bytes(field.precision));
+        }
         writer.block("DATA");
         const U64 count = snapshot.entity_count(field.location);
-        if (offsets) {
+        if (separate) separate();
+        else if (offsets) {
             const std::streamoff pos = out.tellp();
-            const U64 size = product(product(count, field.components.size()), 8);
+            const U64 size = product(product(count, field.components.size()), field_bytes(field.precision));
             if (pos < 0 || size > static_cast<U64>(std::numeric_limits<std::streamoff>::max() - pos))
                 fail("Binary field offset exceeds file size limit");
             offsets->push_back(static_cast<U64>(pos));
@@ -481,23 +491,34 @@ void write_payload(const FieldSnapshot& snapshot, std::ostream& out, bool text,
                 out.put(0);
             }
         } else
-            writer.values(field.values, count);
+            writer.values(field.values, count, field.precision);
         writer.block("END_FIELD");
     }
     writer.finish();
 }
 // Выбирает обычную или сжатую запись снимка по заданному формату.
-void write_encoded(const FieldSnapshot& snapshot, std::ostream& out, FieldFormat format) {
-    if (format == FieldFormat::Lzma) {
-        io::LzmaOutputBuffer buffer(out);
+void write_encoded(const FieldSnapshot& snapshot, std::ostream& out, FieldFormat format, bool zip) {
+    if (zip || format == FieldFormat::Lzma) {
+        io::LzmaOutputBuffer buffer(out, zip);
         std::ostream compressed(&buffer);
         compressed.exceptions(std::ios::badbit | std::ios::failbit);
-        write_payload(snapshot, compressed, false);
+        write_payload(snapshot, compressed, format == FieldFormat::Text);
         buffer.finish();
     } else
         write_payload(snapshot, out, format == FieldFormat::Text);
 }
 } // namespace
+
+// Сериализатор метаданных общий с обычным снимком. Значения MPI поставит блоками от владельцев.
+std::vector<std::string> FieldSnapshot::binary_sections() const {
+    validate_layout();
+    std::ostringstream bytes(std::ios::binary);
+    std::vector<std::string> sections;
+    const auto separate = [&] { sections.push_back(bytes.str()); bytes.str(""); };
+    write_payload(*this, bytes, false, nullptr, separate);
+    separate();
+    return sections;
+}
 
 // Возвращает число сущностей сетки для выбранного размещения поля.
 U64 FieldSnapshot::entity_count(FieldLocation location) const {
@@ -518,6 +539,8 @@ void FieldSnapshot::validate_fields(bool layout_only) const {
         fail("Field snapshot time must be finite");
     std::set<std::pair<FieldLocation, std::string>> names;
     for (const Field& field : fields) {
+        if (field.precision!=FieldPrecision::Float32 && field.precision!=FieldPrecision::Float64)
+            fail("Invalid field precision");
         const U64 count = entity_count(field.location);
         if (field.name.empty() || !io::valid_label_text(field.name) || !io::valid_label_text(field.units))
             fail("Invalid field name or units");
@@ -641,6 +664,7 @@ static FieldSnapshot read_snapshot(std::istream& input, const FieldReadLimits& l
         const U64 count = reader.u64();
         if (count != result.entity_count(field.location))
             fail("Field entity count mismatch");
+        field.precision=reader.column_precision();
         reader.block("DATA");
         read_field_values(reader, field, count, components, selection);
         reader.block("END_FIELD");
@@ -684,17 +708,17 @@ FieldSnapshot FieldSnapshot::read(const std::string& path, const FieldReadLimits
     return read(input, limits);
 }
 // Проверяет снимок до открытия файла. Ошибка самой записи может оставить файл частично заполненным.
-void FieldSnapshot::write(std::ostream& output, FieldFormat format) const try {
+void FieldSnapshot::write(std::ostream& output, FieldFormat format, bool zip) const try {
     validate();
     check_format(format);
-    write_encoded(*this, output, format);
+    write_encoded(*this, output, format, zip);
 } catch (const io::CompressionError& error) {
     throw FieldError(error.what());
 } catch (const std::ios_base::failure& error) {
     throw FieldError(std::string("Field output failed: ") + error.what());
 }
 // Проверяет снимок до открытия файла. Ошибка самой записи может оставить файл частично заполненным.
-void FieldSnapshot::write(const std::string& path, FieldFormat format) const {
+void FieldSnapshot::write(const std::string& path, FieldFormat format, bool zip) const {
     validate();
     check_format(format);
     if (path.find('\0') != std::string::npos)
@@ -702,7 +726,7 @@ void FieldSnapshot::write(const std::string& path, FieldFormat format) const {
     std::ofstream output(path.c_str(), std::ios::binary | std::ios::trunc);
     if (!output)
         fail("Cannot open fields for writing: " + path);
-    write(output, format);
+    write(output, format, zip);
     output.close();
     if (!output)
         fail("Cannot finish writing fields: " + path);

@@ -16,7 +16,11 @@
     <ClCompile Include="..\source\io\fields.cpp" />
     <ClCompile Include="..\source\io\field_history.cpp" />
     <ClInclude Include="..\source\io\field_history.h" />
+    <ClInclude Include="..\source\io\fwh\sources.h" />
+    <ClInclude Include="..\source\io\async_output\queue.h" />
+    <ClInclude Include="..\source\parallel\output_worker.h" />
     <ClInclude Include="..\source\io\fields.h" />
+    <ClInclude Include="..\source\io\field_precision.h" />
     <ClCompile Include="..\source\io\fields_mesh.cpp" />
     <ClCompile Include="..\source\io\report.cpp" />
     <ClInclude Include="..\source\io\report.h" />
@@ -49,6 +53,8 @@
   </ItemGroup>
   <ItemGroup>
     <None Include="..\source\io\FIELDS.txt" />
+    <None Include="..\source\io\fwh\README.md" />
+    <None Include="..\source\io\async_output\README.md" />
     <ClInclude Include="..\source\io\submesh.h" />
     <ClCompile Include="..\source\io\visualization\*.cpp" />
     <ClInclude Include="..\source\io\visualization\*.h" />

@@ -1,5 +1,6 @@
 #ifndef AERO_IO_FIELDS_H
 #define AERO_IO_FIELDS_H
+#include "field_precision.h"
 
 #include <array>
 #include <cstdint>
@@ -26,6 +27,8 @@ struct Field {
     std::string name;
     // Тип элемента сетки, на котором хранятся значения.
     FieldLocation location;
+    // Точность хранения этого столбца; values всегда содержит double.
+    FieldPrecision precision = FieldPrecision::Float64;
     // Имена столбцов в том же порядке, в котором идут данные каждой компоненты.
     std::vector<std::string> components;
     // Единицы измерения для подписи при экспорте.
@@ -63,7 +66,7 @@ struct FieldReadLimits {
 };
 
 // Снимок содержит поля и ссылку на сетку по хешу. Формат определяем по сигнатуре файла.
-// Описание двоичного представления AEROFIELDS v1 приведено в FIELDS.txt.
+// Описание версий AEROFIELDS и точности хранения приведено в FIELDS.txt.
 class FieldSnapshot {
 public:
     // Размерность сетки сохранённого снимка.
@@ -87,6 +90,8 @@ public:
     std::uint64_t entity_count(FieldLocation location) const;
     // Проверяет согласованность метаданных снимка и размеров его полей.
     void validate() const;
+    // Проверяет схему отдельно от значений, когда полный кадр лежит в общем буфере.
+    void validate_layout() const { validate_fields(true); }
     // Сверяет размерность, числа элементов и SHA-256 сетки перед использованием значений.
     void check_mesh(const Mesh& mesh) const;
     // Вычисляет устойчивый отпечаток сетки для проверки совместимости полей.
@@ -99,9 +104,11 @@ public:
     // Читает снимок полей с заданными ограничениями памяти и формата.
     static FieldSnapshot read(std::istream& input, const FieldReadLimits& limits = FieldReadLimits());
     // Проверяет снимок до открытия файла. Ошибка самой записи может оставить файл частично заполненным.
-    void write(const std::string& path, FieldFormat format = FieldFormat::Binary) const;
+    void write(const std::string& path, FieldFormat format = FieldFormat::Binary, bool zip = false) const;
     // Проверяет снимок до открытия файла. Ошибка самой записи может оставить файл частично заполненным.
-    void write(std::ostream& output, FieldFormat format = FieldFormat::Binary) const;
+    void write(std::ostream& output, FieldFormat format = FieldFormat::Binary, bool zip = false) const;
+    // Метаданные перед каждым массивом и после последнего для последовательной сборки общего файла MPI.
+    std::vector<std::string> binary_sections() const;
     // Записывает описания полей и резервирует диапазоны для двоичных данных. Массивы значений должны быть пусты.
     std::vector<std::uint64_t> write_binary_layout(const std::string& path) const;
 

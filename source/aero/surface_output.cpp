@@ -4,12 +4,65 @@
 #include "../io/visualization/zone_files.h"
 #include "../parallel/parallel_for.h"
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <set>
 #include <sstream>
 
 namespace aero {
 namespace {
+// Невладеющее представление данных, общих для всех специализаций одного кадра поверхности.
+struct SurfaceFrameRows {
+    const std::vector<size_t>& offsets;         // Смещения строк с переменным числом доноров.
+    const std::vector<SurfaceWeight>& weights;  // Доноры и коэффициенты в порядке суммирования.
+    const double* values;                       // Все выходные величины каждого донора идут подряд.
+    size_t field_count, count;                  // Число столбцов и число точек на поверхности.
+};
+
+// Интерполирует подготовленные значения доноров в столбцы файла. Для обычных наборов
+// FW-H ширина известна компилятору. Остальные комбинации используют тот же цикл с переменной шириной.
+template<size_t FixedWidth, size_t Donors,class Store>
+void interpolate_surface(const SurfaceFrameRows& frame,const Store& store) {
+    const size_t width = FixedWidth ? FixedWidth : frame.field_count;
+    const size_t count = frame.count;
+    const auto& weights = frame.weights;
+    constexpr size_t capacity = FixedWidth ? FixedWidth : size_t(diagnostic::ColumnCount);
+    // Внутри блока один поток пишет смежные элементы каждого столбца.
+    constexpr size_t block_size = 128;
+    const size_t blocks = count / block_size + (count % block_size != 0);
+    parallel_for(blocks, [&](size_t block) {
+        const size_t stop = std::min(count, (block + 1) * block_size);
+        for (size_t i = block * block_size; i < stop; ++i) {
+            const auto first = Donors ? i * Donors : frame.offsets[i];
+            const auto end = Donors ? first + Donors : frame.offsets[i+1];
+            const auto* row = frame.values + weights[first].node * width;
+            if (end == first + 1 && weights[first].weight == 1.) {
+                store(i,row,width);
+                continue;
+            }
+            // Сохраняем исходный порядок доноров и записываем каждую сумму в кадр один раз.
+            std::array<double, capacity> sums;
+            std::fill_n(sums.begin(), width, 0.);
+            for (size_t j = first; j < end; ++j) {
+                row = frame.values + weights[j].node * width;
+                for (size_t c = 0; c < width; ++c) sums[c] += weights[j].weight * row[c];
+            }
+            store(i,sums.data(),width);
+        }
+    }, 8);
+}
+
+// На однородной сетке компилятор знает число доноров. На смешанной используются сохранённые смещения.
+template<size_t Width,class Store>
+void interpolate_columns(size_t donors, const SurfaceFrameRows& frame,const Store& store) {
+    switch (donors) {
+    case 1: interpolate_surface<Width,1>(frame,store); break;
+    case 4: interpolate_surface<Width,4>(frame,store); break;
+    case 8: interpolate_surface<Width,8>(frame,store); break;
+    default: interpolate_surface<Width,0>(frame,store);
+    }
+}
+
 template<class T> void pack(std::string& bytes, const T& value) {
     bytes.append(reinterpret_cast<const char*>(&value),sizeof(value));
 }
@@ -108,6 +161,15 @@ void PartitionOutput::prepare_surfaces(const RunSettings& run,const MeshPartitio
             if (world_.rank) return;
             slice.metadata=FieldSnapshot(mesh);
             if (std::any_of(run.output_zones.begin(),run.output_zones.end(),[&](const OutputZone& z) {
+                    return z.submesh==key.first && z.location==key.second && z.compact_sources(); })) {
+                const auto view=mesh.view();
+                slice.areas.resize(rows.size());
+                if (zone.location==FieldLocation::Cell)
+                    parallel_for(rows.size(),[&](size_t i) { slice.areas[i]=surface_element(view,i).area; });
+                else nodal_surface_areas(view,0,rows.size(),[](MeshIndex){ return 1; },
+                        [&](size_t i,const Coordinate& a,int){ slice.areas[i]=slice.areas[i]+a; });
+            }
+            if (std::any_of(run.output_zones.begin(),run.output_zones.end(),[&](const OutputZone& z) {
                     return z.submesh==key.first && z.location==key.second && z.visualize(); }))
                 slice.geometry.reset(new Mesh(std::move(mesh)));
             std::map<MeshIndex,MeshIndex> compact;
@@ -116,10 +178,18 @@ void PartitionOutput::prepare_surfaces(const RunSettings& run,const MeshPartitio
                 item.second=slice.source_count++;
                 pack(donor_ids,item.first);
             }
-            slice.offsets.push_back(0);
+            const auto donors = rows.empty() ? 0 : rows.front().size();
+            if ((donors == 1 || donors == 4 || donors == 8) &&
+                std::all_of(rows.begin(), rows.end(), [donors](const SurfaceStencil& row) { return row.size() == donors; })) {
+                slice.donors_per_point = donors;
+                slice.weights.reserve(rows.size() * donors);
+            } else {
+                slice.offsets.reserve(rows.size()+1);
+                slice.offsets.push_back(0);
+            }
             for (const auto& row:rows) {
                 for (auto w:row) slice.weights.push_back({compact.at(w.node),w.weight});
-                slice.offsets.push_back(slice.weights.size());
+                if (!slice.donors_per_point) slice.offsets.push_back(slice.weights.size());
             }
         });
         if (world_.size>1) world_.broadcast(donor_ids,0);
@@ -157,6 +227,7 @@ std::vector<MeshIndex> PartitionOutput::surface_slots() const {
     return {slots.begin(),slots.end()};
 }
 
+// Собирает рассчитанные на владельцах значения доноров и публикует кадр в нумерации поверхности.
 void PartitionOutput::write_slice(const OutputZone& zone,const std::vector<unsigned>& columns,std::uint64_t step,
                                   double time,const std::vector<double>& state,const diagnostic::Fields& scalars) {
     const auto& slice=slices_.at({zone.submesh,zone.location});
@@ -188,34 +259,68 @@ void PartitionOutput::write_slice(const OutputZone& zone,const std::vector<unsig
     }
     world_.local([&] {
         if (world_.rank) return;
-        auto snapshot=slice.metadata;
-        snapshot.step=step;
-        snapshot.time=time;
-        const size_t count=slice.offsets.size()-1;
-        for (const auto& name:zone.variables) {
-            snapshot.fields.push_back(output_field(name));
-            auto& field=snapshot.fields.back();
-            field.location=zone.location;
-            field.values.resize(count);
+        auto snapshot = slice.metadata;
+        snapshot.step = step;
+        snapshot.time = time;
+        const auto count = static_cast<size_t>(snapshot.entity_count(zone.location));
+        const bool append = zone.appends_history();
+        const bool compact=zone.compact_sources();
+        auto reference=history_reference_;
+        if (compact) {
+            reference.kind=zone.source_mass() ? (reference.perturbations ? fwh::HistoryKind::FixedAll : fwh::HistoryKind::Flux)
+                                              : fwh::HistoryKind::FixedNear;
+            if (fwh::fixed_wind(reference.kind)) reference.wind=source_wind_;
         }
-        parallel_for(count,[&](size_t i) {
-            const auto first=slice.offsets[i], end=slice.offsets[i+1];
-            if (end==first+1 && slice.weights[first].weight==1.) {
-                const double* row=values.data()+slice.weights[first].node*width;
-                for (size_t c=0;c<width;++c) snapshot.fields[c].values[i]=row[c];
-                return;
+        const size_t stored=compact ? fwh::source_columns(reference.kind) : width;
+        const OutputSlot slot(queue_for(zone), count, stored, append ? 3 : 0);
+        // Заполняем конечный буфер один раз. Фоновый писатель владеет им до завершения сжатия.
+        std::shared_ptr<FieldHistoryBuffer> owned;
+        if (append && slot.background()) owned = std::make_shared<FieldHistoryBuffer>();
+        auto& buffer = owned ? *owned : surface_buffer_;
+        std::array<double*, diagnostic::ColumnCount> destination;
+        // Для истории интерполируем прямо в конечный блок. Обычным снимкам и
+        // визуализации нужны векторы Field, поэтому для них освобождаем общий буфер.
+        if (!append || owned) surface_buffer_.release();
+        if (append) buffer.prepare(count, stored);
+        snapshot.fields.reserve(stored);
+        for (size_t c = 0; c < stored; ++c) {
+            snapshot.fields.push_back(output_field(compact ? fwh::source_name(reference.kind,c) : zone.variables[c],zone.precision));
+            auto& field = snapshot.fields.back();
+            field.location = zone.location;
+            if (append) destination[c] = buffer.column(c);
+            else {
+                field.values.resize(count);
+                destination[c] = field.values.data();
             }
-            for (size_t j=first;j<end;++j) {
-                const auto w=slice.weights[j];
-                for (size_t c=0;c<width;++c) snapshot.fields[c].values[i]+=w.weight*values[w.node*width+c];
-            }
-        });
-        if (zone.appends_history()) {
+        }
+        const SurfaceFrameRows frame{slice.offsets, slice.weights, values.data(), width, count};
+        const auto copy=[&](size_t i,const double* row,size_t n) {
+            for (size_t c=0;c<n;++c) destination[c][i]=row[c];
+        };
+        if (compact) {
+            // При нулевой скорости в полном газе Q,B совпадают с независимыми от ветра J,F.
+            interpolate_columns<5>(slice.donors_per_point,frame,[&](size_t i,const double* row,size_t) {
+                const Coordinate u={{row[1],row[2],row[3]}};
+                const auto source=fwh::sources(row[0],u,row[4],slice.areas[i],reference.wind,reference.rho,reference.p,reference.perturbations);
+                if (stored==4) destination[0][i]=source.q;
+                for (size_t d=0;d<3;++d) destination[stored-3+d][i]=source.b[d];
+            });
+        } else if (width == 6) interpolate_columns<6>(slice.donors_per_point,frame,copy);
+        else if (width == 5) interpolate_columns<5>(slice.donors_per_point,frame,copy);
+        else interpolate_columns<0>(slice.donors_per_point,frame,copy);
+        if (append) {
             auto& history=histories_[zone.name];
-            if (!history.open() && !previous_directory_.empty())
-                history.resume(previous_directory_+"/"+zone.file,snapshot,history_reference_,recovered_step_,recovered_time_);
-            history.append(directory_+"/"+zone.file,snapshot,history_reference_);
-        } else write_zone_files(directory_,zone,slice.geometry.get(),snapshot);
+            const auto format = zone.compressed() ? FieldFormat::Lzma : FieldFormat::Binary;
+            const auto write = [this,&history,&zone,format,reference](const FieldSnapshot& frame_info, FieldHistoryBuffer& data) {
+                if (!history.open() && !previous_directory_.empty())
+                    history.resume(previous_directory_+"/"+zone.file,frame_info,reference,recovered_step_,recovered_time_,format);
+                history.append(directory_+"/"+zone.file,frame_info,reference, &data, format);
+            };
+            if (owned) {
+                auto info = std::make_shared<FieldSnapshot>(std::move(snapshot));
+                slot.write([write,info,owned] { write(*info,*owned); });
+            } else write(snapshot,buffer);
+        } else write_zone_files(directory_,zone,slice.geometry.get(),std::move(snapshot),slot);
     });
 }
 }

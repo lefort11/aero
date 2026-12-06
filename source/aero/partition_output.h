@@ -3,6 +3,7 @@
 #include "../io/diagnostic_fields.h"
 #include "../io/submesh.h"
 #include "../io/field_history.h"
+#include "../io/async_output/queue.h"
 #include "surface_sampling.h"
 #include "indexed_io.h"
 #include "../bc/bc.h"
@@ -40,6 +41,8 @@ public:
     // Записывает назначенные зоны из одного уже доступного на CPU состояния.
     void write(std::uint64_t step, double time, const std::vector<double>& state, bool final_field = false,const diagnostic::Fields& scalars={});
     std::vector<MeshIndex> surface_slots() const;
+    // Завершает выдачу всех файлов ранга перед публикацией контрольной точки.
+    void flush() { if (queue_) queue_->flush(); }
     void resume_histories(const std::string& original, std::uint64_t step, double time) {
         previous_directory_=original;
         recovered_step_=step;
@@ -51,7 +54,9 @@ private:
     struct SliceOutput {
         std::unique_ptr<Mesh> geometry;      // Сетка среза хранится только для заказанной визуализации на ранге 0.
         FieldSnapshot metadata;             // Геометрия и отпечаток именно подсетки.
+        std::vector<Coordinate> areas;       // Ориентированные веса квадратуры только для компактных историй на ранге 0.
         std::vector<size_t> offsets;        // Строки разреженной матрицы интерполяции.
+        size_t donors_per_point = 0;        // При одинаковых шаблонах длины 1, 4 или 8 смещения вычисляются напрямую.
         std::vector<SurfaceWeight> weights;
         std::vector<OwnedNode> sources;     // На каждом ранге только принадлежащие ему строки.
         std::vector<std::vector<MeshIndex>> received_ids; // Порядок доноров каждого ранга, только на корневом.
@@ -60,8 +65,10 @@ private:
     };
     // Подготовленные срезы по именам выходных зон.
     std::map<std::pair<std::string,FieldLocation>,SliceOutput> slices_;
+    FieldHistoryBuffer surface_buffer_; // Одна рабочая область ранга 0 для истории всех поверхностей.
     std::map<std::string,FieldHistoryWriter> histories_;
     HistoryReference history_reference_; // Один фон расчёта для всех поверхностных серий.
+    Coordinate source_wind_{};           // Вектор внешнего потока для нагрузок с фиксированным фоном.
     std::string previous_directory_;
     std::uint64_t recovered_step_=0;
     double recovered_time_=0.;
@@ -92,6 +99,10 @@ private:
     double gamma_;                      // Показатель адиабаты для вычисления полей газа.
     std::unique_ptr<Mesh> global_mesh_; // Полная геометрия из .mdec только на ранге 0 для общей визуализации.
     LocalFieldOutput local_;            // Метаданные сетки и нумерация локального вывода.
+    // Разрушается первой, пока открытые истории, расписание и геометрия доступны писателю.
+    std::unique_ptr<OutputQueue> queue_;
+    // Только zip=1 передаёт готовые поля фоновой записи.
+    OutputQueue* queue_for(const OutputZone& zone) const { return zone.zip ? queue_.get() : nullptr; }
 };
 }
 #endif

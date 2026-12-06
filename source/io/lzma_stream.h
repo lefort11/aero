@@ -25,7 +25,7 @@ public:
 class LzmaOutputBuffer : public std::streambuf {
 public:
     // Подготавливает блочное сжатие и записывает начало контейнера AEROLZMA.
-    explicit LzmaOutputBuffer(std::ostream& output);
+    explicit LzmaOutputBuffer(std::ostream& output, bool fast = false);
     // Обязательное завершение записи: сбрасывает последний блок и признак конца. Деструктор не пишет в поток.
     void finish();
 
@@ -44,6 +44,7 @@ private:
     std::vector<char> raw_;
     // Признак завершённой записи потока.
     bool finished_;
+    bool fast_; // Быстрый поиск совпадений и небольшой словарь при записи во время расчёта.
     // Запрещает копирование, чтобы ресурсы объекта сохраняли единственного владельца.
     LzmaOutputBuffer(const LzmaOutputBuffer&) = delete;
     // Запрещает копирование, чтобы ресурсы объекта сохраняли единственного владельца.
@@ -54,7 +55,8 @@ private:
 class LzmaInputBuffer : public std::streambuf {
 public:
     // Перед созданием буфера вызывающий код должен прочитать восьмибайтовую сигнатуру AEROLZMA.
-    LzmaInputBuffer(std::istream& input, std::uint64_t max_decoded_bytes);
+    // at_block используется при переходе к сохранённому началу блока внутри уже открытого контейнера.
+    LzmaInputBuffer(std::istream& input, std::uint64_t max_decoded_bytes, bool at_block = false);
 
 protected:
     // Распаковывает следующий блок при исчерпании входного буфера.

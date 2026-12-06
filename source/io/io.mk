@@ -8,9 +8,9 @@ IO_HEADERS := $(LABEL_HEADER) $(NATIVE_FORMAT) source/io/lzma_stream.h $(wildcar
 LZMA_OBJECTS := $(addprefix $(BUILD)/lzma_,LzmaDec.o LzmaEnc.o LzFind.o CpuArch.o)
 IO_LIBRARY := $(BUILD)/libaero_io.a
 IO_DIR := source/io
-FIELD_HEADERS := $(LABEL_HEADER) $(NATIVE_FORMAT) $(IO_DIR)/fields.h $(IO_DIR)/sha256.h
+FIELD_HEADERS := $(LABEL_HEADER) $(NATIVE_FORMAT) $(IO_DIR)/fields.h $(IO_DIR)/field_precision.h $(IO_DIR)/sha256.h
 FIELD_SOURCES := $(IO_DIR)/fields.cpp $(IO_DIR)/fields_mesh.cpp $(IO_DIR)/sha256.cpp
-$(BUILD)/io_field_history.o: $(IO_DIR)/field_history.h $(IO_DIR)/scheduled_output.h
+$(BUILD)/io_field_history.o: $(IO_DIR)/field_history.h $(IO_DIR)/fwh/sources.h $(IO_DIR)/scheduled_output.h $(IO_DIR)/lzma_stream.h source/parallel/parallel_for.h
 FIELD_OBJECTS := $(patsubst $(IO_DIR)/%.cpp,$(BUILD)/io_%.o,$(FIELD_SOURCES))
 FIELD_OBJECTS += $(BUILD)/io_field_history.o
 VIS_DIR := $(IO_DIR)/visualization
@@ -28,7 +28,11 @@ SETTINGS_OBJECTS := $(BUILD)/settings.o $(BUILD)/io_output_settings.o
 $(BUILD)/settings.o $(BUILD)/report_explicit.o: source/eulersolver/linear_euler.h
 $(BUILD)/settings.o $(BUILD)/settings_boundary.o: source/io/freestream.h
 $(BUILD)/settings.o: source/timestep/stabilization.h source/implicit/implicit_settings.h source/implicit/bdf1_step.h
-OUTPUT_HEADERS := $(VIS_HEADERS) $(IO_DIR)/output_settings.h $(IO_DIR)/scheduled_output.h $(IO_DIR)/fields.h $(IO_DIR)/diagnostic_fields.h
+OUTPUT_HEADERS := $(VIS_HEADERS) $(IO_DIR)/output_settings.h $(IO_DIR)/scheduled_output.h $(IO_DIR)/fields.h $(IO_DIR)/field_precision.h $(IO_DIR)/diagnostic_fields.h
+OUTPUT_QUEUE_HEADERS := $(IO_DIR)/async_output/queue.h source/parallel/output_worker.h
+OUTPUT_HEADERS += $(OUTPUT_QUEUE_HEADERS)
+$(BUILD)/vis_zone_files.o: $(OUTPUT_QUEUE_HEADERS)
+$(BUILD)/io_field_history.o $(BUILD)/io_fields.o: source/parallel/parallel_for.h source/parallel/output_worker.h
 $(BUILD)/io_staged_field_file.o: $(IO_DIR)/scheduled_output.h $(IO_DIR)/output_settings.h $(IO_DIR)/output_paths.h
 $(BUILD)/io_output_settings.o: $(NUMBER_CODEC) $(OUTPUT_HEADERS) $(IO_DIR)/settings_text.h
 ifneq ($(wildcard source/eulersolver/euler.h),)

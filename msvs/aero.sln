@@ -137,12 +137,24 @@ Project("{66A26720-8FB5-11D2-AA7E-00C04F688DDE}") = "QA", "QA", "{55221266-EC11-
 		..\qa\viscosity.py = ..\qa\viscosity.py
 	EndProjectSection
 EndProject
+Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "fwh", "fwh.vcxproj", "{F7507E09-CDF7-45C6-9108-613FB94F72D7}"
+EndProject
+Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "fwh_combine", "fwh_combine.vcxproj", "{DA5B974F-E600-402F-AE3A-E8951D0B8737}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|x64 = Debug|x64
 		Release|x64 = Release|x64
 	EndGlobalSection
 	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{F7507E09-CDF7-45C6-9108-613FB94F72D7}.Debug|x64.ActiveCfg = Debug|x64
+		{F7507E09-CDF7-45C6-9108-613FB94F72D7}.Debug|x64.Build.0 = Debug|x64
+		{F7507E09-CDF7-45C6-9108-613FB94F72D7}.Release|x64.ActiveCfg = Release|x64
+		{F7507E09-CDF7-45C6-9108-613FB94F72D7}.Release|x64.Build.0 = Release|x64
+		{DA5B974F-E600-402F-AE3A-E8951D0B8737}.Debug|x64.ActiveCfg = Debug|x64
+		{DA5B974F-E600-402F-AE3A-E8951D0B8737}.Debug|x64.Build.0 = Debug|x64
+		{DA5B974F-E600-402F-AE3A-E8951D0B8737}.Release|x64.ActiveCfg = Release|x64
+		{DA5B974F-E600-402F-AE3A-E8951D0B8737}.Release|x64.Build.0 = Release|x64
 		{F1C988D6-A713-54E7-894E-DF08E92EEA54}.Debug|x64.ActiveCfg = Debug|x64
 		{F1C988D6-A713-54E7-894E-DF08E92EEA54}.Debug|x64.Build.0 = Debug|x64
 		{F1C988D6-A713-54E7-894E-DF08E92EEA54}.Release|x64.ActiveCfg = Release|x64

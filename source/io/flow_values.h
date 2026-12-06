@@ -78,14 +78,20 @@ struct FieldRows {
 
     // Вычисляет выбранные выходные величины узла и передаёт их функции записи.
     template<class Store> void visit(std::size_t slot, std::uint64_t id, const Store& store) const {
+        visit_range(slot, id, 0, columns.size(), store);
+    }
+
+    // Для последовательного сжатого потока MPI вычисляет только текущий диапазон выходных столбцов.
+    template<class Store> void visit_range(std::size_t slot, std::uint64_t id, std::size_t first,
+                                           std::size_t end, const Store& store) const {
         if (diagnostics.averaged) {
-            for (std::size_t k = 0; k < columns.size(); ++k)
+            for (std::size_t k = first; k < end; ++k)
                 store(k, diagnostics.averaged[slot * columns.size() + k] / diagnostics.average_count);
             return;
         }
         const auto* u = state + slot * (dimension + 2);
         const auto gas = output_values(dimension, u, gamma, id, background);
-        for (std::size_t k = 0; k < columns.size(); ++k)
+        for (std::size_t k = first; k < end; ++k)
             store(k, field_column(gas, columns[k], diagnostics, slot, gamma, background));
     }
 };

@@ -106,6 +106,8 @@ struct RunSettings {
     bool use_cuda;                        // Вычислять потоки и стадии на GPU.
     std::vector<int> devices;             // Разрешённые локальные номера GPU.
     int omp_threads;                      // Ноль сохраняет стандартный выбор OpenMP.
+    std::size_t zip_queue_frames = 2;     // Вместимость фоновой записи вместе с активным кадром.
+    std::size_t zip_queue_mib = 128;      // Максимальный объём данных очереди одного ранга в МиБ.
     std::vector<double> mpi_rank_weights; // Относительная скорость каждого MPI-процесса.
     std::vector<double> mpi_node_memory_mib, mpi_gpu_memory_mib; // Бюджеты памяти узлов и видеокарт в МиБ.
     bool mpi_balance = false;     // Учитывать заданные параметры баланса при распределении листьев.

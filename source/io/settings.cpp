@@ -8,6 +8,7 @@
 #include <cctype>
 #include <initializer_list>
 #include <locale>
+#include <limits>
 #include <map>
 #include <set>
 #include <sstream>
@@ -497,6 +498,11 @@ RunSettings read_run_settings(const RunDirectories& directories) {
         throw std::invalid_argument("main.txt: expected 0 <= trace_ratio_min < 1 < trace_ratio_max");
     read_partition_settings(main, scheme.default_memory_factor, run);
     run.omp_threads = main.optional_count<int>("omp_threads");
+    if (main.contains("zip_queue_frames")) run.zip_queue_frames = main.count<std::size_t>("zip_queue_frames");
+    if (main.contains("zip_queue_mib")) run.zip_queue_mib = main.count<std::size_t>("zip_queue_mib");
+    if (!run.zip_queue_frames || !run.zip_queue_mib ||
+        run.zip_queue_mib > std::numeric_limits<std::size_t>::max() / (1024*1024))
+        throw std::invalid_argument("main.txt: zip_queue_frames and zip_queue_mib must be positive and fit in memory size");
     if (main.contains("exact_solution")) {
         const auto mode = choice(main.take("exact_solution"), {"off", "formula", "fields", "on"});
         if (mode == "fields") run.exact_solution = ExactSolution::Fields;

@@ -12,6 +12,7 @@ AERO_SOURCES += $(wildcard source/viscosity/aes.cpp source/viscosity/grad.cpp so
 AERO_HEADERS += source/io/flow_values.h
 AERO_HEADERS += source/io/submesh.h source/aero/partition_output.h
 AERO_HEADERS += source/io/field_history.h source/aero/surface_sampling.h
+AERO_HEADERS += source/io/fwh/sources.h
 AERO_HEADERS += source/aero/console_log.h
 AERO_HEADERS += source/implicit/implicit_settings.h source/implicit/bdf1_step.h source/implicit/partition.h
 AERO_HEADERS += source/aero/geometry.h source/aero/case_geometry.h source/mesh/mdec.h source/mesh/partition.h source/mesh/mesh_reader.h source/parallel/processes.h

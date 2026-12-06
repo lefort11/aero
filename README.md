@@ -178,6 +178,26 @@ BiCGSTAB принимает `preconditioner = BJ` или `CSGS`. CSGS испол
 
 Решение Visual Studio [aero.sln](msvs/aero.sln) собирает проекты тем же GNU Make. По умолчанию все проекты используют CUDA, OpenMP и MPI со статической линковкой CUDA Runtime. Для CPU передайте MSBuild параметр `/p:KokkosBackend=cpu`. Если MSYS2 установлен вне C:\msys64, задайте его корневой каталог в переменной среды MSYS2_ROOT.
 
+В Visual Studio Code откройте [aero.code-workspace](aero.code-workspace). Нажмите
+`Ctrl+Shift+B` и выберите `cpu` или `cuda`. Задача собирает программы Release с MPI
+и OpenMP в `bin`, включая `aero`, `fwh`, `fwh_combine` и `visfield`.
+Команда **Tasks → Run Test Task** запускает `make test` с выбранным исполнителем.
+На Windows используется тот же `msvs/make.ps1`, что и в MSBuild. На Linux вызывается GNU Make.
+
+Для Release на Ubuntu с GCC 15 и Open MPI задайте компилятор также для MPI-обёртки.
+Следующие команды собирают программы, выполняют модульные и MPI-тесты и запускают
+численную матрицу QA на CPU.
+
+```sh
+export CC=gcc-15 OMPI_CXX=g++-15
+make -j8 CXX=g++-15 BUILD_TYPE=Release KOKKOS_BACKEND=cpu WITH_MPI=1 programs
+make -j4 CXX=g++-15 BUILD_TYPE=Release KOKKOS_BACKEND=cpu WITH_MPI=1 test
+python3 qa/run.py --backend cpu
+```
+
+Для CUDA задайте `KOKKOS_BACKEND=cuda` и `CUDA_ARCH` своей карты. Для QA на
+двух устройствах передайте Make `MPI_BDF1_DEVICES=0,1`, а `qa/run.py` — `--backend cuda`.
+
 `make -j32 programs` собирает программы. После этого `python qa/run.py --case sod_1d` сравнивает расчёт с точным решением задачи Сода. Команда `python qa/run.py` проходит всю матрицу. Варианты CUDA и MPI, расположение результатов и допуски описаны в [руководстве по QA](qa/README.md).
 
 ## Начальный расчёт с первым порядком

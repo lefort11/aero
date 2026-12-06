@@ -17,6 +17,7 @@ struct Surface {
 // Настройки одного запуска постпроцессора.
 struct Settings {
     Medium medium{};                     // Параметры распространения звука.
+    std::vector<Term> terms{Term::Total}; // По одной таблице на выбранный вклад.
     std::string directory;               // Каталог инпутника и выходных таблиц.
     bool cuda = false;                   // Исполнитель интеграла.
     std::vector<int> devices;            // Номера видимых устройств по локальному рангу.
@@ -30,5 +31,9 @@ struct Settings {
 
 // Разбирает файл настроек, разрешает относительные пути и проверяет обязательные ключи.
 Settings read_settings(const std::string& path);
+// Формирует имя таблицы куска, оставляя прежнее имя для полного сигнала.
+inline std::string table_name(const Surface& surface,Term term) {
+    return surface.label+(term==Term::Far ? "_1r.tsv" : term==Term::Near ? "_1r2.tsv" : ".tsv");
+}
 }
 }

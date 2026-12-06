@@ -93,6 +93,8 @@ PartitionOutput::PartitionOutput(const RunSettings& run, const MeshPartition& pa
     : schedule(run.output_zones, layout.selection.dimension),
       history_reference_{}, averages_(averages), world_(world), layout_(layout),
       directory_(directory), background_(run.background), gamma_(run.gamma) {
+    if (std::any_of(run.output_zones.begin(), run.output_zones.end(), [](const OutputZone& z) { return z.zip; }))
+        queue_.reset(new OutputQueue(run.zip_queue_frames, run.zip_queue_mib * 1024 * 1024));
     for (auto it = averages_.begin(); it != averages_.end();) {
         if (!schedule.uses_average(it->first)) it = averages_.erase(it);
         else ++it;
@@ -102,6 +104,17 @@ PartitionOutput::PartitionOutput(const RunSettings& run, const MeshPartition& pa
     sample_slots_.erase(std::unique(sample_slots_.begin(), sample_slots_.end()), sample_slots_.end());
     const bool single = world.size == 1;
     const auto mesh=part.mesh.view();
+    if (std::any_of(run.output_zones.begin(),run.output_zones.end(),[&](const OutputZone& z) {
+            return z.compact_sources() && (run.background.active() || !z.source_mass());
+        })) {
+        if (run.background.active()) {
+            for (size_t d=0;d<3;++d) source_wind_[d]=run.background.velocity[d];
+        } else {
+            const FreestreamGas gas{run.gamma,run.mach,run.reference_phi,run.reference_theta};
+            const auto exterior=gas.primitive(3,run.ambient,run.mach_inf);
+            for (size_t d=0;d<3;++d) source_wind_[d]=exterior[d+1];
+        }
+    }
     for (const auto& zone:run.output_zones) {
         if (!zone.appends_history()) continue;
         const bool linear=run.background.active();
@@ -206,8 +219,14 @@ void PartitionOutput::write_wall(const OutputZone& zone, std::uint64_t step, dou
         std::sort(rows.begin(),rows.end(),[](const Row& a,const Row& b){return a.id<b.id;});
         rows.erase(std::unique(rows.begin(),rows.end(),[](const Row& a,const Row& b){return a.id==b.id;}),rows.end());
         FieldSnapshot snap;
+        const OutputSlot slot(queue_for(zone), rows.size(), 5);
         snap.dimension=dim; snap.counts[0]=rows.size(); snap.step=step; snap.time=time;
-        for (const char* label:{"node_id","x","y","z","Cp"}) snap.fields.push_back(output_field(label));
+        for (const char* label:{"node_id","x","y","z","Cp"}) {
+            snap.fields.push_back(output_field(label));
+            snap.fields.back().values.reserve(rows.size());
+        }
+        // Нумерация и координаты стенки остаются точными, округляется только физическое поле Cp.
+        snap.fields.back().precision=zone.precision;
         // Отпечаток относится к выборке точек, его можно сверять между снимками и разбиениями.
         io_detail::Sha256Buffer hash;
         std::ostream key(&hash);
@@ -221,7 +240,7 @@ void PartitionOutput::write_wall(const OutputZone& zone, std::uint64_t step, dou
         }
         snap.mesh_sha256=hash.hex_digest();
         const auto directory=global || world_.size==1?directory_:directory_+"/"+layout_.rank_directory+"/fields";
-        write_zone_files(directory, zone, nullptr, snap);
+        write_zone_files(directory, zone, nullptr, std::move(snap), slot);
     });
 }
 
@@ -251,9 +270,9 @@ void PartitionOutput::write(std::uint64_t step, double time, const std::vector<d
         else if (!zone.wall_label.empty()) write_wall(zone,step,time,state,data);
         else if (world_.size > 1 && zone.global) {
             write_global_fields(world_, directory_, zone, columns, layout_.selection, layout_.rows, gamma_,
-                                step, time, state, background_,data, global_mesh_.get());
+                                step, time, state, background_,data, global_mesh_.get(), queue_for(zone));
         } else {
-            world_.local([&] { local_.write(zone, columns, step, time, state,data); });
+            world_.local([&] { local_.write(zone, columns, step, time, state,data,queue_for(zone)); });
         }
         if (zone.average) averages_.erase(zone.average_key);
     }, final_field);

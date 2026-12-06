@@ -77,7 +77,7 @@ bool same(const FieldSnapshot& a, const FieldSnapshot& b) {
     for (std::size_t i = 0; i < a.fields.size(); ++i) {
         const Field& x = a.fields[i];
         const Field& y = b.fields[i];
-        if (x.name != y.name || x.location != y.location || x.components != y.components ||
+        if (x.name != y.name || x.location != y.location || x.precision != y.precision || x.components != y.components ||
             x.units != y.units || x.values.size() != y.values.size())
             return false;
         for (std::size_t j = 0; j < x.values.size(); ++j) {
@@ -255,6 +255,21 @@ void register_formats() {
                 require(same(s, decode(encode(s, format))), "Zero-entity field");
             }
         });
+        add(prefix + "mixed field precision preserves double metadata", [format] {
+            auto source=sample();
+            source.time=1.+std::ldexp(1.,-40);
+            source.fields[0].precision=FieldPrecision::Float32;
+            auto& data=source.fields[0].values;
+            data[0]=-0.;
+            data[1]=std::ldexp(1.,-149);
+            data[2]=1.+std::ldexp(1.,-24);
+            data[3]=0.12345678901234567;
+            source.fields[1].values[0]=data[3];
+            auto expected=source;
+            for (double& value:expected.fields[0].values) value=static_cast<float>(value);
+            require(same(expected,decode(encode(source,format))),"FP32 values and FP64 neighbors");
+            require(data[3]!=expected.fields[0].values[3],"Input array still double");
+        });
         add(prefix + "exact numbers special values and locale independence", [format] {
             FieldSnapshot s = sample();
             s.step = std::numeric_limits<U64>::max();
@@ -371,7 +386,7 @@ void register_validation() {
     });
     add("text rejects malformed metadata and values", [] {
         const std::string good = encode(sample(), FieldFormat::Text);
-        const std::pair<std::string, std::string> changes[] = {{"AEROFIELDS 1", "AEROFIELDS 2"},
+        const std::pair<std::string, std::string> changes[] = {{"AEROFIELDS 1", "AEROFIELDS 3"},
                                                                {"DIMENSION 2", "DIMENSION 0"},
                                                                {"LOCATION NODE", "LOCATION UNKNOWN"},
                                                                {"COMPONENTS 3", "COMPONENTS 0"},
@@ -432,8 +447,9 @@ void register_binary_layout() {
             bad[p] = static_cast<char>(static_cast<unsigned char>(bad[p]) ^ 255);
             rejects([&] { decode(bad); });
         }
-        rejects([&] { decode(packed(encode(sample(), FieldFormat::Text))); }, "binary");
-        rejects([&] { decode(packed(good)); }, "binary");
+        // zip=1 сохраняет выбранную текстовую кодировку внутри одного контейнера.
+        require(same(sample(), decode(packed(encode(sample(), FieldFormat::Text)))), "Compressed text snapshot");
+        rejects([&] { decode(packed(good)); }, "signature");
     });
     add("multi-block LZMA and component-major large arrays", [] {
         FieldSnapshot s = sample();
@@ -468,13 +484,16 @@ void register_binary_layout() {
             for (auto id : ids)
                 expected.push_back(node.values[c * snapshot.counts[0] + id]);
 
-        for (FieldFormat format : {FieldFormat::Binary, FieldFormat::Text, FieldFormat::Lzma}) {
-            snapshot.write(file.path, format);
-            const auto selected = FieldSnapshot::read_nodes(file.path, selection);
-            require(selected.size() == snapshot.fields.size(), "Selection field metadata");
-            require(selected.front().values == expected, "Selected values must follow component order");
-            for (std::size_t f = 1; f < selected.size(); ++f)
-                require(selected[f].values.empty(), "Only nodal values requested");
+        for (auto precision : {FieldPrecision::Float64, FieldPrecision::Float32}) {
+            node.precision = precision;
+            for (FieldFormat format : {FieldFormat::Binary, FieldFormat::Text, FieldFormat::Lzma}) {
+                snapshot.write(file.path, format);
+                const auto selected = FieldSnapshot::read_nodes(file.path, selection);
+                require(selected.size() == snapshot.fields.size(), "Selection field metadata");
+                require(selected.front().values == expected, "Selected values must follow component order");
+                for (std::size_t f = 1; f < selected.size(); ++f)
+                    require(selected[f].values.empty(), "Only nodal values requested");
+            }
         }
 
         // Последний запрошенный узел находится до конца файла. Усечение пропущенного хвоста тоже является ошибкой.

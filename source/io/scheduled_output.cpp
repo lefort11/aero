@@ -1,4 +1,5 @@
 #include "scheduled_output.h"
+#include "async_output/queue.h"
 #include "sha256.h"
 #include <iomanip>
 #include <locale>
@@ -32,9 +33,10 @@ void FieldAverage::sample(std::uint64_t step, const FieldRows& rows, const std::
     last_sample = step;
 }
 
-Field output_field(const std::string& name) {
+Field output_field(const std::string& name, FieldPrecision precision) {
     Field f;
     f.name = name;
+    f.precision = precision;
     f.location = FieldLocation::Node;
     f.components = {"value"};
     return f;
@@ -98,7 +100,11 @@ OutputSchedule::OutputSchedule(const std::vector<OutputZone>& zones, unsigned di
                 throw FieldError("["+config.name+"] duplicate expanded column "+diagnostic::name(c));
             z.columns.push_back(c); z.config.variables.emplace_back(diagnostic::name(c));
         };
-        for(const auto& key:config.variables) {
+        if (config.compact_sources()) {
+            if (dimension!=3) throw FieldError("FW-H sources require a three-dimensional flow");
+            z.columns={diagnostic::Density,diagnostic::Ux,diagnostic::Uy,diagnostic::Uz,diagnostic::Pressure};
+            z.config.variables=config.variables;
+        } else for(const auto& key:config.variables) {
             if(key=="primary" || key=="fluctuations") {
                 const unsigned start=key=="primary"?diagnostic::Density:diagnostic::DensityPrime;
                 for(unsigned c=0;c<6;++c) if(c<=dimension || c>=4) append(start+c);
@@ -295,7 +301,8 @@ void OutputSchedule::write_due(std::uint64_t step, double time, const Writer& wr
 }
 // Формирует выбранные поля и записывает снимок зоны в нужном формате.
 void LocalFieldOutput::write(const OutputZone& zone, const std::vector<unsigned>& columns, std::uint64_t step,
-                             double time, const std::vector<double>& state,const diagnostic::Fields& scalars) const {
+                             double time, const std::vector<double>& state,const diagnostic::Fields& scalars,
+                             OutputQueue* queue) const {
     const unsigned width = metadata_.dimension + 2;
     if (state.size() != nodes_ * width)
         throw FieldError("output: incorrect conservative state size");
@@ -303,8 +310,9 @@ void LocalFieldOutput::write(const OutputZone& zone, const std::vector<unsigned>
     snap.step = step;
     snap.time = time;
     const auto count = static_cast<std::size_t>(snap.counts[0]);
+    const OutputSlot slot(queue, count, columns.size());
     for (const auto& name : zone.variables) {
-        snap.fields.push_back(output_field(name));
+        snap.fields.push_back(output_field(name,zone.precision));
         snap.fields.back().values.resize(count);
     }
     const FieldRows rows{state.data(), snap.dimension, gamma_, background_, scalars, columns};
@@ -312,6 +320,6 @@ void LocalFieldOutput::write(const OutputZone& zone, const std::vector<unsigned>
         const auto node = node_dof_.empty() ? i : static_cast<std::size_t>(node_dof_[i]);
         rows.visit(node, node, [&](std::size_t k, double value) { snap.fields[k].values[i] = value; });
     });
-    write_zone_files(directory_, zone, mesh_, snap);
+    write_zone_files(directory_, zone, mesh_, std::move(snap), slot);
 }
 }

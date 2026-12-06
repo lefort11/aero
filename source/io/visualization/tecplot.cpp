@@ -85,6 +85,8 @@ struct Variable {
     std::size_t count;
     // Диапазон значений для заголовка Tecplot.
     double minimum, maximum;
+    // Координаты хранятся в double, а физическая переменная наследует точность поля снимка.
+    FieldPrecision precision() const { return field ? field->precision : FieldPrecision::Float64; }
 };
 // Топология, нумерация и источники значений одной зоны Tecplot.
 struct Zone {
@@ -270,7 +272,7 @@ private:
             v.maximum = -v.minimum;
             disk->visit(*v.field, v.count, [&](const char* bytes, std::size_t count) {
                 for (std::size_t j = 0; j < count; ++j) {
-                    const double value = number_codec::read_real(bytes + 8*j);
+                    const double value = field_codec::load(bytes+field_bytes(v.precision())*j,v.precision());
                     if (!std::isfinite(value)) fail("Tecplot export requires finite field values");
                     v.minimum = std::min(v.minimum, value);
                     v.maximum = std::max(v.maximum, value);
@@ -554,10 +556,11 @@ void write_variable_values(Writer& writer, const Zone& z, const Variable& v, std
                            int threads) {
     (void)threads;
     const std::size_t count = z.count(v);
+    const auto width=field_bytes(v.precision());
     for (std::size_t first = 0; first < count;) {
         const I64 batch =
-            static_cast<I64>(std::min<std::size_t>(count - first, bytes.size() / sizeof(double)));
-        if (number_codec::native_little_endian && z.contiguous(v)) {
+            static_cast<I64>(std::min<std::size_t>(count - first, bytes.size()/width));
+        if (number_codec::native_little_endian && v.precision()==FieldPrecision::Float64 && z.contiguous(v)) {
             // В этой зоне порядок значений совпадает с порядком в снимке.
             writer.raw(reinterpret_cast<const char*>(v.values + first),
                        static_cast<std::size_t>(batch) * sizeof(double));
@@ -568,9 +571,9 @@ void write_variable_values(Writer& writer, const Zone& z, const Variable& v, std
             for (I64 j = 0; j < batch; ++j) {
                 const std::size_t i = static_cast<std::size_t>(j);
                 const double value = z.value(v, first + i);
-                number_codec::store_real(bytes.data() + i * 8, value);
+                field_codec::store(bytes.data()+i*width,value,v.precision());
             }
-            writer.raw(bytes.data(), static_cast<std::size_t>(batch) * 8);
+            writer.raw(bytes.data(), static_cast<std::size_t>(batch)*width);
         }
         first += static_cast<std::size_t>(batch);
     }
@@ -579,8 +582,8 @@ void write_variable_values(Writer& writer, const Zone& z, const Variable& v, std
 // Записывает значения переменных и топологию одной зоны.
 void write_zone_data(Writer& writer, const Plan& plan, const Zone& z, std::vector<char>& bytes) {
     writer.f32(299);
-    for (std::size_t i = 0; i < plan.variables.size(); ++i)
-        writer.i32(2);
+    for (const auto& v : plan.variables)
+        writer.i32(v.precision()==FieldPrecision::Float32 ? 1 : 2);
     writer.i32(1);
     for (const Variable& v : plan.variables)
         writer.i32(z.active(v) ? 0 : 1);
@@ -588,14 +591,19 @@ void write_zone_data(Writer& writer, const Plan& plan, const Zone& z, std::vecto
     writer.i32(-1);
     for (std::size_t i = 0; i < plan.variables.size(); ++i)
         if (z.active(plan.variables[i])) {
-            writer.f64(z.ranges[i].first);
-            writer.f64(z.ranges[i].second);
+            // Сами границы формата PLT всегда f64, но описывают уже округлённые значения.
+            const auto& v=plan.variables[i];
+            for (double value:{z.ranges[i].first,z.ranges[i].second}) {
+                if (v.precision()==FieldPrecision::Float32) value=static_cast<float>(value);
+                if (!std::isfinite(value)) fail("Tecplot range exceeds the output precision");
+                writer.f64(value);
+            }
         }
     for (const auto& v : plan.variables)
         if (z.active(v)) {
             if (plan.disk && v.field) {
                 // Двоичные AEROFIELDS и PLT используют одинаковый порядок байтов.
-                plan.disk->visit(*v.field, v.count, [&](const char* data, std::size_t n) { writer.raw(data, 8*n); });
+                plan.disk->visit(*v.field, v.count, [&](const char* data, std::size_t n) { writer.raw(data,field_bytes(v.precision())*n); });
             } else write_variable_values(writer, z, v, bytes, plan.threads);
         }
     for (I32 value : z.offsets)

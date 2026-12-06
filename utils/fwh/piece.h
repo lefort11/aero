@@ -11,7 +11,7 @@ namespace fwh {
 class Piece {
 public:
     // Проверяет привязку истории, строит локальную квадратуру и индекс временных слоёв.
-    Piece(const Surface& config,const Processes& world);
+    Piece(const Surface& config,const Processes& world,const Settings& settings);
     // Пересекает входное окно с допустимыми временами наблюдения для локальных лучей.
     void restrict_times(const Settings& settings,double& first,double& last) const;
     // Суммирует вклад локальной части куска в таблицу на CPU или выбранном GPU.
@@ -22,13 +22,14 @@ private:
     // Открытый сегмент продолжения и карта нужных столбцов в его заголовке.
     struct Segment {
         std::unique_ptr<FieldHistoryReader> file; // Поток с выборочным доступом к данным.
-        std::array<size_t,5> columns;             // rho, ux, uy, uz и p.
+        std::vector<size_t> columns;              // Карта имён в порядке выбранного представления.
     };
     std::vector<Segment> segments_;       // Сегменты в порядке времени.
     std::vector<Knot> knots_;             // Единая временная сетка эмиссии.
     std::vector<SurfaceElement> points_;  // Только собственные площадки в порядке файла.
+    std::vector<int> orientation_;        // Поправка к уже записанному в компактные источники знаку.
     size_t begin_=0;                      // Номер первой собственной площадки в истории.
-    // Декодирует пять столбцов блока и готовит источники сразу в конечной раскладке.
+    // Читает примитивы либо компактные столбцы сегмента и восстанавливает Q,B для интеграла.
     std::vector<Source> read_sources(const Medium& medium,size_t offset,size_t count);
 };
 }

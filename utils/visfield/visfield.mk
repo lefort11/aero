@@ -3,6 +3,7 @@ TECPLOT_SOURCE := utils/visfield
 TECPLOT_HEADERS := $(VIS_HEADERS) $(TECPLOT_SOURCE)/cli.h $(MESH_HEADERS) $(FIELD_HEADERS)
 TECPLOT_HEADERS += source/io/submesh.h source/io/scheduled_output.h source/io/output_settings.h
 TECPLOT_HEADERS += source/io/field_history.h source/io/output_paths.h
+TECPLOT_HEADERS += source/io/fwh/sources.h
 TECPLOT_OBJECTS := $(BUILD)/tecplot_cli_omp$(WITH_OPENMP).o
 
 .PHONY: generate-tecplot-examples

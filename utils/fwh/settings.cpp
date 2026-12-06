@@ -82,6 +82,24 @@ Settings read_settings(const std::string& path) {
             if (key=="c0") s.medium.sound=finite_real(value,where);
             else if (key=="mach") mach=finite_real(value,where);
             else if (key=="direction") direction=vector3(value,where);
+            else if (key=="terms") {
+                s.terms.clear();
+                size_t start=0;
+                do {
+                    const auto comma=value.find(',',start);
+                    const auto name=trim(value.substr(start,comma-start));
+                    Term term;
+                    if (name=="total") term=Term::Total;
+                    else if (name=="1/r") term=Term::Far;
+                    else if (name=="1/r2") term=Term::Near;
+                    else throw std::invalid_argument(where+": expected total, 1/r or 1/r2");
+                    if (std::find(s.terms.begin(),s.terms.end(),term)!=s.terms.end())
+                        throw std::invalid_argument(where+": duplicate term "+name);
+                    s.terms.push_back(term);
+                    if (comma==std::string::npos) break;
+                    start=comma+1;
+                } while (start<=value.size());
+            }
             else if (key=="dt") s.dt=finite_real(value,where);
             else if (key=="tmin") s.tmin=finite_real(value,where);
             else if (key=="tmax") s.tmax=finite_real(value,where);
@@ -105,6 +123,10 @@ Settings read_settings(const std::string& path) {
     if (s.medium.sound<=0. || s.dt<=0. || mach<0. || mach>=1. || s.tmin>s.tmax)
         throw std::invalid_argument(path+": require c0, dt > 0, 0 <= mach < 1 and tmin <= tmax");
     if (s.surfaces.empty() || s.names.empty()) throw std::invalid_argument(path+": expected surfaces and microphones");
+    std::set<std::string> files;
+    for (const auto& surface:s.surfaces) for (Term term:s.terms)
+        if (!files.insert(lower_value(table_name(surface,term))).second)
+            throw std::invalid_argument(path+": output table names overlap: "+table_name(surface,term));
     for (const auto& item:s.surfaces)
         if (item.mesh.empty() || item.history.empty() || item.normals.empty())
             throw std::invalid_argument(item.label+": expected mesh, history and inside or normals");

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003" DefaultTargets="Build">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{DA5B974F-E600-402F-AE3A-E8951D0B8737}</ProjectGuid>
+    <Keyword>MakeFileProj</Keyword>
+    <MakeGoal>fwh_combine</MakeGoal>
+    <ProgramName>fwh_combine</ProgramName>
+  </PropertyGroup>
+  <Import Project="kokkos_make.props" />
+  <ItemGroup>
+    <ClCompile Include="..\utils\fwh_combine\*.cpp" />
+    <ClInclude Include="..\utils\fwh_combine\*.h" />
+    <None Include="..\utils\fwh_combine\fwh_combine.mk" />
+    <None Include="..\utils\fwh_combine\README.md" />
+    <None Include="..\templates\combine.txt" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>
