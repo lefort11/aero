@@ -45,7 +45,7 @@ ReconstructionStencilView ReconstructionStencil::view() const {
                                               data_.weno_epsilon_scale.data(),
                                               {data_.scheme == ReconstructionScheme::Mp5, data_.scheme == ReconstructionScheme::MPWENO5,
                                                data_.mpweno_ad_corr, data_.mp5_alpha},nullptr,false,nullptr,false,false,false,nullptr,
-                                              nullptr,nullptr,0,{}};
+                                              nullptr,nullptr,0,{},true};
     return result;
 }
 // Подсчитывает стороны рёбер с неполным высокопорядковым шаблоном.

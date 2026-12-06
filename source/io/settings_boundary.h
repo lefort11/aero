@@ -15,6 +15,7 @@ struct CaseBoundaries {
 };
 // Связывает граничные секции постановки с участками загруженной сетки.
 CaseBoundaries read_case_boundaries(const std::string& path, const MeshData& mesh, bool linear = false,
-                                   std::vector<std::string>* warnings = nullptr, BoundaryTemperature temperature = {});
+                                   std::vector<std::string>* warnings = nullptr, BoundaryTemperature temperature = {},
+                                   AmbientGas ambient = {}, double mach_inf = -1.);
 }
 #endif

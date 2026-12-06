@@ -19,31 +19,6 @@
 #endif
 
 namespace aero {
-namespace {
-// Проверяет существование каталога по заданному пути.
-bool directory_exists(const std::string& path) {
-    struct stat info;
-    return stat(path.c_str(), &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR;
-}
-}
-// Создаёт также отсутствующие родительские каталоги пути.
-void create_output_directory(std::string path) {
-    std::replace(path.begin(), path.end(), '\\', '/');
-    if (directory_exists(path))
-        return;
-    while (path.size() > 1 && path.back() == '/')
-        path.pop_back();
-    const auto slash = path.rfind('/');
-    if (slash != std::string::npos && slash > 0)
-        create_output_directory(path.substr(0, slash));
-#ifdef _WIN32
-    const int result = _mkdir(path.c_str());
-#else
-    const int result = mkdir(path.c_str(), 0777);
-#endif
-    if (result && !directory_exists(path))
-        throw std::runtime_error("Cannot create output directory " + path);
-}
 // Печатает начало этапа подготовки с немедленным обновлением консоли.
 void stage(const char* name) {
     std::cout << name << "... " << std::flush;
@@ -161,7 +136,8 @@ void show_settings(const RunSettings& r) {
                   << "\nsolver_damp_correction = " << (r.implicit_settings.damp_correction ? "on" : "off")
                   << "\nsimplified_newton = " << (r.implicit_settings.simplified_newton() ? "on" : "off")
                   << "\njacobian_update_every = " << r.implicit_settings.jacobian_update_every
-                  << "\nnewton_max_iter = " << r.implicit_settings.max_iterations << '\n';
+                  << "\nnewton_max_iter = " << r.implicit_settings.max_iterations
+                  << "\nsa_max_corrections = " << r.implicit_settings.sa_max_corrections << '\n';
     if (r.reconstruction == "mp5" || r.reconstruction == "MPWENO5")
         std::cout << "mp6_hybrid = " << r.mp6_hybrid << '\n';
     if (r.reconstruction == "MPWENO5")
@@ -175,11 +151,16 @@ void show_settings(const RunSettings& r) {
     std::cout << "Output zones = " << r.output_zones.size() << '\n';
     for (const auto& z : r.output_zones) {
         std::cout << "  [" << z.name << "] file = " << z.file;
-        if (z.every_steps)
+        if (z.average) std::cout << "  zone = avg  int = " << z.interval;
+        if (!z.every_time)
             std::cout << "  every_steps = " << z.every_steps;
         else
             std::cout << "  every_time = " << z.every_time;
-        std::cout << "  layout = " << (z.global ? "global" : "local") << "  multi = " << z.multi
+        if (z.tmin>0.) std::cout<<"  tmin = "<<z.tmin;
+        if (std::isfinite(z.tmax)) std::cout<<"  tmax = "<<z.tmax;
+        if (!z.submesh.empty()) std::cout<<"  surface = "<<z.submesh
+            <<"  location = "<<(z.location==FieldLocation::Cell?"cell":"node");
+        std::cout << "  layout = " << (z.global ? "global" : "local") << "  multi = " << static_cast<int>(z.multi)
                   << "  format = "
                   << (z.format == FieldFormat::Text     ? "text"
                       : z.format == FieldFormat::Binary ? "binary"

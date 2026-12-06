@@ -109,17 +109,19 @@ struct SpatialBlocks {
     }
     // Каждый исполнитель владеет одной строкой плотного блока (GPU) или всем блоком (CPU).
     // Одна и та же формула обрабатывает обычное ребро, границу и кратные связи.
-    template<unsigned Width, unsigned Equations,bool direct=false>
-    AERO_HOST_DEVICE bool assemble_equations(MeshIndex row, unsigned first, const double* volumes, double dt) const {
+    template<bool direct=false>
+    AERO_HOST_DEVICE bool assemble_equations(MeshIndex row, unsigned first, unsigned equations,
+                                             const double* volumes, double dt) const {
         const MeshIndex i = node(row);
-        const unsigned stride = Width*Width;
-        const unsigned offset = first*Width;
-        const unsigned count = Equations*Width;
-        double diagonal[count] = {};
+        const unsigned width = grid.components();
+        const unsigned stride = width*width;
+        const unsigned offset = first*width;
+        const unsigned count = equations*width;
+        double diagonal[25] = {};
 #ifdef AERO_HAS_VISCOSITY
         const bool add_to_existing = viscous;
         if (viscous) {
-            const auto diffusion = layout.view(values, rows[row], Width, true);
+            const auto diffusion = layout.view(values, rows[row], width, true);
             for (unsigned k = 0; k < count; ++k) diagonal[k] = diffusion[offset+k];
         }
 #else
@@ -128,7 +130,7 @@ struct SpatialBlocks {
         for (MeshIndex p=grid.offsets[i]; p<grid.offsets[i+1]; ++p) {
             const auto entry = grid.incidence[p];
             const auto f=entry.face();
-            double local[direct ? 2*Width*Width : 1];
+            double local[direct ? 50 : 1];
             if (direct && !face_derivatives(f,assembly_state,assembly_initial,local)) return false;
             // У каждой строки свой буфер в прямом режиме. В обычном режиме два конца
             // читают общую запись вычисленной грани. Ориентация и порядок суммы одинаковы.
@@ -145,7 +147,7 @@ struct SpatialBlocks {
             const unsigned side=static_cast<unsigned>(entry.encoded&1);
             const double* own=pair+side*stride+offset;
             const double* other=pair+(side^1u)*stride+offset;
-            const auto block = layout.view(values, slot/2, Width, false);
+            const auto block = layout.view(values, slot/2, width, false);
             for (unsigned k=0; k<count; ++k) {
                 diagonal[k] += entry.outward_flux(own[k]);
                 const double contribution = entry.outward_flux(other[k]);
@@ -158,15 +160,15 @@ struct SpatialBlocks {
 #ifdef AERO_HAS_VISCOSITY
         if (viscous) {
             const bool wall = grid.options.wall && grid.options.wall[i];
-            for (unsigned r = 0; r < Equations; ++r) {
+            for (unsigned r = 0; r < equations; ++r) {
                 // Невязка импульса на неподвижной стенке тождественно нулевая.
                 // Обнуляем всю пространственную строку уже после консервативной сборки.
-                const bool fixed = wall && first+r > 0 && first+r+1 < Width;
-                if (fixed) for (unsigned c = 0; c < Width; ++c) diagonal[r*Width+c] = 0.;
+                const bool fixed = wall && first+r > 0 && first+r+1 < width;
+                if (fixed) for (unsigned c = 0; c < width; ++c) diagonal[r*width+c] = 0.;
                 for (MeshIndex p = rows[row]+1; p < rows[row+1]; ++p) {
-                    const auto block = layout.view(values, p, Width, false);
-                    for (unsigned c = 0; c < Width; ++c) {
-                        const unsigned k = (first+r)*Width+c;
+                    const auto block = layout.view(values, p, width, false);
+                    for (unsigned c = 0; c < width; ++c) {
+                        const unsigned k = (first+r)*width+c;
                         if (fixed) block.set(k, 0.);
                         else if (!euler_detail::finite(block[k])) return false;
                     }
@@ -177,14 +179,14 @@ struct SpatialBlocks {
         if (volumes) {
             double mass;
             if (!time_mass(i,volumes,dt,mass)) return false;
-            for (unsigned r = 0; r < Equations; ++r) {
+            for (unsigned r = 0; r < equations; ++r) {
                 const unsigned k = first + r;
-                double& coefficient = diagonal[r*Width + k];
-                if (spatial_diagonal) spatial_diagonal[row*Width + k] = coefficient;
+                double& coefficient = diagonal[r*width + k];
+                if (spatial_diagonal) spatial_diagonal[row*width + k] = coefficient;
                 coefficient += mass;
             }
         }
-        const auto output = layout.view(values, rows[row], Width, true);
+        const auto output = layout.view(values, rows[row], width, true);
         for (unsigned k=0; k<count; ++k) {
             if (!euler_detail::finite(diagonal[k])) return false;
             output.set(offset+k, diagonal[k]);
@@ -209,33 +211,25 @@ struct SpatialBlocks {
 
     // Собирает одну строку блоков якобиана из потоковых вкладов.
     AERO_HOST_DEVICE bool assemble_row(MeshIndex row, const double* volumes, double dt) const {
-        switch (grid.dim) {
-        case 1: return assemble_equations<3,3>(row,0,volumes,dt);
-        case 2: return assemble_equations<4,4>(row,0,volumes,dt);
-        default: return assemble_equations<5,5>(row,0,volumes,dt);
-        }
+        return assemble_equations(row, 0, grid.components(), volumes, dt);
     }
 
-    // Фиксированный размер убирает внутренние циклы по компонентам при компиляции.
-    // Equations определяет, сколько уравнений строки CSR считает один поток.
-    template<unsigned Width, unsigned Equations,bool direct=false>
-    AERO_HOST_DEVICE void multiply_equations(MeshIndex row, unsigned first, const double* x, double* y) const {
-        double sum[Equations] = {};
+    // Один поток суммирует заданные уравнения блочной строки CSR.
+    AERO_HOST_DEVICE void multiply_equations(MeshIndex row, unsigned first, unsigned equations,
+                                              const double* x, double* y) const {
+        const unsigned width = grid.components();
+        double sum[5] = {};
         for (MeshIndex p=rows[row]; p<rows[row+1]; ++p) {
-            const auto block = layout.view(values, p, Width, p==rows[row]);
-            const double* v = x+columns[p]*Width;
-            for (unsigned r=0; r<Equations; ++r)
-                for (unsigned c=0; c<Width; ++c) sum[r] += block[(first+r)*Width+c]*v[c];
+            const auto block = layout.view(values, p, width, p==rows[row]);
+            const double* v = x+columns[p]*width;
+            for (unsigned r=0; r<equations; ++r)
+                for (unsigned c=0; c<width; ++c) sum[r] += block[(first+r)*width+c]*v[c];
         }
-        for (unsigned r=0; r<Equations; ++r) y[row*Width+first+r] = sum[r];
+        for (unsigned r=0; r<equations; ++r) y[row*width+first+r] = sum[r];
     }
     // Вычисляет произведение одной блочной строки матрицы на вектор.
     AERO_HOST_DEVICE void multiply_row(MeshIndex row, const double* x, double* y) const {
-        switch (grid.dim) {
-        case 1: return multiply_equations<3,3>(row,0,x,y);
-        case 2: return multiply_equations<4,4>(row,0,x,y);
-        default: return multiply_equations<5,5>(row,0,x,y);
-        }
+        multiply_equations(row, 0, grid.components(), x, y);
     }
 
 };

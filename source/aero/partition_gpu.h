@@ -89,6 +89,10 @@ class PartitionGpu {
     // Владеет выделениями текущего GPU-раздела.
     } storage_;
     gpu::DeviceArrays late_arrays_; // История при включении auto через control.txt.
+    std::vector<MeshIndex> surface_slots_;
+    const MeshIndex* surface_indices_ = nullptr;
+    double* surface_buffer_ = nullptr;
+    std::vector<double> surface_host_;
     CompactSlopes compact_slopes_; // Живёт на CPU между подсчётом памяти и однократной загрузкой.
     MeshIndex reconstruction_bytes_=0, cache_bytes_=0; // Части той же раскладки для отчёта о памяти.
     std::vector<MeshIndex> boundary_nodes_; // По площадке находим исходное значение для граничного условия.
@@ -102,8 +106,6 @@ class PartitionGpu {
 #endif
     // Адреса сетки и полей, передаваемые ядрам.
     partition_detail::Grid grid_{};
-    // Та же геометрия и адреса полей нужны Kokkos на каждой стадии. Запись живёт в storage_.
-    residual_detail::FaceBatch* device_faces_ = nullptr;
     double* accepted_state_ = nullptr; // Резервная копия слоя остаётся на карте.
     double* krylov_input_ = nullptr; // Полный локальный вектор с копиями соседних узлов для A*x.
     bool gas_current_ = false; // Для цельной сетки обновление узлов готовит газ одновременно с полем.
@@ -111,8 +113,6 @@ class PartitionGpu {
     PinnedBuffer<partition_detail::Index> error_index_; // Индекс сбоя, доступный CPU после окончания стадии.
     // Проверяет статус операции GPU и преобразует ошибку в исключение.
     static void check(aero::gpu::Status status);
-    // Синхронизирует запись пакетного ядра с текущими параметрами.
-    void update_face_batch(); // Обновляет параметры, которые читают упакованные ядра.
     // Обнуляет счётчик отказавших узлов перед проверкой состояния.
     void reset_failed_count(); // Счётчик доступен на CPU после синхронизации стадии.
     // Проверяет ошибку ядра и сообщает фазу и отказавший узел.
@@ -167,14 +167,12 @@ public:
     void copy_backup(std::size_t count, bool restore);
     // Обновляет коэффициенты диссипации и гибридной поправки потоков.
     void set_flux_options(const ResidualOptions& options);
-    // Обновляет параметр ограничителя MP и зависимую запись ядра.
+    // Обновляет параметр ограничителя MP.
     void set_alpha(double alpha);
     // Обновляет геометрию площадок в памяти GPU.
     void update_surfaces(const std::vector<residual_detail::Surface>& surfaces);
     residual_detail::FaceBatch face_batch() const;
-    // Постоянные адреса газа и потоков для повторного запуска того же пакетного ядра.
-    const residual_detail::FaceBatch* stored_faces() const { return device_faces_; }
-    void fluxes(const residual_detail::FaceBatch& batch, bool first_order_start);
+    void fluxes(const residual_detail::FaceBatch& batch);
 #ifdef AERO_HAS_VISCOSITY
     void viscous_fluxes(viscosity::Evaluation phase,bool collect_cfl=true);
 #endif
@@ -185,6 +183,8 @@ public:
     void download_owned(std::vector<double>& compact) const;
     // Копирует текущее поле с GPU в CPU-вектор.
     void download(std::vector<double>& state) const;
+    void prepare_surface_readback(std::vector<MeshIndex> slots);
+    void download_surface(std::vector<double>& state);
     // Выделяет участок скалярных узловых величин в общей памяти GPU.
     double* allocate_rate_history(MeshIndex count) {
         gpu::checked(gpu::current(&late_arrays_.device));

@@ -31,8 +31,23 @@ void read_visualization(OutputZone& zone, const std::string& value, const std::s
 void entry(OutputZone& z, const std::string& key, const std::string& value, const std::string& where, std::vector<std::string>* warnings) {
     if (key == "file")
         z.file = label(value, where);
+    else if (key == "zone") {
+        if (value != "inst" && value != "avg") throw std::invalid_argument(where + ": expected inst or avg");
+        z.average = value == "avg";
+    } else if (key == "int") {
+        z.interval = finite_real(value, where);
+        if (!(z.interval > 0.)) throw std::invalid_argument(where + ": expected int > 0");
+    }
     else if (key == "wall_label") z.wall_label=label(value,where);
-    else if (key == "submesh") z.submesh=label(value,where);
+    else if (key == "submesh" || key == "surface") {
+        if (!z.submesh.empty()) throw std::invalid_argument(where + ": specify one surface path");
+        z.submesh=label(value,where);
+    } else if (key == "location") {
+        if (value == "node") z.location = FieldLocation::Node;
+        else if (value == "cell") z.location = FieldLocation::Cell;
+        else throw std::invalid_argument(where + ": location must be node or cell");
+    } else if (key == "tmin") z.tmin = finite_real(value, where);
+    else if (key == "tmax") z.tmax = finite_real(value, where);
     else if (key == "every_steps") {
         z.every_steps = number_codec::parse_decimal(value, [&](const char* reason) {
             throw std::invalid_argument(where + ": " + reason);
@@ -41,9 +56,14 @@ void entry(OutputZone& z, const std::string& key, const std::string& value, cons
     } else if (key == "every_time") {
         z.every_time = finite_real(value, where);
         if (z.every_time <= 0.) throw std::invalid_argument(where + ": expected a positive time interval");
-    } else if (key == "multi" && (value == "1" || value == "0"))
-        z.multi = value == "1";
-    else if (key == "layout" && (value == "local" || value == "global"))
+    } else if (key == "append") {
+        throw std::invalid_argument(where + ": remove append; use multi = 2 for a surface history");
+    } else if (key == "multi") {
+        if (value == "0") z.multi = OutputFileMode::Replace;
+        else if (value == "1") z.multi = OutputFileMode::Numbered;
+        else if (value == "2") z.multi = OutputFileMode::Append;
+        else throw std::invalid_argument(where + ": multi must be 0, 1 or 2");
+    } else if (key == "layout" && (value == "local" || value == "global"))
         z.global = value == "global";
     else if (key == "format" && value == "text")
         z.format = FieldFormat::Text;
@@ -62,7 +82,7 @@ void entry(OutputZone& z, const std::string& key, const std::string& value, cons
                 break;
             start = comma + 1;
         }
-    } else if (warnings && !key.empty() && key != "format" && key != "multi" && key != "layout") {
+    } else if (warnings && !key.empty() && key != "format" && key != "layout") {
         warnings->push_back(where + ": unknown parameter " + key);
     } else
         throw std::invalid_argument(where + ": unknown setting or invalid value: " + key + " = " + value);
@@ -124,7 +144,7 @@ std::string visualization_filename(const std::string& name, const char* suffix) 
 }
 // При раздельном выводе вставляет номер шага перед расширением файла.
 std::string output_filename(const OutputZone& zone, std::uint64_t step) {
-    if (!zone.multi)
+    if (!zone.numbered())
         return zone.file;
     std::ostringstream suffix;
     suffix.imbue(std::locale::classic());
@@ -147,10 +167,19 @@ void validate_output_zones(const std::vector<OutputZone>& zones) {
         const std::string prefix = "[" + z.name + "] ";
         if (z.name.empty() || !names.insert(z.name).second)
             throw std::invalid_argument(prefix + "invalid or duplicate zone");
-        if (!std::isfinite(z.every_time) || z.every_time < 0 || (z.every_steps > 0) == (z.every_time > 0))
-            throw std::invalid_argument(prefix + "choose exactly one of every_steps and every_time");
+        if (!std::isfinite(z.every_time) || z.every_time < 0 || (!z.every_steps && !z.every_time))
+            throw std::invalid_argument(prefix + "expected every_steps or every_time");
+        if (z.average != (z.interval > 0.) || !std::isfinite(z.interval) ||
+            (z.average && (!(z.tmin + z.interval > z.tmin) || !std::isfinite(z.tmin + z.interval))))
+            throw std::invalid_argument(prefix + "avg requires a positive, representable int");
         if (z.variables.empty())
             throw std::invalid_argument(prefix + "missing variables");
+        if (!(z.tmin >= 0. && std::isfinite(z.tmin) && z.tmax >= z.tmin))
+            throw std::invalid_argument(prefix + "expected 0 <= tmin <= tmax");
+        if (z.location == FieldLocation::Cell && z.submesh.empty())
+            throw std::invalid_argument(prefix + "location = cell needs a surface");
+        if (z.appends_history() && (z.submesh.empty() || z.format != FieldFormat::Binary || z.visualize()))
+            throw std::invalid_argument(prefix + "multi = 2 requires a binary surface zone without visualization");
         std::set<std::string> used;
         for (const auto& var : z.variables)
             if (!supported.count(var) || !used.insert(var).second)
@@ -177,8 +206,8 @@ void validate_output_zones(const std::vector<OutputZone>& zones) {
             const auto key = output_path_key(name);
             for (const auto& previous : paths) {
                 const auto& other = *previous.second;
-                const bool overlap = z.multi == other.multi ? key == previous.first :
-                    (z.multi ? in_series(previous.first, key) : in_series(key, previous.first));
+                const bool overlap = z.numbered() == other.numbered() ? key == previous.first :
+                    (z.numbered() ? in_series(previous.first, key) : in_series(key, previous.first));
                 if (overlap)
                     throw std::invalid_argument(prefix + "file names overlap with zone " + other.name);
             }
@@ -202,8 +231,17 @@ std::vector<OutputZone> read_output_zones(const std::string& path, std::vector<s
     std::set<std::string> keys;
     std::string line, where;
     std::size_t row = 0;
+    const auto finish_zone = [&] {
+        if (zones.empty()) return;
+        auto& zone=zones.back();
+        if (zone.every_time) zone.every_steps = 0;
+        if (keys.count("location") && zone.submesh.empty())
+            throw std::invalid_argument(path+": ["+zone.name+"] location needs a surface");
+        if (!zone.submesh.empty()) zone.global=true;
+    };
     while (settings_detail::next_line(input, path, row, line, where)) {
         if (line.front() == '[' && line.back() == ']') {
+            finish_zone();
             zones.emplace_back();
             zones.back().name =
                 settings_detail::label(settings_detail::trim(line.substr(1, line.size() - 2)), where);
@@ -224,7 +262,7 @@ std::vector<OutputZone> read_output_zones(const std::string& path, std::vector<s
     }
     if (input.bad() || !input.eof())
         throw std::runtime_error("error reading output settings: " + path);
-    for (auto& zone : zones) if (!zone.submesh.empty()) zone.global = true;
+    finish_zone();
     try {
         validate_output_zones(zones);
     } catch (const std::invalid_argument& e) {

@@ -91,8 +91,7 @@ AERO_HOST_DEVICE inline double wall_function(double g) {
 
 // Норма вращения с поправкой Дубеня (А.4). В матрице лежат интегралы
 // производных по узловой ячейке; деление на объём выполняем один раз в конце.
-template<unsigned dim>
-AERO_HOST_DEVICE inline double production_frequency(const VelocityGradient& grad,double inverse_volume) {
+AERO_HOST_DEVICE inline double production_frequency(unsigned dim,const VelocityGradient& grad,double inverse_volume) {
     double strain2=0., rotation2=0.;
     for (unsigned i=0;i<dim;++i) {
         strain2+=2.*grad(i,i)*grad(i,i);
@@ -171,8 +170,7 @@ struct FaceColumns {
     // Количество записей столбцового представления.
     MeshIndex count;
     // Восстанавливает запись площадки SA из раздельных массивов компонент.
-    template<unsigned dimension>
-    AERO_HOST_DEVICE FaceTerm read(MeshIndex p) const {
+    AERO_HOST_DEVICE FaceTerm read(MeshIndex p,unsigned dimension) const {
         FaceTerm face{orientation[p],neighbour[p],{}};
         for (unsigned d=0; d<dimension; ++d) face.area[d]=area[d*count+p];
         return face;

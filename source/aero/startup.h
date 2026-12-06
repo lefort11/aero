@@ -1,6 +1,7 @@
 #ifndef AERO_STARTUP_H
 #define AERO_STARTUP_H
 #include "../io/settings.h"
+#include "../io/output_paths.h"
 #include "../mesh/mesh.h"
 
 namespace aero {
@@ -10,8 +11,6 @@ void show_settings(const RunSettings&);
 void show_boundary_labels(const Mesh&);
 // При первом запуске создаёт заготовку секций по меткам сетки. Возвращает false, если её нужно заполнить.
 bool prepare_boundary_file(const RunSettings&, const std::vector<std::string>& names);
-// Создаёт также отсутствующие родительские каталоги пути.
-void create_output_directory(std::string path);
 // Готовит каталог расчёта и подкаталоги запрошенных зон вывода.
 void prepare_output_directories(const RunSettings&);
 // Готовит каталоги только для зон заданного размещения: общих или локальных.

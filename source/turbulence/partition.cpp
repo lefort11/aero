@@ -181,18 +181,18 @@ void PartitionOperator::prepare_sa_convection(const turbulence::Step& step) cons
             step.transport.flux,step.transport.sa.w,sa_correction_,geometry->options.upw_coeff,geometry->options.mp6_hybrid};
 #ifdef AERO_WITH_KOKKOS_GPU
         if (gpu_) {
-            device_work::check(device_work::aero_device_sa_convection(edge,count,geometry->packed.tiles,geometry->packed.order));
+            device_work::check(device_work::aero_device_sa_convection(edge,count));
             return;
         }
 #endif
         host_parallel::ensure_runtime();
-        turbulence::execution::convection(host_parallel::Execution(),edge,count,geometry->packed.tiles,geometry->packed.order);
+        turbulence::execution::convection(host_parallel::Execution(),edge,count);
     });
     // Все ранги участвуют, в том числе ранг без собственных рёбер.
     if (sa_edge_exchange_) sa_edge_exchange_->transfer(world_,{1,sa_correction_,nullptr},device());
 }
 // При включённых замерах отделяем ядра SA от асинхронной сборки газового потока.
-double PartitionOperator::evaluate_sa(const std::vector<double> &state, SolverTimings &timing, bool rates_ready, bool rows_ready,
+implicit::TransportResult PartitionOperator::evaluate_sa(const std::vector<double> &state, SolverTimings &timing, bool rates_ready, bool rows_ready,
                                     bool reference_only,bool intermediate_explicit) {
     auto *seconds = timing.counter(SolverTimings::SaTransport);
 #ifdef AERO_WITH_KOKKOS_GPU
@@ -200,12 +200,12 @@ double PartitionOperator::evaluate_sa(const std::vector<double> &state, SolverTi
         PartitionGpu::synchronize();
 #endif
     WallTimer timer(seconds);
-    const double defect=solve_sa_stage(state,rates_ready,rows_ready,reference_only,intermediate_explicit);
+    const auto result = solve_sa_stage(state,rates_ready,rows_ready,reference_only,intermediate_explicit);
 #ifdef AERO_WITH_KOKKOS_GPU
     if (gpu_ && seconds)
         PartitionGpu::synchronize();
 #endif
-    return defect;
+    return result;
 }
 // Настройки берутся из общего неявного интегратора ровно один раз на слой.
 void PartitionOperator::begin_sa_linear_step(bool history_allowed) {
@@ -218,7 +218,7 @@ void PartitionOperator::commit_sa_linear_step(double dt) {
     if (sa_linear_) sa_linear_->commit(dt,sa_history_allowed_);
 }
 // Решает текущую стадию SA с согласованием потоков и диффузии.
-double PartitionOperator::solve_sa_stage(const std::vector<double> &state, bool rates_ready, bool rows_ready,
+implicit::TransportResult PartitionOperator::solve_sa_stage(const std::vector<double> &state, bool rates_ready, bool rows_ready,
                                          bool reference_only,bool intermediate_explicit) {
     // Для явной стадии достаточно пространственной невязки. В BDF уточняем рабочую
     // вязкость при фиксированном газе до проверки полной невязки нового слоя.
@@ -228,12 +228,12 @@ double PartitionOperator::solve_sa_stage(const std::vector<double> &state, bool 
         prepare_sa_convection(s);
         world_.local([&] { sa_apply(s, Operation::Residual); });
     }
-    if (!sa_dt_) return 0.;
+    if (!sa_dt_) return {0., 0};
     (void)reference_only;
     double norm = sa_max(s,Norm::Bdf);
     const double initial_norm = norm;
     if (!std::isfinite(norm)) throw std::domain_error("SA: nonfinite transport residual");
-    if (norm <= sa_target_) return norm;
+    if (norm <= sa_target_) return {norm, 0};
     // Для переноса используется тот же выбор графа, предобусловливателя и линейного допуска.
     auto faces=turbulence::GasFaces{grid_.surfaces,grid_.incidence,grid_.offsets};
 #ifdef AERO_WITH_KOKKOS_GPU
@@ -260,7 +260,10 @@ double PartitionOperator::solve_sa_stage(const std::vector<double> &state, bool 
     const double reference=sa_target_/sa_settings_.newton_relative;
     norm=sa_linear_->initial_guess(norm,reference,sa_settings_,spatial,steady_steps_ && steady_steps_->local,sa_history_allowed_,refresh);
     bool filtered=false, shifted=false;
-    for (unsigned iteration=0;iteration<sa_settings_.max_iterations && norm>sa_target_;++iteration) {
+    // Газ фиксирован на весь вызов. В BDF следующая внешняя итерация получит
+    // свой лимит поправок SA; в steady этот цикл вызывается один раз за псевдошаг.
+    unsigned corrections = 0;
+    for (; corrections < sa_settings_.sa_max_corrections && norm > sa_target_; ++corrections) {
         if (!sa_settings_.simplified_newton()) sa_linear_->prepare(s,faces,sa_settings_.simplified_jacobian,true);
         const auto solved=sa_linear_->correct(sa_settings_,norm,filtered,shifted);
         if (solved.status!=implicit::LinearStatus::Converged)
@@ -271,7 +274,7 @@ double PartitionOperator::solve_sa_stage(const std::vector<double> &state, bool 
         // При профилировании сохраняем полную нелинейную невязку отдельно от линейной.
         if (world_.rank == 0 && std::getenv("AERO_PROFILE_BDF"))
             std::printf("SA Newton %u: initial=%.12e before=%.12e after=%.12e target=%.12e BiCGSTAB=%u linear_residual=%.12e\n",
-                        iteration+1,initial_norm,before,norm,sa_target_,solved.iterations,solved.residual_norm);
+                        corrections+1,initial_norm,before,norm,sa_target_,solved.iterations,solved.residual_norm);
         if (!std::isfinite(norm)) throw std::domain_error("SA: nonfinite Newton residual");
         if (sa_settings_.damp_correction && CorrectionFilter::slow(norm,before)) filtered=true;
     }
@@ -288,7 +291,7 @@ double PartitionOperator::solve_sa_stage(const std::vector<double> &state, bool 
 #endif
         aes_->evaluate(state.data(), grid_.packed.gas, true, phase);
     });
-    return norm;
+    return {norm, corrections};
 }
 // Формирует пары рабочей и физической вихревой вязкости для вывода.
 std::vector<double> PartitionOperator::sa_output(const std::vector<double> &state) {

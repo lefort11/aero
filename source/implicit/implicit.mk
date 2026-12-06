@@ -70,4 +70,4 @@ test: implicit-test
 
 $(IMPLICIT_OBJECT) $(SPATIAL_OBJECT): source/implicit/matrix_execution.h source/parallel/row_loop.h $(SPATIAL_HEADERS)
 $(SPATIAL_OBJECT): $(wildcard source/viscosity/row_execution.h source/parallel/device_affine_aes.h source/parallel/device_volume_coordinates.h)
-$(NEWTON_OBJECT): source/implicit/prediction_execution.h source/implicit/local_gas_prediction.h source/parallel/device_faces.h source/parallel/mpweno5_edges.h source/parallel/row_loop.h $(RES_HDR)
+$(NEWTON_OBJECT): source/implicit/prediction_execution.h source/implicit/local_gas_prediction.h source/parallel/device_faces.h source/parallel/row_loop.h $(RES_HDR)

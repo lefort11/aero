@@ -63,27 +63,16 @@ AERO_HOST_DEVICE inline double absolute(double x) {
 AERO_HOST_DEVICE inline double signal_speed(double normal_velocity, const EulerState& gas) {
     return absolute(normal_velocity) + gas.sound_speed;
 }
-// Размер вектора известен при компиляции. На GPU обе координаты плоской задачи
-// остаются в регистрах даже внутри составного ядра реконструкции.
-template <unsigned dimension>
-AERO_HOST_DEVICE inline double dot_components(const double* a, const double* b) {
+// Суммирует произведения активных пространственных компонент.
+AERO_HOST_DEVICE inline double dot(unsigned dimension, const double* a, const double* b) {
     double value = 0;
     for (unsigned k = 0; k < dimension; ++k)
         value += a[k] * b[k];
     return value;
 }
-// Вычисляет скалярное произведение по активным пространственным компонентам.
-AERO_HOST_DEVICE inline double dot(unsigned dimension, const double* a, const double* b) {
-    if (dimension == 2)
-        return dot_components<2>(a, b);
-    if (dimension == 3)
-        return dot_components<3>(a, b);
-    return dot_components<1>(a, b);
-}
 
 // Нормирует направление в размерности, которую уже проверила вызывающая функция.
-template <unsigned dimension>
-AERO_HOST_DEVICE inline EulerStatus normalized_coordinates(const double* direction, double* unit) {
+AERO_HOST_DEVICE inline EulerStatus normalized_coordinates(unsigned dimension, const double* direction, double* unit) {
     // Сначала делим на наибольшую компоненту, чтобы квадрат длины не переполнился.
     double scale = 0, n[3] = {0, 0, 0};
     for (unsigned k = 0; k < dimension; ++k) {
@@ -97,7 +86,7 @@ AERO_HOST_DEVICE inline EulerStatus normalized_coordinates(const double* directi
         return EulerStatus::InvalidDirection;
     for (unsigned k = 0; k < dimension; ++k)
         n[k] = direction[k] / scale;
-    const double length = ::sqrt(dot_components<dimension>(n, n));
+    const double length = ::sqrt(dot(dimension, n, n));
     for (unsigned k = 0; k < dimension; ++k)
         unit[k] = n[k] / length;
     return EulerStatus::Success;
@@ -111,11 +100,7 @@ AERO_HOST_DEVICE inline EulerStatus euler_unit_direction(unsigned dimension, con
         return EulerStatus::InvalidDimension;
     if (!direction || !unit)
         return EulerStatus::NullPointer;
-    if (dimension == 2)
-        return euler_detail::normalized_coordinates<2>(direction, unit);
-    if (dimension == 3)
-        return euler_detail::normalized_coordinates<3>(direction, unit);
-    return euler_detail::normalized_coordinates<1>(direction, unit);
+    return euler_detail::normalized_coordinates(dimension, direction, unit);
 }
 
 namespace euler_detail {
@@ -423,59 +408,15 @@ AERO_HOST_DEVICE inline void face_tangents(unsigned dimension, const double* dir
     }
 }
 
-// Базис полного двумерного шаблона. Вместо хранения всей матрицы вычисляем запрошенную
-// компоненту волны из среднего газа и нормали. Формулы акустических столбцов общие с потоком Роу.
-struct PlaneWaveBasis : RoeAverage {
-    static constexpr unsigned dimension = 2; // Плоский базис содержит четыре характеристики.
-    double normal[2];     // Направление от первого конца ребра ко второму.
-    double tangent_speed; // Скалярное произведение средней скорости на касательную.
-
-    // Вычисляет кинетическую часть энергии газового состояния.
-    AERO_HOST_DEVICE double kinetic_energy() const { return kinetic; }
-    // Проверяет или возвращает коэффициент диссипативной части потока.
-    AERO_HOST_DEVICE double coefficient(unsigned row, unsigned wave) const {
-        if (wave == 1)
-            return entropy_row(row, dimension);
-        if (wave == 2)
-            return row == 0 ? 0 : (row == 3 ? tangent_speed : plane_tangent(normal, row - 1));
-        double minus, plus;
-        acoustic_row(row, dimension, normal, minus, plus);
-        return wave == 0 ? minus : plus;
-    }
-
-    // Подготавливает один базис на обе стороны ребра. В крайнем диапазоне double
-    // проверяем элементы и волновые скорости так же, как в полном матричном представлении.
-    AERO_HOST_DEVICE bool prepare(const InterfaceGas& gas, double gamma) {
-        normal[0] = gas.normal[0];
-        normal[1] = gas.normal[1];
-        if (average_roe_state(dimension, gas.left, gas.right, normal, gamma, *this) != EulerStatus::Success)
-            return false;
-        const double tangent[] = {plane_tangent(normal, 0), plane_tangent(normal, 1)};
-        tangent_speed = dot_components<2>(velocity, tangent);
-        if (bounded_basis())
-            return true;
-        for (unsigned row = 0; row < 4; ++row)
-            for (unsigned wave = 0; wave < 4; ++wave)
-                if (!finite(coefficient(row, wave)))
-                    return false;
-        return finite(normal_speed - sound_speed) && finite(normal_speed + sound_speed);
-    }
-};
-
 // Для перехода между характеристиками и состоянием готовим матрицу из осреднённого газа.
 // Если вызывающей стороне нужна только проверка, она передаёт пустой указатель.
-template <bool full_basis = true, unsigned fixed_dimension = 0>
-AERO_HOST_DEVICE inline EulerStatus build_roe_basis(unsigned mesh_dimension, const EulerState& left,
+AERO_HOST_DEVICE inline EulerStatus build_roe_basis(unsigned dimension, const EulerState& left,
                                                     const EulerState& right, const double* direction,
-                                                    const double* n, double gamma, EulerRoeBasis* result,
-                                                    RoeAverage* saved_average=nullptr) {
-    const unsigned dimension = fixed_dimension ? fixed_dimension : mesh_dimension;
+                                                    const double* n, double gamma, EulerRoeBasis* result) {
     RoeAverage gas;
     const auto status = average_roe_state(dimension, left, right, n, gamma, gas);
     if (status != EulerStatus::Success)
         return status;
-    // Диссипация на реконструированных следах использует это же осреднение по узлам ребра.
-    if (saved_average) *saved_average=gas;
     // Для линейного EBR прямое и обратное преобразования сокращаются. Осталось
     // проверить, что сам базис существует. Нормаль единичная, а скорость ограничена
     // кинетической энергией. При этих границах даже H ± c·uₙ заведомо помещается в double.
@@ -489,15 +430,14 @@ AERO_HOST_DEVICE inline EulerStatus build_roe_basis(unsigned mesh_dimension, con
     for (unsigned k = 0; k < dimension; ++k)
         basis.velocity[k] = gas.velocity[k];
     FixedMatrix<double,2,3> tangent = {};
-    if (full_basis)
-        face_tangents(dimension, direction, n, tangent);
+    face_tangents(dimension, direction, n, tangent);
     // Крайние столбцы описывают акустические волны, между ними стоят энтропийная и сдвиговые.
     const unsigned energy = dimension + 1, plus = dimension + 1;
     for (unsigned row = 0; row <= energy; ++row) {
         gas.acoustic_row(row, dimension, n, basis.right[5 * row], basis.right[5 * row + plus]);
         basis.right[5 * row + 1] = gas.entropy_row(row, dimension);
     }
-    for (unsigned t = 0; full_basis && t + 1 < dimension; ++t) {
+    for (unsigned t = 0; t + 1 < dimension; ++t) {
         for (unsigned k = 0; k < dimension; ++k)
             basis.right[5 * (k + 1) + 2 + t] = tangent(t, k);
         basis.right[5 * energy + 2 + t] = euler_detail::dot(dimension, basis.velocity, tangent.row(t));
@@ -506,16 +446,12 @@ AERO_HOST_DEVICE inline EulerStatus build_roe_basis(unsigned mesh_dimension, con
         basis.eigenvalues[k] = gas.normal_speed;
     basis.eigenvalues[0] = gas.normal_speed - gas.sound_speed;
     basis.eigenvalues[plus] = gas.normal_speed + gas.sound_speed;
-    // На единичной нормали существующая оценка покрывает все столбцы матрицы.
-    // Проверка каждого элемента нужна лишь при экстремальных масштабах газа.
-    if (!saved_average || !gas.bounded_basis()) {
-        for (unsigned k = 0; k < 25; ++k)
-            if (!euler_detail::finite(basis.right[k]))
-                return EulerStatus::NonFinite;
-        for (unsigned k = 0; k < dimension + 2; ++k)
-            if (!euler_detail::finite(basis.eigenvalues[k]))
-                return EulerStatus::NonFinite;
-    }
+    for (unsigned k = 0; k < 25; ++k)
+        if (!finite(basis.right[k]))
+            return EulerStatus::NonFinite;
+    for (unsigned k = 0; k < dimension + 2; ++k)
+        if (!finite(basis.eigenvalues[k]))
+            return EulerStatus::NonFinite;
     if (result)
         *result = basis;
     return EulerStatus::Success;

@@ -49,7 +49,7 @@ void write_global_fields(const Processes& world, const std::string& directory, c
         if (zone.visualize()) {
             // Читаем законченные столбцы блоками непосредственно из результата MPI-IO.
             publish_zone_files(*staged, path, zone, visualization_mesh, metadata, &offsets);
-        } else staged->publish(!zone.multi);
+        } else staged->publish(!zone.numbered());
     });
 }
 }

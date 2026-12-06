@@ -318,7 +318,7 @@ void SpatialJacobian::allocate_blocks(const residual_detail::Geometry& host, boo
     b.viscous = partition.host_aes.dim != 0;
     if (b.viscous) {
         b.direct_faces=s.device>=0 && (partition.active_aes.affine || partition.active_aes.tetra.cells) && partition.compact_jacobian &&
-                       !partition.share_blocks && !partition.extend_vector && host.dim==3;
+                       !partition.share_blocks && !partition.extend_vector;
         if (!b.direct_faces)
             s.viscous_pattern.build(partition.host_aes,s.pattern.rows,s.pattern.columns,partition.compact_jacobian);
         s.viscous.aes = partition.active_aes;

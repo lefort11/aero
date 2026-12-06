@@ -70,13 +70,14 @@ struct CsgsSweep {
         return {{r.first[0], r.first[1]}, {r.count[0], r.count[1]}};
     }
     // Обновляет одну строку CSGS по уже доступным соседним значениям.
-    template<unsigned width,unsigned stride,class Coefficient>
+    template<unsigned stride,class Coefficient>
     AERO_HOST_DEVICE void solve_row(MeshIndex index,const Coefficient* coefficients) const {
+        const unsigned width = diagonal.width;
         const MeshIndex row=sequence[index], start=row*width;
         // После прямого прохода уже известна правая часть b-L*y. Сохраняем её
         // отдельно от y, чтобы в обратном проходе повторно не читать блоки L.
         const double* original=backward ? middle_rhs : rhs;
-        double balance[width];
+        double balance[5];
         for (unsigned k=0;k<width;++k) balance[k]=original[start+k];
 
         const auto range=row_range(index);
@@ -93,15 +94,16 @@ struct CsgsSweep {
         }
         if (!backward)
             for (unsigned k=0;k<width;++k) middle_rhs[start+k]=balance[k];
-        diagonal.solve_fixed<width>(row,balance,output+start);
+        diagonal.solve_block(row,balance,output+start);
     }
     // После прямой подстановки D*y = b−L*y, после обратной (D+U)*z = D*y−E*y.
     // Поэтому A*z = b+(L+E)*(z−y). E связывает участки разных потоков CPU.
     // Полная CSR-матрица остаётся эталоном для проверки линейной невязки.
-    template<unsigned width,unsigned stride,class Coefficient>
+    template<unsigned stride,class Coefficient>
     AERO_HOST_DEVICE void image_row(MeshIndex index,double* image,const Coefficient* coefficients) const {
+        const unsigned width = diagonal.width;
         const auto row=sequence[index], start=row*width;
-        double sum[width];
+        double sum[5];
         for (unsigned k=0;k<width;++k) sum[k]=rhs[start+k];
         const auto range=row_range(index);
         for (unsigned pass=0;pass<(external ? 2u : 1u);++pass) {
@@ -122,34 +124,14 @@ struct CsgsSweep {
     // Вычисляет образ вектора для выбранного формата строк CSGS.
     template<unsigned stride>
     AERO_HOST_DEVICE void image(MeshIndex index,double* result) const {
-        if (neighbour_values) image_typed<stride>(index,result,neighbour_values);
-        else image_typed<stride>(index,result,blocks);
-    }
-    // Вычисляет образ вектора для выбранного формата строк CSGS.
-    template<unsigned stride,class Coefficient>
-    AERO_HOST_DEVICE void image_typed(MeshIndex index,double* result,const Coefficient* a) const {
-        switch (diagonal.width) {
-        case 1: return image_row<1,stride>(index,result,a);
-        case 3: return image_row<3,stride>(index,result,a);
-        case 4: return image_row<4,stride>(index,result,a);
-        default: return image_row<5,stride>(index,result,a);
-        }
+        if (neighbour_values) image_row<stride>(index,result,neighbour_values);
+        else image_row<stride>(index,result,blocks);
     }
     // Запускает проход CSGS с подходящим форматом индексов строк.
     template<unsigned stride>
     AERO_HOST_DEVICE void solve(MeshIndex index) const {
-        if (neighbour_values) solve_typed<stride>(index,neighbour_values);
-        else solve_typed<stride>(index,blocks);
-    }
-    // Выполняет проход CSGS с выбранной разрядностью индексов.
-    template<unsigned stride,class Coefficient>
-    AERO_HOST_DEVICE void solve_typed(MeshIndex index,const Coefficient* a) const {
-        switch (diagonal.width) {
-        case 1: return solve_row<1,stride>(index,a);
-        case 3: return solve_row<3,stride>(index,a);
-        case 4: return solve_row<4,stride>(index,a);
-        default: return solve_row<5,stride>(index,a);
-        }
+        if (neighbour_values) solve_row<stride>(index,neighbour_values);
+        else solve_row<stride>(index,blocks);
     }
     // Копирует коэффициенты одного блока в упакованную раскладку CSGS.
     AERO_HOST_DEVICE void operator()(MeshIndex index) const {

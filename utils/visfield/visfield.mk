@@ -2,6 +2,7 @@
 TECPLOT_SOURCE := utils/visfield
 TECPLOT_HEADERS := $(VIS_HEADERS) $(TECPLOT_SOURCE)/cli.h $(MESH_HEADERS) $(FIELD_HEADERS)
 TECPLOT_HEADERS += source/io/submesh.h source/io/scheduled_output.h source/io/output_settings.h
+TECPLOT_HEADERS += source/io/field_history.h source/io/output_paths.h
 TECPLOT_OBJECTS := $(BUILD)/tecplot_cli_omp$(WITH_OPENMP).o
 
 .PHONY: generate-tecplot-examples
@@ -25,7 +26,7 @@ tecplot-test: $(BUILD)/tecplot_tecplot_tests_omp$(WITH_OPENMP).o $(TECPLOT_OBJEC
 	"$(BIN)/tecplot_tests$(EXE)"
 tecplot-debug-test: $(LZMA_OBJECTS) | $(BUILD) bin-runtime
 	$(call action,Compiling and linking,$(BIN)/tecplot_tests_debug$(EXE))
-	$(CXX) $(CPPFLAGS) -std=c++11 -pedantic-errors -O0 -g -Wall -Wextra -Wpedantic -Wconversion -Wshadow -D_GLIBCXX_DEBUG -D_GLIBCXX_ASSERTIONS $(VIS_WRITERS) $(TECPLOT_SOURCE)/cli.cpp $(TECPLOT_SOURCE)/tecplot_tests.cpp $(FIELD_SOURCES) source/io/staged_field_file.cpp source/io/output_settings.cpp $(MESH_SOURCE)/mesh.cpp source/io/lzma_stream.cpp $(LZMA_OBJECTS) $(LDFLAGS) $(LDLIBS) -o $(BIN)/tecplot_tests_debug$(EXE)
+	$(CXX) $(CPPFLAGS) -std=c++11 -pedantic-errors -O0 -g -Wall -Wextra -Wpedantic -Wconversion -Wshadow -D_GLIBCXX_DEBUG -D_GLIBCXX_ASSERTIONS $(VIS_WRITERS) $(TECPLOT_SOURCE)/cli.cpp $(TECPLOT_SOURCE)/tecplot_tests.cpp $(FIELD_SOURCES) source/io/field_history.cpp source/io/staged_field_file.cpp source/io/output_settings.cpp $(MESH_SOURCE)/mesh.cpp source/io/lzma_stream.cpp $(LZMA_OBJECTS) $(LDFLAGS) $(LDLIBS) -o $(BIN)/tecplot_tests_debug$(EXE)
 	$(running_test)
 	"$(BIN)/tecplot_tests_debug$(EXE)"
 # Старые цели Make по-прежнему собирают переименованную программу.

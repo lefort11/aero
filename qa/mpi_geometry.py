@@ -10,11 +10,12 @@ import struct
 import subprocess
 
 
-def run(args, success=True):
-    """Выполняет команду проверки с ограничением времени и проверяет ожидаемый исход."""
+def run(args, success=True, *, env=None):
+    """Запускает проверку с тайм-аутом и при необходимости передаёт окружение дочернему процессу."""
     result = subprocess.run(
         [str(arg) for arg in args],
         cwd=ROOT,
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,

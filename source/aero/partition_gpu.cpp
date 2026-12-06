@@ -7,7 +7,7 @@
 #ifdef AERO_HAS_VISCOSITY
 #include "../parallel/device_work.h"
 #endif
-#include "partition_report.h"
+#include "rank_gpu.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -16,7 +16,6 @@
 #include <set>
 
 namespace aero {
-namespace edge_tile = residual_detail::edge_tile;
 namespace {
 // Преобразует ошибку GPU в исключение с контекстом MPI-подобласти.
 void gpu_check(aero::gpu::Status status) {
@@ -106,40 +105,9 @@ std::vector<double> PartitionGpu::measure_weights(const Processes& world, Residu
     }
     return rates;
 }
-// Назначает процессу физическую карту с учётом рангов на одном узле.
+// Раскладка карт общая для солвера и постпроцессора FW-H.
 void select_partition_gpu(const Processes& world, const std::vector<int>& devices) {
-    const auto node = partition_node_resources(world);
-    std::string physical, description;
-    world.local([&] {
-        int count = 0;
-        gpu_check(aero::gpu::count(&count));
-        // Планировщик может выдать каждому процессу отдельную карту с одним и тем же локальным номером 0.
-        const int slot = count == 1 && devices.size() == 1 ? 0 : node.local_rank;
-        if (static_cast<std::size_t>(slot) >= devices.size())
-            throw std::invalid_argument("cuda.txt: need one GPU per node-local MPI rank");
-        const int device = devices[slot];
-        if (device >= count)
-            throw std::invalid_argument(std::string("Unavailable ") + gpu_backend_label + " device " + std::to_string(device));
-        gpu_check(aero::gpu::select(device));
-        char bus[32]{};
-        gpu_check(aero::gpu::bus_id(bus, sizeof(bus), device));
-        physical = std::to_string(node.leader) + "/" + bus;
-        description = "rank " + std::to_string(world.rank) + " local_rank " +
-                      std::to_string(node.local_rank) + " device " + std::to_string(device) + " node/PCI " +
-                      physical;
-    });
-    const auto keys = world.gather_text(physical);
-    const auto lines = world.gather_text(description);
-    world.local([&] {
-        if (world.rank)
-            return;
-        std::set<std::string> assigned;
-        for (const auto& key : keys)
-            if (!assigned.insert(key).second)
-                throw std::invalid_argument("MPI ranks on one node selected the same GPU: " + key);
-        for (const auto& line : lines)
-            std::cout << "MPI " << gpu_backend_label << " placement: " << line << '\n';
-    });
+    select_rank_gpu(world,devices);
 }
 // Проверяет статус операции GPU и преобразует ошибку в исключение.
 void PartitionGpu::check(aero::gpu::Status status) {
@@ -175,27 +143,10 @@ void PartitionGpu::layout(residual_detail::Geometry g,
                           const std::vector<MeshIndex>& computed, const std::vector<MeshIndex>& owned,
                           const double* volumes, std::size_t state_nodes, bool compact_buffer,
                           bool whole_mesh) {
-    const bool store_face_batch = g.packed.tiles || g.options.variables == ResidualVariables::CharacteristicFlux;
     const auto cache_start=storage_.used;
 #ifdef AERO_HAS_TURBULENCE
     grid_.filtered_gas=nullptr;
 #endif
-    if (g.packed.tiles) {
-        const auto count = edge_tile::count(g.edges);
-        // Один буфер обслуживает все стадии. Большую подобласть проходим частями:
-        // отложенные веса не требуют дополнительной памяти пропорционально всей сетке.
-        if (g.packed.order == 5 && g.options.variables == ResidualVariables::Characteristic &&
-            g.stencil.mp5.weno && g.options.mp6_hybrid == 0) {
-            using Tile = residual_detail::MpEdgeTile;
-            const auto faces = std::min<MeshIndex>(computed.size(), MeshIndex(Tile::batch_limit));
-            g.packed.mp_work = storage_.allocate<Tile>(edge_tile::count(faces));
-        }
-        if (g.packed.order == 5)
-            g.packed.tiles = storage_.allocate(count, static_cast<const residual_detail::WenoEdgeTile<5>*>(g.packed.tiles));
-        else
-            g.packed.tiles = storage_.allocate(count, static_cast<const residual_detail::WenoEdgeTile<3>*>(g.packed.tiles));
-        g.packed.remaining = storage_.allocate(g.packed.count, g.packed.remaining);
-    }
     const bool cache_normals=g.packed.state_nodes!=0;
     if (compact_gas_cache_) g.packed.state_nodes=state_nodes;
     g.packed.gas = storage_.allocate<EulerState>(g.packed.state_nodes);
@@ -272,12 +223,6 @@ void PartitionGpu::layout(residual_detail::Geometry g,
         grid_.original = whole_mesh && g.options.retry_nonphysical ? accepted_state_ :
                          storage_.allocate<double>(owned.size() * (g.dim + 2));
     grid_.bad = storage_.allocate<partition_detail::Index>(1);
-    // Выделяем запись в том же порядке при оценке памяти и при заполнении. После
-    // резервирования поля обновляются на месте, поэтому их адреса сохраняются между стадиями.
-    if (store_face_batch) {
-        const auto batch = face_batch();
-        device_faces_ = storage_.allocate(1, &batch);
-    }
 }
 // Пробует зарезервировать рассчитанный объём и передаёт фактическую потребность планировщику.
 bool PartitionGpu::reserve(GpuMemoryFit& fit, MeshIndex implicit_bytes, MeshIndex coarse_bytes) {
@@ -389,30 +334,20 @@ residual_detail::FaceBatch PartitionGpu::face_batch() const {
     return {grid_.geometry, grid_.computed, grid_.computed_count, grid_.state,
             grid_.initial, grid_.flux, nullptr, nullptr, gas_current_};
 }
-// Обновляет параметр ограничителя MP и зависимую запись ядра.
+// Обновляет параметр ограничителя MP.
 void PartitionGpu::set_alpha(double alpha) {
     auto& mp = grid_.geometry.stencil.mp5;
     if ((!mp.enabled && !mp.weno) || mp.alpha == alpha) return;
     mp.alpha = alpha;
-    update_face_batch();
 }
 // Обновляет коэффициенты диссипации и гибридной поправки потоков.
 void PartitionGpu::set_flux_options(const ResidualOptions& options) {
     grid_.geometry.options.upw_coeff = options.upw_coeff;
     grid_.geometry.options.mp6_hybrid = options.mp6_hybrid;
-    update_face_batch();
 }
-// Синхронизирует запись пакетного ядра с текущими параметрами.
-void PartitionGpu::update_face_batch() {
-    // Упакованные ядра MP читают настройки из постоянной записи на карте.
-    if (device_faces_) {
-        const auto batch = face_batch();
-        check(gpu::copy(device_faces_, &batch, sizeof(batch), gpu::Copy::ToDevice));
-    }
-}
-// Вычисляет потоки площадок с учётом режима первого порядка.
-void PartitionGpu::fluxes(const residual_detail::FaceBatch& batch, bool first_order_start) {
-    residual_detail::gpu_face_fluxes(batch, grid_.bad, nullptr, first_order_start ? nullptr : device_faces_);
+// Вычисляет потоки площадок с текущими параметрами стадии.
+void PartitionGpu::fluxes(const residual_detail::FaceBatch& batch) {
+    residual_detail::gpu_face_fluxes(batch, grid_.bad, nullptr);
 }
 #ifdef AERO_HAS_VISCOSITY
 void PartitionGpu::viscous_fluxes(viscosity::Evaluation phase,bool collect_cfl) {
@@ -482,6 +417,36 @@ double* PartitionGpu::expand_owned(const double* compact) const {
 void PartitionGpu::download(std::vector<double>& state) const {
     if (!state.empty())
         check(aero::gpu::copy(state.data(), grid_.state, state.size() * sizeof(double), aero::gpu::Copy::ToHost));
+}
+void PartitionGpu::prepare_surface_readback(std::vector<MeshIndex> slots) {
+    if (slots.empty()) return;
+    check(gpu::current(&late_arrays_.device));
+    surface_slots_=std::move(slots);
+    const size_t count=surface_slots_.size(), width=grid_.geometry.components();
+    const size_t record=sizeof(MeshIndex)+width*sizeof(double);
+    if (count>std::numeric_limits<size_t>::max()/record) throw std::length_error("Surface gather too large");
+    late_arrays_.allocations.push_back(nullptr);
+    auto& storage=late_arrays_.allocations.back();
+    const auto status=gpu::allocate(&storage,count*record);
+    if (status==gpu::Status::OutOfMemory) {
+        late_arrays_.allocations.pop_back();
+        return; // Рабочее поле решателя уже размещено. Для вывода используем штатную выгрузку.
+    }
+    check(status);
+    auto* indices=static_cast<MeshIndex*>(storage);
+    check(gpu::copy(indices,surface_slots_.data(),count*sizeof(*indices),gpu::Copy::ToDevice));
+    surface_indices_=indices;
+    surface_buffer_=reinterpret_cast<double*>(indices+count);
+    surface_host_.resize(width*count);
+}
+void PartitionGpu::download_surface(std::vector<double>& state) {
+    if (surface_slots_.empty()) return;
+    if (!surface_indices_) { download(state); return; }
+    const unsigned width=grid_.geometry.components();
+    partition_detail::transfer({width,grid_.state,nullptr},surface_indices_,surface_slots_.size(),nullptr,surface_buffer_);
+    check(gpu::copy(surface_host_.data(),surface_buffer_,surface_host_.size()*sizeof(double),gpu::Copy::ToHost));
+    for (size_t i=0;i<surface_slots_.size();++i)
+        std::copy_n(surface_host_.data()+i*width,width,state.data()+surface_slots_[i]*width);
 }
 // Загружает индексы отправки и приёма и готовит буферы одного соседа.
 PartitionGpu::Peer PartitionGpu::prepare(const std::vector<MeshIndex>& out, const std::vector<MeshIndex>& in,

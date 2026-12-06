@@ -10,7 +10,7 @@ HDF5_ARCHIVE := third_party/HDF5-1.14.6.zip
 CGNS_ARCHIVE := third_party/CGNS-4.4.0.zip
 HDF5_STAMP := $(DEPS_DIR)/install/.hdf5-1.14.6
 CGNS_BUILD_DEPS := $(DEPS_DIR)/install/.cgns-4.4.0
-DEPS_CONFIG := -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_PREFIX="$(CGNS_PREFIX)" -DCMAKE_C_COMPILER="$(CC)" -DCMAKE_C_STANDARD=11 -DCMAKE_C_STANDARD_REQUIRED=ON
+DEPS_CONFIG := -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$(CGNS_PREFIX)" -DCMAKE_C_COMPILER="$(CC)" -DCMAKE_C_STANDARD=11 -DCMAKE_C_STANDARD_REQUIRED=ON
 
 $(HDF5_STAMP): $(HDF5_ARCHIVE) third_party/hdf5-1.14.6-linux.patch utils/converter/linux_dependencies.mk
 	printf '%s  %s\n' e78b518da9ff8bcec3a095a3ddbb9c906dfc99024593cf3d16db200d97a10b09 "$<" | sha256sum -c -

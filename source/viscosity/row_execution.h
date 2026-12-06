@@ -48,7 +48,7 @@ struct MatrixAssembly {
                 }
                 for_indices(exec,"Aero: viscous Jacobian column slices",tile.slices*width,KOKKOS_LAMBDA(Index k) {
                     const auto slice=aes.gradient_slices[tile.first_slice+k/width];
-                    v.add_column<3>(slice,static_cast<unsigned>(k%width),tile.first_vertex,pairs);
+                    v.add_column(slice,static_cast<unsigned>(k%width),tile.first_vertex,pairs);
                 });
             });
             return true;
@@ -60,78 +60,42 @@ struct MatrixAssembly {
 };
 
 #ifdef AERO_HAS_TURBULENCE
-// На сетке из однотипных элементов число вершин и наличие уравнения SA
-// одинаковы у всей группы. Выбираем их до запуска, чтобы в цикле по вершинам
-// сразу собирать нужные коэффициенты переноса.
-template<unsigned vertices,bool with_sa,class Space>
-void cell_material(const Space& exec, const viscosity::Operator& g) {
-    for_indices(exec,"Aero: turbulent material",g.cell_count,KOKKOS_LAMBDA(Index e){
-        g.average_cached_material<vertices,with_sa>(e);
-    });
-}
-// На сетке из однотипных элементов число вершин и наличие уравнения SA
-// одинаковы у всей группы. Выбираем их до запуска, чтобы в цикле по вершинам
-// сразу собирать нужные коэффициенты переноса.
+// Для всех элементов группы число вершин хранится в описании оператора.
 template<bool with_sa,class Space>
 void cell_material(const Space& exec, const viscosity::Operator& g) {
-    switch (g.vertices_per_cell) {
-    case 3: return cell_material<3,with_sa>(exec,g);
-    case 4: return cell_material<4,with_sa>(exec,g);
-    case 6: return cell_material<6,with_sa>(exec,g);
-    default: return cell_material<8,with_sa>(exec,g);
-    }
-}
-
-// Однородные сетки без плитки material_nodes читают номера вершин из Cell.
-template<unsigned dimension,unsigned vertices,class Space>
-void average_cells(const Space& exec,const Operator& g) {
-    if (g.sa.active)
-        for_indices(exec,"Aero: SA material",g.cell_count,KOKKOS_LAMBDA(Index e){g.average_material<dimension,vertices,Operator::Mixing::Sa>(e);});
-    else
-        for_indices(exec,"Aero: LES material",g.cell_count,KOKKOS_LAMBDA(Index e){g.average_material<dimension,vertices,Operator::Mixing::Sigma>(e);});
+    for_indices(exec,"Aero: turbulent material",g.cell_count,KOKKOS_LAMBDA(Index e){
+        g.average_cached_material<with_sa>(e);
+    });
 }
 
 // Тип замыкания выбираем один раз на стадии, до запуска ядер Kokkos.
-template<bool ddes,unsigned dimension,class Space>
+template<bool ddes,class Space>
 void subgrid(const Space& exec,const viscosity::Operator& g) {
     if (g.node_scale.active) {
-        for_indices(exec,"Aero: nodal SGS",g.row_count,KOKKOS_LAMBDA(Index n){g.sample_node<ddes,dimension>(n);});
+        for_indices(exec,"Aero: nodal SGS",g.row_count,KOKKOS_LAMBDA(Index n){g.sample_node<ddes>(n);});
         if (g.uses_node_vtm() && !g.exchange_node_tilt)
             for_indices(exec,"Aero: nodal SLA",g.row_count,KOKKOS_LAMBDA(Index n){g.finish_node_filter(n);});
         return;
     }
-    if (dimension==3 && g.coordinate_filters && g.tetra.cells && !g.tetra.all_hex)
-        for_indices(exec,"Aero: mixed AES filter",g.cell_count,KOKKOS_LAMBDA(Index e){g.sample_compact_filter<ddes,0>(e);});
-    else if (dimension==3 && ((g.affine && g.filter_extents) || g.coordinate_filters))
-        for_indices(exec,"Aero: shared AES filter basis",g.cell_count,KOKKOS_LAMBDA(Index e){g.sample_compact_filter<ddes,8>(e);});
-    else if (dimension==3 && g.hex_filter.coefficients && std::is_same<Space,Kokkos::DefaultHostExecutionSpace>::value)
+    if ((g.affine && g.filter_extents) || g.coordinate_filters)
+        for_indices(exec,"Aero: shared AES filter basis",g.cell_count,KOKKOS_LAMBDA(Index e){g.sample_compact_filter<ddes>(e);});
+    else if (g.hex_filter.coefficients && std::is_same<Space,Kokkos::DefaultHostExecutionSpace>::value)
         for_indices(exec,"Aero: hexahedral filter",g.cell_count,KOKKOS_LAMBDA(Index e){g.sample_hex<ddes>(e,g.filters);});
-    else if (dimension==3 && g.hex_filter.coefficients)
+    else if (g.hex_filter.coefficients)
         for_indices(exec,"Aero: hexahedral filter",g.cell_count,KOKKOS_LAMBDA(Index e){g.sample_hex<ddes>(e,g.filter_extents);});
-    else if (dimension==3 && g.box_nodes)
-        for_indices(exec,"Aero: rectangular filter",g.cell_count,KOKKOS_LAMBDA(Index i){g.sample_les<ddes,3,true>(i);});
     else
-        for_indices(exec,"Aero: element filter",g.cell_count,KOKKOS_LAMBDA(Index i){g.sample_les<ddes,dimension>(i);});
+        for_indices(exec,"Aero: element filter",g.cell_count,KOKKOS_LAMBDA(Index i){g.sample_les<ddes>(i);});
     // Отдельный короткий обход оставляет регистры большого ядра SA свободными.
     if (!ddes || !std::is_same<Space,Kokkos::DefaultHostExecutionSpace>::value)
         for_indices(exec,"Aero: nodal filter",g.row_count,KOKKOS_LAMBDA(Index i){g.gather_filter<ddes>(i);});
 }
 #endif
-// Одно ядро собирает невязку узла. Выбираем размерность до запуска, чтобы
-// на плоской сетке временные массивы и циклы занимали только две компоненты.
-template<unsigned dimension, viscosity::Operator::Gradients mode,class Space>
+// Собирает компоненты вязкой невязки по размерности газа в операторе.
+template<viscosity::Operator::Gradients mode,class Space>
 void viscous_rows(const Space& exec, const viscosity::Operator& g) {
     for_indices(exec, "Aero: viscous residual", g.row_count, KOKKOS_LAMBDA(Index node) {
-        g.assemble_row<dimension,mode>(node);
+        g.assemble<mode>(node);
     });
-}
-
-// Запускает сборку узловых вязких строк после подготовки элементных данных.
-template<viscosity::Operator::Gradients mode,class Space>
-void launch_viscous_rows(const Space& exec, const viscosity::Operator& g) {
-    if (g.dim == 2) viscous_rows<2,mode>(exec,g);
-    else if (g.dim == 3) viscous_rows<3,mode>(exec,g);
-    else viscous_rows<1,mode>(exec,g);
 }
 
 // Выполняет фазы AES на имеющихся массивах. Подготовку газа можно пропустить после явной стадии.
@@ -149,11 +113,8 @@ void evaluate(const Space& exec,const Operator& g,const double* state,const Eule
         for_indices(exec,"Aero: viscous gas",g.node_count,KOKKOS_LAMBDA(Index i) { g.prepare_gas(i,state,cached); });
     }, [&] {
 #ifdef AERO_HAS_TURBULENCE
-        work.select_filter(g.c_des, g.dim,
-            [&] { subgrid<false,3>(exec,g); },
-            [&] { subgrid<true,3>(exec,g); },
-            [&] { subgrid<true,2>(exec,g); },
-            [&] { subgrid<true,1>(exec,g); });
+        if (g.c_des==0.) subgrid<false>(exec,g);
+        else subgrid<true>(exec,g);
 #endif
     }, [&] {
 #ifdef AERO_HAS_TURBULENCE
@@ -165,8 +126,6 @@ void evaluate(const Space& exec,const Operator& g,const double* state,const Eule
             if (g.sa.active) cell_material<true>(exec,g);
             else cell_material<false>(exec,g);
         }
-        else if (g.vertices_per_cell==8 && g.dim==3 && (g.sa.active || g.eddy_nu)) average_cells<3,8>(exec,g);
-        else if (g.vertices_per_cell==4 && g.dim==2 && (g.sa.active || g.eddy_nu)) average_cells<2,4>(exec,g);
         else
 #endif
             for_indices(exec,"Aero: viscous material",g.cell_count,KOKKOS_LAMBDA(Index e){g.average_material(e);});
@@ -184,15 +143,15 @@ void evaluate(const Space& exec,const Operator& g,const double* state,const Eule
                 else for_indices(exec,"Aero: AES gradients by element",g.vertex_count,KOKKOS_LAMBDA(Index k) { g.prepare_hex_gradient(k); });
             }
             if (g.tetra.cells && !g.tetra.all_hex)
-                launch_viscous_rows<Mode::MixedElement>(exec,g);
+                viscous_rows<Mode::MixedElement>(exec,g);
             else
-                launch_viscous_rows<Mode::Element>(exec,g);
+                viscous_rows<Mode::Element>(exec,g);
         } else if (!g.gradient_cache)
-            launch_viscous_rows<Mode::Direct>(exec,g);
+            viscous_rows<Mode::Direct>(exec,g);
         else if (reuse_gradients)
-            launch_viscous_rows<Mode::Reuse>(exec,g);
+            viscous_rows<Mode::Reuse>(exec,g);
         else
-            launch_viscous_rows<Mode::Save>(exec,g);
+            viscous_rows<Mode::Save>(exec,g);
     });
 }
 }

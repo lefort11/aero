@@ -129,6 +129,10 @@ struct ReconstructionStencilView {
         const unsigned* offsets; // Два 32-битных смещения на запись словаря.
         const double* weights; // Геометрический вес каждой строки.
     } relative_pairs;
+    // Сборщик использовал одну центральную и две ближние строки для обеих сторон.
+    // В CSR эти строки записаны дважды, в компактной таблице могут храниться один раз.
+    bool matching_edge_slopes;
+    AERO_HOST_DEVICE bool can_reuse_slopes() const { return matching_edge_slopes || shared_edge_slopes; }
     // Проверяет наличие отдельной таблицы владельцев сторон шаблона.
     AERO_HOST_DEVICE bool has_owners() const { return row_owner || owner_edges; }
     // Возвращает узел, от которого отсчитывается приращение реконструкции.
@@ -233,17 +237,16 @@ struct ReconstructionFieldView {
 namespace reconstruction_detail {
 // Применяет одну строку геометрических весов сразу ко всем компонентам. Способ чтения
 // узлов и весов задаёт вызывающая сторона: одна формула обслуживает оба формата шаблона.
-template <unsigned fixed_width = 0, class Values, class Weight>
-KOKKOS_FORCEINLINE_FUNCTION bool sum_slope(unsigned width, ReconstructionIndex count, const Values& values, const Weight& weight,
+template <class Values, class Weight>
+KOKKOS_FORCEINLINE_FUNCTION bool sum_slope(unsigned components, ReconstructionIndex count, const Values& values, const Weight& weight,
                                        double* slope) {
-    const unsigned components = fixed_width ? fixed_width : width;
     for (unsigned c = 0; c < components; ++c)
         slope[c] = 0;
     if (!count)
         return true;
     // Состояния можно читать прямо из поля. Для режима Flux нужны буферы под вычисленные потоки.
-    constexpr unsigned capacity = fixed_width ? fixed_width : 5;
-    double reference_buffer[capacity], value_buffer[capacity];
+    // Расщеплённый поток обрабатывает вместе до пяти компонент состояния и пяти компонент потока.
+    double reference_buffer[10], value_buffer[10];
     const double* reference = values(0, reference_buffer);
     if (!reference)
         return false;
@@ -276,7 +279,7 @@ evaluate_reconstruction_row(StencilRow row, ReconstructionIndex read_row, Recons
     // Возвращает вес опоры в текущей строке реконструкции.
     const auto weight = [&](ReconstructionIndex i) { return row.weight(i); };
     double result;
-    reconstruction_detail::sum_slope<1>(1,row.count,values,weight,&result);
+    reconstruction_detail::sum_slope(1,row.count,values,weight,&result);
     return result;
 }
 // Вычисляет взвешенную сумму значений на опорах разреженной строки.

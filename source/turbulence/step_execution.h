@@ -1,6 +1,5 @@
 #pragma once
 #include "../parallel/row_loop.h"
-#include "../residual/packed_weno.h"
 #include "transport.h"
 #include "convection.h"
 
@@ -9,40 +8,21 @@ namespace turbulence {
 namespace execution {
 using row_loop::for_indices;
 using residual_detail::Index;
-using residual_detail::WenoEdgeTile;
-// Размерность известна всей задаче, поэтому выбираем ядро до обхода узлов.
-// Внутри остаётся только формула для нужного числа компонент скорости.
-template<unsigned dim,bool same_gas,class Space>
-void sa_rows(const Space& exec,const turbulence::Transport& transport,bool save_rotation) {
-    for_indices(exec,"Aero: SA residual",transport.count,KOKKOS_LAMBDA(Index i) {
-        transport.residual_row<dim,same_gas,std::is_same<Space,Kokkos::DefaultHostExecutionSpace>::value>(i,save_rotation);
-    });
-}
 // Собирает локальные невязки уравнения SA по строкам раздела.
 template<bool same_gas,class Space>
 void sa_residual(const Space& exec,const turbulence::Step& step) {
     // На первом обходе неявного газа сохраняем ротор. Во внутренних итерациях
     // меняется только nu_tilde, поэтому берём уже сохранённый ротор.
     const bool save_rotation=!same_gas && step.keep_gas;
-    const auto launch = for_dimension(step.transport.dim, sa_rows<1,same_gas,Space>,
-                                      sa_rows<2,same_gas,Space>, sa_rows<3,same_gas,Space>);
-    launch(exec, step.transport, save_rotation);
+    const auto& transport=step.transport;
+    for_indices(exec,"Aero: SA residual",transport.count,KOKKOS_LAMBDA(Index i) {
+        transport.residual<same_gas,std::is_same<Space,Kokkos::DefaultHostExecutionSpace>::value>(i,save_rotation);
+    });
 }
-// Обходит обычные либо упакованные рёбра в соответствии с геометрией раздела.
+// Каждое ребро восстанавливает рабочую вязкость по строкам газового шаблона.
 template<class Space>
-void convection(const Space& exec, const SaEdgeConvection& edges, MeshIndex count, const void* tiles, unsigned order) {
-    if (!tiles || edges.hybrid>0. || edges.stencil.mp5.weno) {
-        for_indices(exec,"Aero: reconstructed SA convection",count,edges);
-    } else if (order==3) {
-        const auto* geometry=static_cast<const WenoEdgeTile<3>*>(tiles);
-        for_indices(exec,"Aero: packed WENO3 SA convection",count,KOKKOS_LAMBDA(Index k){edges.packed<3,false>(k,geometry);});
-    } else {
-        const auto* geometry=static_cast<const WenoEdgeTile<5>*>(tiles);
-        if (edges.stencil.mp5.enabled)
-            for_indices(exec,"Aero: packed MP5 SA convection",count,KOKKOS_LAMBDA(Index k){edges.packed<5,true>(k,geometry);});
-        else
-            for_indices(exec,"Aero: packed WENO5 SA convection",count,KOKKOS_LAMBDA(Index k){edges.packed<5,false>(k,geometry);});
-    }
+void convection(const Space& exec, const SaEdgeConvection& edges, MeshIndex count) {
+    for_indices(exec,"Aero: reconstructed SA convection",count,edges);
 }
 // Обновляет коэффициенты диффузии для нового поля nu_tilde. На CPU тот же
 // проход заполняет кэш вкладов элементов для последующей сборки строк.

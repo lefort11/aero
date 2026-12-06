@@ -6,21 +6,13 @@ namespace aero {
 namespace roe_detail {
 // Поток Роу равен полусумме физических потоков минус половина волновой диссипации.
 struct RoeFlux {
-    // На полном двумерном шаблоне размерность уже известна. Компилятор может
-    // развернуть циклы по четырём компонентам и оставить состояние в регистрах.
-    template <unsigned fixed_dimension = 0>
     KOKKOS_FORCEINLINE_FUNCTION static EulerStatus combine(const euler_detail::FaceStates& face,
                                                 const euler_detail::InterfaceGas& gas, const double* fl,
-                                                const double* fr, double speed, EulerFluxResult* result, double entropy_fix=0.,
-                                                const euler_detail::RoeAverage* cached=nullptr) {
-        const unsigned dimension = fixed_dimension ? fixed_dimension : face.dimension;
-        euler_detail::RoeAverage local;
-        // Характеристическая реконструкция уже проверила средний газ этих двух узлов.
-        if (!cached) {
-            const auto status=euler_detail::average_roe_state(dimension,gas.left,gas.right,gas.normal,face.gamma,local);
-            if (status!=EulerStatus::Success) return status;
-        }
-        const auto& average=cached ? *cached : local;
+                                                const double* fr, double speed, EulerFluxResult* result, double entropy_fix=0.) {
+        const unsigned dimension = face.dimension;
+        euler_detail::RoeAverage average;
+        const auto status = euler_detail::average_roe_state(dimension, gas.left, gas.right, gas.normal, face.gamma, average);
+        if (status != EulerStatus::Success) return status;
         const unsigned count = dimension + 2;
         double jump[5] = {}, strength[5] = {};
         for (unsigned k = 0; k < count; ++k) {

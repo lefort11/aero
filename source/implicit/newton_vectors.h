@@ -32,8 +32,8 @@ struct NewtonUpdate {
     NodeSteps local_steps;
     // Собираем баланс узла и сразу определяем наибольшую по модулю компоненту.
     // spatial[k] содержит сумму исходящих потоков через все грани контрольного объёма.
-    template<unsigned width>
     AERO_HOST_DEVICE double residual_norm(MeshIndex row) const {
+        const unsigned width = grid.components();
         if (operation == MassNorm) return ::fabs(rhs[row*width]);
         const MeshIndex node = owned ? owned[row] : row;
         if (operation == SavedInitialRhs) {
@@ -46,8 +46,8 @@ struct NewtonUpdate {
             }
             return largest;
         }
-        double spatial[width] = {};
-        const bool valid = residual_detail::assemble_node_residual<width>(grid, node, flux, spatial);
+        double spatial[5] = {};
+        const bool valid = residual_detail::assemble_node_residual(grid, node, flux, spatial);
         double largest = 0.;
         for (unsigned k = 0; k < width; ++k) {
             double value;
@@ -145,7 +145,7 @@ struct NewtonUpdate {
 // Отрицательную невязку нужно и сохранить для решателя, и проверить по норме.
 // Один исполнитель обрабатывает узел целиком. Норма по процессу получается
 // при том же обходе, без повторного чтения всего вектора из памяти карты.
-template<unsigned width, class Execution>
+template<class Execution>
 double form_residual_and_norm(const Execution& exec, MeshIndex rows, NewtonUpdate update) {
     if (!rows) return 0.;
     using Range = Kokkos::RangePolicy<Execution,Kokkos::IndexType<MeshIndex>>;
@@ -153,21 +153,10 @@ double form_residual_and_norm(const Execution& exec, MeshIndex rows, NewtonUpdat
                                   Kokkos::Experimental::WorkItemProperty::HintLightWeight);
     double norm = 0.;
     Kokkos::parallel_reduce("Aero: Newton residual and norm",range,KOKKOS_LAMBDA(MeshIndex row,double& largest) {
-        const double node_norm = update.residual_norm<width>(row);
+        const double node_norm = update.residual_norm(row);
         if (node_norm > largest) largest = node_norm;
     },Kokkos::Max<double>(norm));
     return norm;
-}
-
-// На одной сетке все строки имеют одну ширину. Выбираем её до запуска,
-// чтобы исполнитель складывал компоненты без проверки размерности на каждой грани.
-template<class Execution>
-double form_residual_and_norm(const Execution& exec, MeshIndex rows, NewtonUpdate update) {
-    switch (update.grid.dim) {
-    case 1: return form_residual_and_norm<3>(exec, rows, update);
-    case 2: return form_residual_and_norm<4>(exec, rows, update);
-    default: return form_residual_and_norm<5>(exec, rows, update);
-    }
 }
 
 }

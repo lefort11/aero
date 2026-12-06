@@ -30,7 +30,7 @@ struct StepOperations {
     std::function<bool(std::uint64_t,bool&)> control; // Возвращает STOP, второй аргумент сообщает об изменении режима для прогноза.
     std::function<void(bool startup_finished)> accepted; // Выбирает CFL следующего шага до записи recovery.
     // Даёт текущее состояние в памяти CPU для вывода полей и контрольной точки.
-    std::function<const std::vector<double>&()> output_state;
+    std::function<const std::vector<double>&(bool surface_only)> output_state;
     // Сравнивает принятое поле с эталоном на отчётном шаге.
     std::function<void(const TimeStep&, const std::vector<double>&)> exact_error;
     // Выгружает предыдущий принятый слой только при записи контрольной точки BDF2.

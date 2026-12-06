@@ -881,9 +881,9 @@ void integrate_partition(const RunSettings& run, const Processes& world, unsigne
         return true;
     };
     if (run.stabilization.active()) operations.accepted = [&](bool startup_finished) { stepper.accepted(startup_finished); };
-    operations.output_state = [&]() -> const std::vector<double>& {
+    operations.output_state = [&](bool surface_only) -> const std::vector<double>& {
         if (run.use_cuda) {
-            world.local([&] { op.download(fields.current); });
+            world.local([&] { op.download(fields.current,surface_only); });
         }
         return fields.current;
     };
@@ -914,7 +914,11 @@ void integrate_partition(const RunSettings& run, const Processes& world, unsigne
             pressure_rate = op.output_pressure_rate(snapshot);
             data.pressure_rate = pressure_rate.data();
         }
-        if (sample_time) world.local([&]{op.copy_samples(samples);data.moments=samples.data();});
+        if (sample_time) for (unsigned c=diagnostic::DensityPrime;c<=diagnostic::EnergyPrime;++c) {
+            if (!output.schedule.column_due(c,step.number,step.end,final_field)) continue;
+            world.local([&]{op.copy_samples(samples);data.moments=samples.data();});
+            break;
+        }
         const bool write_rotation=output.schedule.column_due(diagnostic::Vorticity,step.number,step.end,final_field);
         const bool write_schlieren=output.schedule.column_due(diagnostic::Schlieren,step.number,step.end,final_field);
         std::vector<double> schlieren;
@@ -924,8 +928,10 @@ void integrate_partition(const RunSettings& run, const Processes& world, unsigne
             data.schlieren=schlieren.data();
         }
 #ifdef AERO_HAS_TURBULENCE
-        if (write_sa && dimension==3 && run.turbulence.uses_sigma()) stepper.prepare_state_fluxes(run.first_order_start(step.end, step.number),timing);
-        if(write_sa) world.local([&]{scalars=op.sa_output(snapshot);data.sa=scalars.data();});
+        const bool sa_due=write_sa && (output.schedule.column_due(diagnostic::WorkingNu,step.number,step.end,final_field) ||
+                                      output.schedule.column_due(diagnostic::EddyNu,step.number,step.end,final_field));
+        if (sa_due && dimension==3 && run.turbulence.uses_sigma()) stepper.prepare_state_fluxes(run.first_order_start(step.end, step.number),timing);
+        if(sa_due) world.local([&]{scalars=op.sa_output(snapshot);data.sa=scalars.data();});
 #endif
         output.write(step.number, step.end, snapshot, final_field,data);
     };
@@ -986,6 +992,7 @@ int run_partition(RunSettings run, const ReconstructionOptions& reconstruction, 
     // Контрольная точка и общий файл полей используют одну таблицу исходных номеров.
     const auto hash = archive ? part.mesh_sha256 : FieldSnapshot::mesh_fingerprint(part.mesh);
     Recovery recovery(run, world, part.global_counts[0], mesh.dimension, hash, file_layout.rows);
+    recovery.average_rows = &file_layout.average_rows;
     world.local([&] {
         stepper.prepare_control_file();
         if (!single) {
@@ -1056,7 +1063,11 @@ int run_partition(RunSettings run, const ReconstructionOptions& reconstruction, 
             error.reset(new ExactError(run, world, part, geometry.periodic_partition(), file_layout.selection,
                                        periodic ? seam.volumes.data() : cv.volumes, base));
         output.reset(
-            new PartitionOutput(run, part, file_layout, world, base, seam.node_dof, op->state_nodes(),geometry.boundaries.patches));
+            new PartitionOutput(run, part, file_layout, world, base, seam.node_dof, op->state_nodes(),geometry.boundaries.patches,recovery.averages));
+        if (run.directories.recover) output->resume_histories(run.directories.output,recovery.step,recovery.time);
+#ifdef AERO_WITH_KOKKOS_GPU
+        if (run.use_cuda) op->prepare_surface_readback(output->surface_slots());
+#endif
     });
 #ifdef AERO_HAS_TURBULENCE
     if (!single && run.turbulence.enabled) op->halo(fields.current,nullptr);

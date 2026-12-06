@@ -1,6 +1,7 @@
 #ifndef AERO_IO_SETTINGS_H
 #define AERO_IO_SETTINGS_H
 #include "output_settings.h"
+#include "freestream.h"
 #include "../timestep/local_step_mode.h"
 #include "../parallel/modules.h"
 #ifdef AERO_HAS_VISCOSITY
@@ -94,7 +95,9 @@ struct RunSettings {
         return reconstruction != "first_order" && (time < t_fo || accepted_steps < steps_fo);
     }
     double final_time;                    // Физическое время окончания расчёта.
-    double mach = 0.; // Число Маха набегающего потока при единичном масштабе скорости.
+    double mach = 0.; // Опорное число Маха для нормировки расчёта.
+    double mach_inf = 0.; // Физическое число Маха внешнего газа, по умолчанию равно mach.
+    AmbientGas ambient{1.,0.}; // По умолчанию rho_inf = 1. Отсутствующее давление восстанавливается по mach.
     double reference_phi = 0., reference_theta = 0.; // Направление reference_state из gas.txt, в градусах.
     double gamma;                         // Отношение теплоёмкостей идеального газа.
     // Границы допустимого отношения реконструированной величины к узловой.

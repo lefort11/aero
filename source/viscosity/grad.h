@@ -155,8 +155,7 @@ AERO_HOST_DEVICE inline Difference difference(unsigned dim, const GasState& from
 }
 // Умножаем готовую геометрическую матрицу на разности скоростей. Тем же кодом
 // якобиан обрабатывает производные этих разностей по консервативным переменным.
-template<unsigned dim>
-AERO_HOST_DEVICE inline void add_gradient(const PairMetric& pair, bool reverse,
+AERO_HOST_DEVICE inline void add_gradient(unsigned dim, const PairMetric& pair, bool reverse,
                                            const Difference& change, Gradient& sum) {
     sum.heat += pair.heat * change.thermal;
     for (unsigned m = 0; m < dim; ++m) {
@@ -182,8 +181,8 @@ struct GradientStencil {
     // Оператор AES использует все остальные вершины элемента, включая
     // диагонально противоположные. Сначала суммируем геометрические вклады, затем
     // один раз умножаем на средние mu и mu*u, общие для этих пар.
-    template<unsigned d, class GasState>
-    AERO_HOST_DEVICE Gradient vertex_gradient(const CellView& cell, unsigned i, const GasState* gas) const {
+    template<class GasState>
+    AERO_HOST_DEVICE Gradient vertex_gradient(unsigned d, const CellView& cell, unsigned i, const GasState* gas) const {
         Gradient gradient{};
         const auto& here = gas[cell.node[i]];
         // Пары записаны верхним треугольником. До диагонали берём столбец i
@@ -191,19 +190,19 @@ struct GradientStencil {
         auto index = cell.first_pair;
         if (i != 0) index += i-1;
         for (unsigned j = 0; j < i; ++j) {
-            add_gradient<d>(pairs[index], true, difference(d, here, gas[cell.node[j]]), gradient);
+            add_gradient(d, pairs[index], true, difference(d, here, gas[cell.node[j]]), gradient);
             index += cell.count-2-j;
         }
         index = cell.first_pair + i*(2*cell.count-i-1)/2;
         for (unsigned j = i+1; j < cell.count; ++j, ++index)
-            add_gradient<d>(pairs[index], false, difference(d, here, gas[cell.node[j]]), gradient);
+            add_gradient(d, pairs[index], false, difference(d, here, gas[cell.node[j]]), gradient);
         return gradient;
     }
     // Вычисляет градиенты величин по геометрическим коэффициентам элемента.
-    template<unsigned d, class GasState>
-    AERO_HOST_DEVICE void cell_gradients(const CellView& cell, const GasState* gas, Gradient* output) const {
+    template<class GasState>
+    AERO_HOST_DEVICE void cell_gradients(unsigned d, const CellView& cell, const GasState* gas, Gradient* output) const {
         for (unsigned i = 0; i < cell.count; ++i)
-            output[cell.first_vertex+i] = vertex_gradient<d>(cell, i, gas);
+            output[cell.first_vertex+i] = vertex_gradient(d, cell, i, gas);
     }
 };
 

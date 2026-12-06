@@ -15,10 +15,10 @@ void residual_detail::gpu_prepare_face_normals(const Geometry& g) {
 }
 
 // Считает один поток на площадку. Пакет может содержать как внутренние рёбра, так и граничные площадки.
-void residual_detail::gpu_face_fluxes(const FaceBatch& batch, Index* bad, void* stream, const FaceBatch* device_faces) {
+void residual_detail::gpu_face_fluxes(const FaceBatch& batch, Index* bad, void* stream) {
     if (!batch.count)
         return;
-    device_work::check(device_work::aero_device_faces(batch, bad, stream, device_faces));
+    device_work::check(device_work::aero_device_faces(batch, bad, stream));
 }
 // Запускает вычисление потоков и их сборку в узловую невязку.
 void launch_residual(Geometry g, const double* u, const double* u0, EulerFluxResult* flux, double* r,

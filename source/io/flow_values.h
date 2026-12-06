@@ -78,6 +78,11 @@ struct FieldRows {
 
     // Вычисляет выбранные выходные величины узла и передаёт их функции записи.
     template<class Store> void visit(std::size_t slot, std::uint64_t id, const Store& store) const {
+        if (diagnostics.averaged) {
+            for (std::size_t k = 0; k < columns.size(); ++k)
+                store(k, diagnostics.averaged[slot * columns.size() + k] / diagnostics.average_count);
+            return;
+        }
         const auto* u = state + slot * (dimension + 2);
         const auto gas = output_values(dimension, u, gamma, id, background);
         for (std::size_t k = 0; k < columns.size(); ++k)

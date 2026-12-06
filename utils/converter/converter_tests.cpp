@@ -422,6 +422,23 @@ void cgns_shared(const std::string& path) {
 #endif
 // Импорт текстовых и двоичных сеток another с разными типами ячеек.
 void register_another_meshes() {
+    add("another surface cells from boundary topology", [] {
+        for (bool hybrid : {false, true}) {
+            AnotherFixture f;
+            f.put("mesh.txt", std::string("NumCoords 3\nNn 6\nNt 0\nNFaceBC 2\nMeshFormat 0\n") +
+                                  (hybrid ? "MeshType HYBRID\n" : ""));
+            f.put("coordinate.msh", "0 0 1\n1 0 2\n1 1 3\n0 1 2\n2 0 4\n2 1 5\n");
+            f.put("bctopo.msh", hybrid ? "4 0 1 2 3 12\n4 1 4 5 2 13\n" :
+                                         "0 1 2 3 12\n1 4 5 2 13\n");
+            Mesh m = read_another(f.path);
+            require(m.view().dimension == 2 && m.view().cell_count == 2 &&
+                        m.view().face_count == 7 && m.view().boundary_face_count == 6, "Surface topology");
+            require(m.data().face_nodes.indices == std::vector<MeshIndex>({0,1,1,2,2,3,3,0,1,4,4,5,5,2}),
+                    "Boundary vertices in contour order");
+            require(m.data().z == std::vector<double>({1, 2, 3, 2, 4, 5}), "Surface Z coordinates");
+            roundtrip(m);
+        }
+    });
     add("another 2D triangles and tensor quadrilateral", [] {
         for (bool triangles : {true, false}) {
             AnotherFixture f;

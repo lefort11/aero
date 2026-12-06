@@ -26,6 +26,11 @@ enum class CoupledStart {
     Solve,   // Вычислить исходную невязку с решённым уравнением SA на старом газе.
     Restore  // Восстановить старую вязкость и заново согласовать оба уравнения.
 };
+// Итог одного вызова переноса при фиксированном газе.
+struct TransportResult {
+    double residual;       // Дефект SA; при передаче в общий Ньютон он нормирован по допуску слоя.
+    unsigned corrections;  // Выполненные поправки Ньютона после проверки предиктора.
+};
 #ifdef AERO_HAS_MULTIGRID
 // Исходная невязка и принятый масштаб пробной стационарной коррекции.
 struct SteadyCorrection {
@@ -84,7 +89,7 @@ public:
                          const std::function<bool()>& confirm_prediction = {}, const PhaseTiming& timing = {},
                          bool allow_extrapolation = true, double auto_pseudo_dt = 0.,
                          const std::function<void(CoupledStart)>& coupled_start = {},
-                         const std::function<double()>& advance_transport = {});
+                         const std::function<TransportResult()>& advance_transport = {});
     // Необязательный обработчик пробного поля пересчитывает те же потоки.
     // false означает физически недопустимую пробу, которую надо откатить.
     // Даёт скалярному блоку уже подготовленную связность этой же сетки.

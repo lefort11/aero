@@ -121,7 +121,7 @@ void templates_case() {
     const char* args[] = {"aero", "--input=templates", "--output=./results", "main:mesh=../qa/cases/momentum_2d/grid.mesh"};
     const auto run = read_run_settings(parse_run_arguments(4, args));
     require(run.output_zones.size() == 2 && run.output_zones[0].every_steps == 100 &&
-                run.output_zones[1].every_time == 0.05 && run.output_zones[1].multi,
+                run.output_zones[1].every_time == 0.05 && run.output_zones[1].numbered(),
             "template output zones");
     require(!run.use_cuda && run.devices.empty() && run.reconstruction == "ebr3" &&
                 run.euler_solver == "roe" && run.time_scheme == "ssprk3" && run.cfl == 0.5 &&
@@ -165,10 +165,33 @@ void output_zones(const CaseFiles& files) {
         "[history]\nfile=p.fields\nevery_time=0.1\nmulti=1\nvariables=p\nformat=lzma\n";
     const auto path = files.dir + "/output.txt";
     require(read_output_zones(path).empty(), "absent output.txt");
+    // Написание пути к поверхности не меняет режим по умолчанию или имя файла.
+    const std::string panel = "[panel]\nfile=panel.fields\nevery_steps=1\nvariables=p\n";
+    for (const std::string geometry : {"surface=wall.mesh\n", "submesh=cut.submesh\n"}) {
+        for (const std::string mode : {"", "multi=0", "multi=1", "multi=2"}) {
+            files.write("output.txt", panel + geometry + mode);
+            const auto zone = read_output_zones(path).at(0);
+            require(zone.numbered() == (mode == "multi=1") && zone.appends_history() == (mode == "multi=2"),
+                    "surface file mode: " + geometry + mode);
+            require(output_filename(zone, 7) == (zone.numbered() ? "panel_000007.fields" : "panel.fields"),
+                    "surface file name: " + geometry + mode);
+        }
+    }
+    const std::string history_zone = panel + "surface=wall.mesh\nmulti=2\n";
+    // Проверяем конфликты пути истории с обычным снимком и с одним из имён серии.
+    const std::string same_path = "[other]\nfile=panel.fields\nevery_steps=1\nvariables=p\n";
+    const std::string numbered_path = "[other]\nfile=p_000003.fields\nsurface=wall.mesh\nmulti=2\nevery_steps=1\nvariables=p\n";
     for (const auto& invalid : std::vector<std::string>{
-             latest + "every_time=.1", latest + "every_steps=3", latest + "multi=2", latest + latest,
+             panel + "multi=2", panel + "surface=wall.mesh\nmulti=3",
+             history_zone + "format=text", history_zone + "format=lzma", history_zone + "visualization=vtk",
+             history_zone + same_path, same_path + history_zone, series + numbered_path, numbered_path + series,
+             latest + "zone=avg", latest + "zone=bad", latest + "int=1", latest + "every_steps=3", latest + "multi=2", latest + latest,
              latest + "visualization=", latest + "visualization=vtk, vtk", latest + "visualization=unknown",
              latest + "visualization=vtk,",
+             latest + "tmin=-1", latest + "tmin=2\ntmax=1", latest + "tmax=nan",
+             latest + "location=cell", latest + "surface=wall.mesh\nlocation=face",
+             latest + "surface=wall.mesh\nsubmesh=cut.submesh", latest + "append=1",
+             series + "surface=slice.mesh\nappend=1",
              series + "visualization=vtk\n[alias]\nfile=p_000003.vtk\nevery_steps=1\nvariables=E",
              latest + "oops=0", "file=f", "[s]\nvariables=p\nevery_steps=1",
              "[s]\nfile=x\nevery_steps=0\nvariables=p", "[s]\nfile=x\nevery_time=nan\nvariables=p",
@@ -181,7 +204,7 @@ void output_zones(const CaseFiles& files) {
         files.write("output.txt", invalid);
         rejects([&] { read_output_zones(path); }, "output.txt");
     }
-    files.write("output.txt", latest + "visualization=tecplot, vtk\n" + series);
+    files.write("output.txt", latest + "visualization=tecplot, vtk\n" + series + "every_steps=2\n");
     const auto zones = files.load().output_zones;
     require(output_filename(zones[1], 1000000) == "p_1000000.fields", "wide step number");
     const auto mesh = Mesh::read("qa/cases/momentum_2d/grid.mesh");
@@ -241,7 +264,7 @@ void output_zones(const CaseFiles& files) {
     clock.every_steps = 0;
     clock.every_time = 0.3;
     auto fast = zones.back();
-    fast.multi = false;
+    fast.multi = OutputFileMode::Replace;
     fast.file = "p_000001.fields";
     ScheduledOutput clocks({clock, fast}, files.dir, mesh, 1.4, map);
     require(clocks.limit_dt(0, 0.7) == 0.1, "nearest of two time clocks");
@@ -437,6 +460,7 @@ void main_and_cuda(const CaseFiles& files) {
     directories.input = files.dir;
     const auto bdf = read_run_settings(directories);
     require(bdf.implicit_settings.linear_max_iterations == 200, "default BiCGSTAB limit");
+    require(bdf.implicit_settings.sa_max_corrections == 1, "SA correction limit in the template");
     files.write("implicit.txt", content.str() + "\nsolver_max_iter=17\n");
     require(read_run_settings(directories).implicit_settings.linear_max_iterations == 17, "custom BiCGSTAB limit");
     require(!bdf.implicit_settings.simplified_jacobian, "full LF derivative is the default");
@@ -457,9 +481,12 @@ void main_and_cuda(const CaseFiles& files) {
             bdf.implicit_settings.max_iterations == 9 && bdf.implicit_settings.linear_relative == 1e-8,
             "BDF1 settings and overrides");
     directories.overrides["main"]["time_scheme"]="BDF2";
+    directories.overrides["implicit"]["sa_max_corrections"] = "3";
     directories.overrides["implicit"]["jacobian_flux"]="Roe";
     directories.overrides["implicit"]["preconditioner"]="CSGS";
     const auto second=read_run_settings(directories).implicit_settings;
+    require(second.sa_max_corrections == 3 && second.max_iterations == 9, "independent SA and outer Newton limits");
+    directories.overrides["implicit"].erase("sa_max_corrections");
     require(second.second_order && second.roe && second.csgs && second.simplified_jacobian,"BDF2 controls");
     directories.overrides["implicit"]["steady_multigrid"] = "on";
     rejects([&] { read_run_settings(directories); }, "requires time_scheme=steady");
@@ -474,7 +501,9 @@ void main_and_cuda(const CaseFiles& files) {
     require(read_run_settings(directories).local_time_step_max_ratio == 0., "template disables the global step limit");
     files.write("implicit.txt", "# Use defaults for local step limits.\nsolver=BiCGSTAB\njacobian_flux=LF\npreconditioner=BJ\nsolver_tol=1e-8\nnewton_tol=1e-6\nnewton_max_iter=20\n");
     require(read_run_settings(directories).local_time_step_max_ratio == 0., "omitted global step limit");
-    const auto step_defaults = read_run_settings(directories).adaptive_step;
+    const auto steady_defaults = read_run_settings(directories);
+    require(steady_defaults.implicit_settings.sa_max_corrections == 1, "SA correction limit for old input files");
+    const auto& step_defaults = steady_defaults.adaptive_step;
     require(step_defaults.density==.01 && step_defaults.pressure==.01 && step_defaults.velocity==.01 &&
             step_defaults.sa==.05 && step_defaults.min_factor==.5 && step_defaults.max_factor==1.25, "omitted auto step targets");
     files.write("implicit.txt", content.str());
@@ -556,6 +585,7 @@ void main_and_cuda(const CaseFiles& files) {
          {"local_time_step_min_factor","1.1"}, {"local_time_step_max_factor","0.9"},
          {"local_time_step_neighbor_ratio","0.75"}, {"local_time_step_neighbor_ratio","inf"}, {"steady_criterion","unknown"}, {"steady_tol","1"}, {"steady_max_steps","0"},
          {"predictor_history_order","7"}, {"newton_without_predictor","maybe"}, {"solver_damp_correction","maybe"}, {"jacobian_update_every","-2"}, {"simplified_newton","maybe"}, {"simplified_jacobian","maybe"}, {"compact_jacobian","maybe"}, {"solver","gmres"}, {"jacobian_flux","unknown"}, {"preconditioner","unknown"},
+         {"sa_max_corrections","0"}, {"sa_max_corrections","-1"}, {"sa_max_corrections","1.5"},
          {"solver_max_iter","0"}, {"solver_max_iter","2.5"}, {"solver_max_iter","-1"}, {"solver_tol","0"}, {"newton_tol","1"}, {"newton_max_iter","0"}, {"newton_max_iter","2.5"}}) {
         directories.overrides["implicit"][bad.first] = bad.second;
         rejects([&] { read_run_settings(directories); }, bad.first);
@@ -675,6 +705,47 @@ void boundaries(const CaseFiles& files) {
     }
 }
 
+// Пропускаем параметры через оба штатных читателя. Проверяем состояние, которое получат ядра потоков.
+void ambient_boundaries() {
+    CaseFiles files;
+    files.write("main.txt","mesh=grid.mesh\nreconstruction=first_order\nreconstruction_variables=characteristic\n"
+                           "time_scheme=euler\neuler_solver=lf\ncfl=1\nbackend=cpu\nfinal_time=1\n");
+    MeshData mesh;
+    mesh.dimension=2;
+    mesh.patch_names={"outer"};
+    const std::string rules="[outer]\nbc_type free\nsuperin reference_state\ninflow reference_state\noutflow reference_state\n";
+    const auto check=[&](const std::string& gas,const std::string& patch,double rho,double p,double ux,double uy) {
+        files.write("gas.txt","gamma=1.4\nphi=90\n"+gas);
+        files.write("bc.txt",rules+patch);
+        const auto run=files.load();
+        const BoundaryTemperature base{{run.gamma,run.mach,run.reference_phi,run.reference_theta},0.,0.,{}};
+        const auto bc=read_case_boundaries(run.boundary_path,mesh,false,nullptr,base,run.ambient,run.mach_inf);
+        const auto& q=bc.patches.free_rules.at(0).reference.primitive;
+        require(std::abs(q[0]-rho)<1.e-13 && std::abs(q[1]-p)<1.e-13 &&
+                std::abs(q[2]-ux)<1.e-13 && std::abs(q[3]-uy)<1.e-13,
+                "automatic reference_state: "+gas+" "+patch);
+    };
+    const std::string ambient="rho_inf=1.4\np_inf=4\n"; // c_inf = 2.
+    check(ambient+"mach=.8\nmach_inf=0.0\n","",1.4,4.,0.,0.);
+    check(ambient+"mach=.8\n","",1.4,4.,0.,1.6);
+    check(ambient+"mach=.8\nmach_inf=.25\n","",1.4,4.,0.,.5);
+    check(ambient,"",1.4,4.,0.,0.);
+    check("p_inf=3\nmach=.8\nmach_inf=0\n","",1.,3.,0.,0.);
+    check("p_inf=3\nmach=.8\n","",1.,3.,0.,.8*std::sqrt(1.4*3.));
+    check("p_inf=3\n","",1.,3.,0.,0.);
+    check(ambient+"mach_inf=.25\n","",1.4,4.,0.,.5);
+    check("mach=.5\n","",1.,1./.35,0.,1.);
+    check("mach=.5\nmach_inf=0\n","",1.,1./.35,0.,0.);
+    check("rho_inf=2.8\nmach=.5\nmach_inf=0\n","",2.8,8.,0.,0.);
+    check("rho_inf=2.8\nmach=.5\nmach_inf=.25\n","",2.8,8.,0.,.5);
+    check("rho_inf=2.8\nmach=.5\n","",2.8,8.,0.,1.);
+    check(ambient+"mach=.8\nmach_inf=0\n","reference_state rho=3 p=5 ux=2 uy=1",3.,5.,2.,1.);
+    files.write("gas.txt","gamma=1.4\nmach_inf=-0.1\n");
+    rejects([&] { files.load(); },"gas.txt");
+    files.write("gas.txt","gamma=1.4\nrho_inf=2.8\nmach_inf=.5\n");
+    rejects([&] { files.load(); },"p_inf or mach > 0");
+}
+
 // Проверяем начальные поля из снимка вместе с привязкой к сетке.
 void initial_snapshot(const CaseFiles& files) {
     files.write("main.txt", "mesh=../../qa/cases/pulse_1d/grid.mesh\nreconstruction=first_order\n"
@@ -720,6 +791,7 @@ int main() {
         require(omp_get_max_threads() == original_threads, "restore OpenMP runtime default");
 #endif
         boundaries(files);
+        ambient_boundaries();
         initial_snapshot(files);
         output_zones(files);
         std::cout

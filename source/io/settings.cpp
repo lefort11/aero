@@ -94,6 +94,18 @@ public:
         return count;
     }
 
+    // Читает обязательный предел числа шагов или поправок из текущего файла.
+    unsigned positive_count(const std::string& key) {
+        const unsigned value = count<unsigned>(key);
+        if (!value) throw std::invalid_argument(path_ + ": " + key + " must be positive");
+        return value;
+    }
+
+    // Для старых файлов без ключа сохраняет предел, заданный в настройках решателя.
+    unsigned optional_positive_count(const std::string& key, unsigned fallback) {
+        return contains(key) ? positive_count(key) : fallback;
+    }
+
     // Сообщает о неиспользованных ключах как об ошибках или предупреждениях.
     void finish(std::vector<std::string>* warnings) const {
         for (const auto& item : entries_) {
@@ -427,19 +439,12 @@ RunSettings read_run_settings(const RunDirectories& directories) {
             run.steady_absolute = choice(lowercase(settings.take("steady_criterion")), {"relative", "absolute"}) == "absolute";
         if (settings.contains("steady_tol"))
             run.steady_tol = run.steady_absolute ? number(settings.take("steady_tol"), false) : relative("steady_tol");
-        if (settings.contains("steady_max_steps")) {
-            run.steady_max_steps = settings.count<unsigned>("steady_max_steps");
-            if (!run.steady_max_steps) throw std::invalid_argument("implicit.txt: steady_max_steps must be positive");
-        }
+        run.steady_max_steps = settings.optional_positive_count("steady_max_steps", run.steady_max_steps);
         controls.linear_relative = relative("solver_tol");
-        if (settings.contains("solver_max_iter")) {
-            controls.linear_max_iterations = settings.count<unsigned>("solver_max_iter");
-            if (!controls.linear_max_iterations)
-                throw std::invalid_argument("implicit.txt: solver_max_iter must be positive");
-        }
+        controls.linear_max_iterations = settings.optional_positive_count("solver_max_iter", controls.linear_max_iterations);
         controls.newton_relative = relative("newton_tol");
-        controls.max_iterations = settings.count<unsigned>("newton_max_iter");
-        if (!controls.max_iterations) throw std::invalid_argument("implicit.txt: newton_max_iter must be positive");
+        controls.max_iterations = settings.positive_count("newton_max_iter");
+        controls.sa_max_corrections = settings.optional_positive_count("sa_max_corrections", controls.sa_max_corrections);
         settings.finish(&run.input_warnings);
     }
     if (main.contains("entropy_fix")) {
@@ -559,7 +564,13 @@ RunSettings read_run_settings(const RunDirectories& directories) {
     run.gamma = number(gamma, false);
     if (run.gamma <= 1)
         throw std::invalid_argument(gamma.where + ": expected gamma > 1");
-    if (gas.contains("mach")) run.mach = number(gas.take("mach"), false);
+    if (gas.contains("mach")) run.mach = number(gas.take("mach"), true);
+    run.mach_inf = gas.contains("mach_inf") ? number(gas.take("mach_inf"), true) : run.mach;
+    if (gas.contains("rho_inf") || gas.contains("p_inf")) {
+        if (gas.contains("rho_inf")) run.ambient.rho = number(gas.take("rho_inf"), false);
+        if (gas.contains("p_inf")) run.ambient.p = number(gas.take("p_inf"), false);
+        run.ambient = FreestreamGas{run.gamma,run.mach,0.,0.}.ambient(run.ambient);
+    }
     if (gas.contains("phi")) run.reference_phi = finite_number(gas.take("phi"));
     if (gas.contains("theta")) run.reference_theta = finite_number(gas.take("theta"));
 #ifdef AERO_HAS_VISCOSITY

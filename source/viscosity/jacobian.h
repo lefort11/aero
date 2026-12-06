@@ -92,20 +92,17 @@ struct Jacobian {
     AERO_HOST_DEVICE void prepare_cell(MeshIndex index) const {
         aes.average_material(index);
         const auto& cell = aes.cells[index];
-        if (aes.dim == 3) aes.stencil.cell_gradients<3>(cell, aes.gas, gradients);
-        else if (aes.dim == 2) aes.stencil.cell_gradients<2>(cell, aes.gas, gradients);
-        else aes.stencil.cell_gradients<1>(cell, aes.gas, gradients);
+        aes.stencil.cell_gradients(aes.dim, cell, aes.gas, gradients);
     }
     // Формирует адреса матричных блоков для производных одного элемента.
     AERO_HOST_DEVICE ColumnGraph column_graph() const { return {row_offsets,column_nodes}; }
     // Обходим столбец: изменение одной компоненты U в одном узле. Потоки CPU
     // и GPU пишут в разные столбцы даже при совпадении строк, атомарные операции не нужны.
-    template<unsigned dim>
     AERO_HOST_DEVICE void add_column(const GradientSlice& slice, unsigned variable,
                                      MeshIndex first_vertex,CoordinatePairTile coordinate_pairs = {}) const {
         if (slice.first == slice.end) return;
         const MeshIndex node = slice.node;
-        const unsigned width = dim+2;
+        const unsigned dim = aes.dim, width = dim+2;
         GasDerivative derivative(dim,aes.law,aes.gas[node],variable);
 #ifdef AERO_HAS_TURBULENCE
         if (aes.eddy_nu) {
@@ -153,12 +150,12 @@ struct Jacobian {
                 if (aes.affine) {
                     // Компактная таблица сразу выдаёт блок в направлении i -> j.
                     const auto pair=aes.affine[element].metric(i,j,aes.stencil.heat(cell,i,j));
-                    add_gradient<dim>(pair,false,derivative.primitive,direct);
-                } else if (dim==3 && aes.tetra.cells) {
+                    add_gradient(dim, pair,false,derivative.primitive,direct);
+                } else if (aes.tetra.cells) {
                     const PairMetric pair{coordinate_pairs.get(aes.tetra,element,i,j),aes.stencil.heat(cell,i,j)};
-                    add_gradient<dim>(pair,i>j,derivative.primitive,direct);
+                    add_gradient(dim, pair,i>j,derivative.primitive,direct);
                 } else {
-                    add_gradient<dim>(aes.stencil.metric(cell,i,j),i>j,derivative.primitive,direct);
+                    add_gradient(dim, aes.stencil.metric(cell,i,j),i>j,derivative.primitive,direct);
                 }
                 double field[5]{}, coefficient[5]{};
                 aes.material[element].add_flux(dim,direct,field);
@@ -182,9 +179,7 @@ struct Jacobian {
         // Весь столбец сразу. На одной карте список смежных элементов уже есть в AES.
         const IndexArray<MeshIndex> starts = column_nodes ? aes.offsets : IndexArray<MeshIndex>(offsets);
         const GradientSlice slice{node,starts[node],starts[node+1]};
-        if (aes.dim == 3) add_column<3>(slice,variable,0);
-        else if (aes.dim == 2) add_column<2>(slice,variable,0);
-        else add_column<1>(slice,variable,0);
+        add_column(slice,variable,0);
     }
 };
 

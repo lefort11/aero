@@ -86,16 +86,15 @@ inline EulerState* validation_cache(const residual_detail::Geometry& geometry, b
     return whole_mesh && geometry.packed.state_nodes == owned ? geometry.packed.gas : nullptr;
 }
 // Обновляет один собственный узел прямо в массиве состояния. k — его номер среди узлов процесса.
-template <unsigned fixed_width = 0>
 AERO_HOST_DEVICE inline bool update_node(const residual_detail::Geometry& geometry,
                                          const EulerFluxResult* flux, const double* volumes,
                                          const MeshIndex* owned, double* state, double* original, Index k,
                                          explicit_detail::Stage stage, double dt, bool save_original) {
     const Index node = owned ? owned[k] : k;
-    const unsigned width = fixed_width ? fixed_width : geometry.components();
+    const unsigned width = geometry.components();
     double residual[5];
     // Сначала собираем всю строку выходящих потоков из готового буфера стадии.
-    if (!residual_detail::assemble_node_residual<fixed_width>(geometry, node, flux, residual))
+    if (!residual_detail::assemble_node_residual(geometry, node, flux, residual))
         return false;
 
     for (unsigned c = 0; c < width; ++c) {
@@ -125,7 +124,7 @@ AERO_HOST_DEVICE inline bool update_node(const residual_detail::Geometry& geomet
 }
 
 // При совмещении с подготовкой материала GPU обрабатывает всю сетку в прямой нумерации.
-template<unsigned width, bool fused_sa = false>
+template<bool fused_sa = false>
 KOKKOS_FORCEINLINE_FUNCTION bool advance_owned_node(const residual_detail::Geometry& geometry,
         const EulerFluxResult* flux, const double* volumes, const MeshIndex* owned, double* state,
         double* original, Index k, explicit_detail::Stage stage, double dt, bool save,
@@ -137,7 +136,7 @@ KOKKOS_FORCEINLINE_FUNCTION bool advance_owned_node(const residual_detail::Geome
 #else
     (void)sa;
 #endif
-    if (!update_node<width>(geometry,flux,volumes,owned,state,original,k,stage,dt,save)) return false;
+    if (!update_node(geometry,flux,volumes,owned,state,original,k,stage,dt,save)) return false;
 #ifdef AERO_HAS_VISCOSITY
     if (material) material->prepare_gas(k,state,geometry.packed.gas);
 #else

@@ -14,7 +14,6 @@
     <None Include="..\source\residual\README.txt" />
     <ClInclude Include="..\source\residual\flux_cfl.h" />
     <ClInclude Include="..\source\residual\mp6_cartesian.h" />
-    <ClInclude Include="..\source\residual\packed_weno.h" />
     <ClCompile Include="..\source\residual\residual.cpp" />
     <ClInclude Include="..\source\residual\residual.h" />
     <None Include="..\source\residual\residual.mk" />

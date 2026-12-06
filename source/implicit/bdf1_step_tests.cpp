@@ -1,4 +1,5 @@
 #include "bdf1_step.h"
+#include "local_gas_prediction.h"
 #include "time_prediction.h"
 #include "../residual/residual_detail.h"
 #include "../eulersolver/lax_friedrichs.h"
@@ -63,6 +64,46 @@ static void check_time_prediction() {
                        local_intervals[0]==.5 && local_intervals[1]==1.,"quadratic rate with nodal time intervals");
 }
 
+// Только энергия второго узла превышает порог. Номер этой компоненты и шаг
+// между узлами меняются с размерностью, а третий узел остаётся за границей записи.
+static void check_local_prediction() {
+    using namespace aero;
+    for (unsigned dim = 1; dim <= 3; ++dim) {
+        implicit::NewtonUpdate gas{};
+        gas.grid.dim = dim;
+        const unsigned width = gas.grid.components();
+        std::vector<double> state(3 * width, 0.), rhs(3 * width, 0.);
+        for (unsigned node = 0; node < 3; ++node) {
+            state[node * width] = 1.;
+            state[(node + 1) * width - 1] = 4.;
+        }
+        auto start = state;
+        rhs[2 * width - 1] = 2.;
+        EulerFluxResult flux{};
+        flux.flux[width - 1] = 1.;
+        const residual_detail::Index offsets[] = {0, 0, 1, 1};
+        const residual_detail::OrientedFace face = residual_detail::OrientedFace::outward(0);
+        const double volumes[] = {1., 1., 1.};
+        EulerState cache[3]{};
+        gas.grid.offsets = offsets;
+        gas.grid.incidence = &face;
+        gas.grid.packed.gas = cache;
+        gas.grid.options.gamma = 1.4;
+        gas.volumes = volumes;
+        gas.flux = &flux;
+        gas.dt = .5;
+        gas.state = state.data();
+        gas.start = start.data();
+        gas.rhs = rhs.data();
+        const auto ok = ~residual_detail::Index(0);
+        const implicit::LocalGasPrediction predict{gas, 1., &ok};
+        for (unsigned node = 0; node < 3; ++node) predict(node);
+        start[2 * width - 1] -= .5;
+        aero_test::require(state == start && cache[1].density == 1. && !cache[0].density && !cache[2].density,
+                           "local predictor updates only the selected node at the active energy index");
+    }
+}
+
 // Два периодических объёма разного размера. Давление одинаково, скорость нулевая,
 // а перепад плотности даёт известный поток массы LF на обоих рёбрах.
 void test_bdf1_step(int device) {
@@ -71,6 +112,7 @@ void test_bdf1_step(int device) {
     using namespace residual_detail;
     using aero_test::require;
     check_time_prediction();
+    check_local_prediction();
     const Surface edges[] = {{0,1,0,{1.,0.,0.},1.,true}, {1,0,0,{1.,0.,0.},1.,true}};
     const Index offsets[] = {0,2,4};
     const OrientedFace incidence[] = {OrientedFace::outward(0),OrientedFace::inward(1),

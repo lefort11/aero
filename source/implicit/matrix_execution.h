@@ -49,17 +49,18 @@ void differentiate(const Space& exec, const SpatialBlocks& blocks, const double*
         }, Kokkos::Min<MeshIndex>(*bad));
 }
 // Собирает все компоненты строки на CPU или соседние компоненты параллельно на GPU.
-template<unsigned Width,bool direct=false,class Space>
+template<bool direct,class Space>
 void assemble_matrix_rows(const Space& exec, implicit::SpatialBlocks blocks,
                           const double* volumes, double dt, MeshIndex* bad) {
     // При вычислении производной на месте один исполнитель сразу записывает
     // весь блок: пять компонент не повторяют вычисление потока.
-    constexpr unsigned lanes = direct || std::is_same<Space,Kokkos::DefaultHostExecutionSpace>::value ? 1u : Width;
+    const unsigned width = blocks.grid.components();
+    const unsigned lanes = direct || std::is_same<Space,Kokkos::DefaultHostExecutionSpace>::value ? 1u : width;
     const auto range=Kokkos::Experimental::require(row_loop::Range<Space>(exec,0,blocks.row_count*lanes),
                            Kokkos::Experimental::WorkItemProperty::HintLightWeight);
     Kokkos::parallel_reduce("Aero: assemble Jacobian rows",range,KOKKOS_LAMBDA(Index i, MeshIndex& first) {
         const auto row=i/lanes;
-        if (!blocks.assemble_equations<Width,Width/lanes,direct>(row,static_cast<unsigned>(i%lanes),volumes,dt)) {
+        if (!blocks.assemble_equations<direct>(row,static_cast<unsigned>(i%lanes),width/lanes,volumes,dt)) {
             const auto node=blocks.node(row);
             if (node<first) first=node;
         }
@@ -68,12 +69,8 @@ void assemble_matrix_rows(const Space& exec, implicit::SpatialBlocks blocks,
 // Выбирает размер блока и собирает строки пространственного якобиана.
 template<class Space>
 void assemble(const Space& exec, const SpatialBlocks& matrix, const double* volumes, double dt, MeshIndex* bad) {
-    if (matrix.direct_faces) return assemble_matrix_rows<5,true>(exec,matrix,volumes,dt,bad);
-    switch (matrix.grid.dim) {
-    case 1: return assemble_matrix_rows<3>(exec,matrix,volumes,dt,bad);
-    case 2: return assemble_matrix_rows<4>(exec,matrix,volumes,dt,bad);
-    default: return assemble_matrix_rows<5>(exec,matrix,volumes,dt,bad);
-    }
+    if (matrix.direct_faces) assemble_matrix_rows<true>(exec,matrix,volumes,dt,bad);
+    else assemble_matrix_rows<false>(exec,matrix,volumes,dt,bad);
 }
 // Обновляет временной вклад диагонали и регистрирует отказ узла.
 template<class Space>
@@ -89,21 +86,13 @@ void time_diagonal(const Space& exec, const SpatialBlocks& blocks, const double*
         }, Kokkos::Min<MeshIndex>(*bad));
 }
 // Распределяет компоненты строки между дорожками, сохраняя порядок суммы для каждого уравнения.
-template<unsigned Width,class Space>
-void multiply_matrix_rows(const Space& exec, implicit::SpatialBlocks blocks, const double* x, double* y) {
-    constexpr unsigned lanes = std::is_same<Space,Kokkos::DefaultHostExecutionSpace>::value ? 1u : Width;
-    for_indices(exec,"Aero: spatial Jacobian times vector",blocks.row_count*lanes,KOKKOS_LAMBDA(Index i) {
-        blocks.multiply_equations<Width,Width/lanes>(i/lanes,static_cast<unsigned>(i%lanes),x,y);
-    });
-}
-// Умножает распределённую матрицу на расширенный вектор.
 template<class Space>
-void multiply(const Space& exec, const SpatialBlocks& matrix, const double* x, double* y) {
-    switch (matrix.grid.dim) {
-    case 1: return multiply_matrix_rows<3>(exec,matrix,x,y);
-    case 2: return multiply_matrix_rows<4>(exec,matrix,x,y);
-    default: return multiply_matrix_rows<5>(exec,matrix,x,y);
-    }
+void multiply(const Space& exec, implicit::SpatialBlocks blocks, const double* x, double* y) {
+    const unsigned width = blocks.grid.components();
+    const unsigned lanes = std::is_same<Space,Kokkos::DefaultHostExecutionSpace>::value ? 1u : width;
+    for_indices(exec,"Aero: spatial Jacobian times vector",blocks.row_count*lanes,KOKKOS_LAMBDA(Index i) {
+        blocks.multiply_equations(i/lanes,static_cast<unsigned>(i%lanes),width/lanes,x,y);
+    });
 }
 }
 }

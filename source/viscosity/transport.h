@@ -39,15 +39,6 @@ struct EvaluationPlan {
         rows=phase!=Evaluation::BeforeSaIterations;
         reuse_gradients=phase==Evaluation::AfterSaFixedGas;
     }
-    // Выбирает один фильтр по модели и размерности до запуска ядра. Исполнители
-    // передают свои специализации, в том числе общую для 1D и 2D на CPU.
-    template<class Sigma, class Ddes3, class Ddes2, class Ddes1>
-    static void select_filter(double c_des, unsigned dim, Sigma sigma, Ddes3 three, Ddes2 two, Ddes1 one) {
-        if (c_des == 0.) sigma();
-        else if (dim == 3) three();
-        else if (dim == 2) two();
-        else one();
-    }
     // Порядок фаз общий; исполнители сохраняют свои обходы, плитки и кэширование.
     template<class Grid, class Gas, class Filter, class Sa, class Material, class Rows>
     void execute(const Grid& grid, bool update_gas, const Gas& gas, const Filter& evaluate_filter,
@@ -211,16 +202,15 @@ struct Operator {
         geometry.read(vertex,basis);
     }
     // Вычисляет средний по элементу градиент скорости.
-    template<unsigned fixed_dim,unsigned fixed_count,class Geometry,class Index>
+    template<class Geometry,class Index>
     AERO_HOST_DEVICE double mean_velocity_gradient(const Geometry& geometry,Index nodes,unsigned stride,
                                   unsigned count,turbulence::VelocityGradient& grad) const {
-        const unsigned dimension=fixed_dim ? fixed_dim : dim;
-        const unsigned vertices=fixed_count ? fixed_count : count;
+        const unsigned dimension=dim;
         const bool directional=les.directional();
         const auto& origin=gas[nodes[0]];
         double speed=0.;
         if (directional) for (unsigned i=0;i<dimension;++i) speed=::fmax(speed,::fabs(origin.velocity[i]));
-        for (unsigned k=1;k<vertices;++k) {
+        for (unsigned k=1;k<count;++k) {
             const auto& point=gas[nodes[k*stride]];
             double basis[3];
             read_basis(geometry,k,dimension,basis);
@@ -233,15 +223,15 @@ struct Operator {
         return speed;
     }
     // Вычисляет элементный вклад замыкания LES для последующего узлового осреднения.
-    template<bool ddes,unsigned fixed_dim,bool box=false>
+    template<bool ddes>
     AERO_HOST_DEVICE void sample_les(MeshIndex e) const {
         const auto& cell=cells[e];
         const auto& geometry=filters[filter_indices[e]];
         turbulence::VelocityGradient grad{};
-        const double speed=box ? geometry.rectangular_gradient(box_nodes+e*box_pitch,box_stride,gas,les.directional(),grad)
-                               : mean_velocity_gradient<fixed_dim,0>(geometry,cell.node,1,cell.count,grad);
-        finish_sample<ddes>(e,geometry,box ? 8 : cell.count,fixed_dim ? fixed_dim : dim,grad,speed,
-                            geometry.gradient_sum,geometry.volume*(box ? .125 : cell.inverse_count));
+        const double speed=box_nodes ? geometry.rectangular_gradient(box_nodes+e*box_pitch,box_stride,gas,les.directional(),grad)
+                               : mean_velocity_gradient(geometry,cell.node,1,cell.count,grad);
+        finish_sample<ddes>(e,geometry,cell.count,dim,grad,speed,
+                            geometry.gradient_sum,geometry.volume*cell.inverse_count);
     }
     // Средние производные здесь те же, что использованы для линейной части AES.
     // Возвращаем номер вершины в порядке сетки: порядок суммирования модели сохраняется.
@@ -288,22 +278,21 @@ struct Operator {
         }
     };
     // Вычисляет элементные параметры по компактной геометрии AES.
-    template<bool ddes,unsigned fixed_count,class Basis,class Extent>
+    template<bool ddes,class Basis,class Extent>
     AERO_HOST_DEVICE void sample_compact_cell(MeshIndex e,const Basis& basis,const Extent& extent,
                                             const turbulence::FilterLengths& sizes) const {
         turbulence::VelocityGradient gradient{};
-        const unsigned count=fixed_count ? fixed_count : cells[e].count;
-        const double weight=fixed_count==8 ? .125 : cells[e].inverse_count;
+        const auto cell=cells[e];
         // В плитке номера одинаковых локальных вершин соседних гексаэдров лежат
         // подряд. Модель и порядок обхода узлов общие с обычной связностью AES.
         const auto& table=hex_filter;
-        const double speed=fixed_count==8 && table.nodes ?
-            mean_velocity_gradient<3,8>(basis,table.nodes+table.first(e,8),table.lanes,8,gradient) :
-            mean_velocity_gradient<3,fixed_count>(basis,cells[e].node,1,count,gradient);
-        finish_sample<ddes>(e,extent,count,3,gradient,speed,sizes.gradient_sum,sizes.volume*weight);
+        const double speed=table.nodes ?
+            mean_velocity_gradient(basis,table.nodes+table.first(e,8),table.lanes,8,gradient) :
+            mean_velocity_gradient(basis,cell.node,1,cell.count,gradient);
+        finish_sample<ddes>(e,extent,cell.count,dim,gradient,speed,sizes.gradient_sum,sizes.volume*cell.inverse_count);
     }
     // Вычисляет вклад фильтра LES/DDES по компактной геометрии.
-    template<bool ddes,unsigned fixed_count>
+    template<bool ddes>
     AERO_HOST_DEVICE void sample_compact_filter(MeshIndex e) const {
         const auto shape=filter_indices[e];
         if (coordinate_filters) {
@@ -313,15 +302,14 @@ struct Operator {
             const auto vertices=affine ? VolumeCellView{{cells[e].node,nullptr},0} : tetra.cells[e];
             const CoordinateFilter extent{sizes,tetra.position,vertices,sizes.vol_length};
             if (affine)
-                sample_compact_cell<ddes,8>(e,AffineBasis{affine[e]},extent,sizes);
+                sample_compact_cell<ddes>(e,AffineBasis{affine[e]},extent,sizes);
             else if (mean_areas.forms) {
-                const auto count=fixed_count ? fixed_count : cells[e].count;
-                const MeanAreaBasis basis(mean_areas,tetra,e,count,sizes.volume);
-                sample_compact_cell<ddes,fixed_count>(e,basis,extent,sizes);
-            } else sample_compact_cell<ddes,fixed_count>(e,TetraBasis{tetra.mean[shape]},extent,sizes);
+                const MeanAreaBasis basis(mean_areas,tetra,e,cells[e].count,sizes.volume);
+                sample_compact_cell<ddes>(e,basis,extent,sizes);
+            } else sample_compact_cell<ddes>(e,TetraBasis{tetra.mean[shape]},extent,sizes);
         } else {
             const auto& extent=filter_extents[shape];
-            sample_compact_cell<ddes,8>(e,AffineBasis{affine[e]},extent,extent);
+            sample_compact_cell<ddes>(e,AffineBasis{affine[e]},extent,extent);
         }
     }
     // Для компактной таблицы известны все размеры: восемь вершин и три направления.
@@ -334,7 +322,7 @@ struct Operator {
         const turbulence::PackedHexFilter<Shape> geometry{column,table.lanes,shapes,filter_indices,e,
                 column[turbulence::HexFilterData::VolumeLength*table.lanes]};
         turbulence::VelocityGradient grad{};
-        const double speed=mean_velocity_gradient<3,8>(geometry,nodes,table.lanes,8,grad);
+        const double speed=mean_velocity_gradient(geometry,nodes,table.lanes,8,grad);
         finish_sample<ddes>(e,geometry,8,3,grad,speed,geometry.value(turbulence::HexFilterData::GradientSum),
                             geometry.value(turbulence::HexFilterData::Volume)*.125);
     }
@@ -410,7 +398,7 @@ struct Operator {
         if (!ddes && material_nodes) cache_material(node,gas[node].density*eddy_nu[node],les_pr_ratio,0.);
     }
     // Вычисляет градиент, основную длину и местный кинематический VTM в одном узле.
-    template<bool ddes,unsigned dimension>
+    template<bool ddes>
     AERO_HOST_DEVICE void sample_node(MeshIndex n) const {
         // Sigma имеет нулевую частоту в одном и двух измерениях.
         if (!ddes && dim!=3) {
@@ -421,12 +409,12 @@ struct Operator {
         }
         if (!(node_scale.volume[n]>0.)) return;
         turbulence::VelocityGradient grad{};
-        const double floor=node_scale.gradient(n,dimension,gas,grad);
+        const double floor=node_scale.gradient(n,dim,gas,grad);
         const double magnitude=turbulence::normalize_gradient(grad);
-        const turbulence::NodeScale::Extent extent{node_scale,n,dimension};
+        const turbulence::NodeScale::Extent extent{node_scale,n,dim};
         const auto sample=turbulence::filter_scale(grad,extent,0,les,magnitude>0. ? floor/magnitude : 0.);
         if (ddes) {
-            sa.ddes[n]={c_des*::sqrt(sample.value),magnitude*::sqrt(turbulence::gradient_square(grad,dimension))};
+            sa.ddes[n]={c_des*::sqrt(sample.value),magnitude*::sqrt(turbulence::gradient_square(grad,dim))};
         } else {
             eddy_nu[n]=no_slip[n] ? 0. : les.c_sigma*les.c_sigma*sample.value*(magnitude*turbulence::sigma_rate(grad));
         }
@@ -498,13 +486,9 @@ struct Operator {
 #endif
     }
     // Для работы напряжений в уравнении энергии усредняем именно произведение mu*u.
-    enum class Mixing { General, Sa, Sigma };
-    // Осредняет материальные коэффициенты по вершинам элемента.
-    template<unsigned fixed_dim=0,unsigned fixed_count=0,Mixing model=Mixing::General>
     AERO_HOST_DEVICE void average_material(MeshIndex index) const {
         const auto& cell = cells[index];
-        const unsigned dimension=fixed_dim ? fixed_dim : dim;
-        const unsigned vertices=fixed_count ? fixed_count : cell.count;
+        const unsigned vertices=cell.count;
         Material average{};
 #ifdef AERO_HAS_TURBULENCE
         double molecular_sum=0., working_sum=0.;
@@ -513,7 +497,7 @@ struct Operator {
             const auto& point = gas[cell.node[k]];
             double mu = point.mu;
 #ifdef AERO_HAS_TURBULENCE
-            if (model==Mixing::Sa || (model==Mixing::General && sa.active)) {
+            if (sa.active) {
                 const double working=sa.w[cell.node[k]];
                 const auto properties=sa.nodal_material[cell.node[k]];
                 molecular_sum+=point.mu;
@@ -521,17 +505,17 @@ struct Operator {
                 const double turbulent_mu=properties.eddy_mu;
                 mu += turbulent_mu;
                 average.extra_heat += turbulent_mu*(sa.pr_ratio-1.);
-            } else if (model==Mixing::Sigma || eddy_nu) {
+            } else if (eddy_nu) {
                 const double turbulent_mu=point.density*eddy_nu[cell.node[k]];
                 mu+=turbulent_mu;
                 average.extra_heat+=turbulent_mu*(les_pr_ratio-1.);
             }
 #endif
             average.mu += mu;
-            for (unsigned m = 0; m < dimension; ++m) average.mu_velocity[m] += mu * point.velocity[m];
+            for (unsigned m = 0; m < dim; ++m) average.mu_velocity[m] += mu * point.velocity[m];
         }
 #ifdef AERO_HAS_TURBULENCE
-        if (model==Mixing::Sa || (model==Mixing::General && sa.active)) {
+        if (sa.active) {
             // Газ и SA используют одни вершины. Средние для диффузии SA готовим
             // при том же чтении узлов, что и напряжения и тепловой поток газа.
             const double molecular=molecular_sum*cell.inverse_count;
@@ -541,32 +525,31 @@ struct Operator {
         average.extra_heat *= cell.inverse_count;
 #endif
         average.mu *= cell.inverse_count;
-        for (unsigned m = 0; m < dimension; ++m) average.mu_velocity[m] *= cell.inverse_count;
+        for (unsigned m = 0; m < dim; ++m) average.mu_velocity[m] *= cell.inverse_count;
         material[index] = average;
     }
 #ifdef AERO_HAS_TURBULENCE
     // Среднее берём в исходном порядке вершин. Произведения mu*u уже
     // вычислены при подготовке узла и одинаковы у всех прилегающих элементов.
-    template<unsigned count,bool scalar>
+    template<bool scalar>
     AERO_HOST_DEVICE void average_cached_material(MeshIndex e) const {
-        const unsigned lanes=material_lanes;
+        const unsigned lanes=material_lanes, count=vertices_per_cell;
         const auto vertices=material_vertices ?
             IndexArray<MeshIndex>(material_vertices+(e/lanes)*count*lanes+e%lanes) : cells[e].node;
         const unsigned stride=material_vertices ? lanes : 1;
-        const unsigned axes=count==8 ? 3 : dim;
         Material mean{};
         double diffusivity=0.;
         for (unsigned k=0; k<count; ++k) {
             const auto& point=material_nodes[vertices[k*stride]];
             mean.mu+=point.mu;
             mean.extra_heat+=point.extra_heat;
-            for (unsigned i=0; i<axes; ++i) mean.mu_velocity[i]+=point.mu_velocity[i];
+            for (unsigned i=0; i<dim; ++i) mean.mu_velocity[i]+=point.mu_velocity[i];
             if (scalar) diffusivity+=point.scalar_diffusion;
         }
         const double weight=1./count;
         mean.mu*=weight;
         mean.extra_heat*=weight;
-        for (unsigned i=0; i<axes; ++i) mean.mu_velocity[i]*=weight;
+        for (unsigned i=0; i<dim; ++i) mean.mu_velocity[i]*=weight;
         if (scalar) sa.diffusion.element_mean[e]=weight*diffusivity;
         material[e]=mean;
     }
@@ -578,10 +561,10 @@ struct Operator {
     // гексаэдра. Состав и порядок слагаемых совпадают со сборкой по узлам.
     AERO_HOST_DEVICE void prepare_hex_gradient(MeshIndex entry) const {
         const auto& cell = cells[entry/8];
-        gradient_cache[entry]=stencil.vertex_gradient<3>(cell,static_cast<unsigned>(entry%8),gas);
+        gradient_cache[entry]=stencil.vertex_gradient(dim,cell,static_cast<unsigned>(entry%8),gas);
     }
     // Добавляет вязкие вклады заданного диапазона элементных строк.
-    template<unsigned d, Gradients mode>
+    template<Gradients mode>
     AERO_HOST_DEVICE void add_row_range(Row& result,MeshIndex first,MeshIndex end,MeshIndex first_vertex) const {
         for (MeshIndex k=first;k<end;++k) {
             const auto entry = incidence[k];
@@ -594,9 +577,9 @@ struct Operator {
             // На смешанной сетке берём начало списка фактических вершин элемента.
             const auto gradient=mode==Gradients::Element ? gradient_cache[entry-first_vertex] :
                 mode==Gradients::MixedElement ? gradient_cache[cells[e].first_vertex+i-first_vertex] :
-                mode==Gradients::Reuse ? gradient_cache[k] : stencil.vertex_gradient<d>(cells[e],i,gas);
+                mode==Gradients::Reuse ? gradient_cache[k] : stencil.vertex_gradient(dim,cells[e],i,gas);
             if (mode==Gradients::Save) gradient_cache[k]=gradient;
-            average.add_flux(d, gradient, result.residual);
+            average.add_flux(dim, gradient, result.residual);
             if (collect_cfl) {
                 double diffusion_mu=average.mu;
 #ifdef AERO_HAS_TURBULENCE
@@ -608,32 +591,25 @@ struct Operator {
     }
     // Продолжаем сумму, только когда предыдущая группа уже записала часть строки.
     // Деление на плотность относится ко всей строке и выполняется после последней части.
-    template<unsigned d, Gradients mode,bool partial>
+    template<Gradients mode,bool partial>
     AERO_HOST_DEVICE void finish_row(MeshIndex node,MeshIndex first,MeshIndex end,MeshIndex first_vertex) const {
         Row result{};
         if (partial && first!=offsets[node]) result=rows[node];
-        add_row_range<d,mode>(result,first,end,first_vertex);
+        add_row_range<mode>(result,first,end,first_vertex);
         if (collect_cfl && (!partial || end==offsets[node+1])) result.cfl_rate*=2./gas[node].density;
         rows[node]=result;
     }
     // Собирает вязкую невязку и диффузионное ограничение CFL одного узла.
-    template<unsigned d, Gradients mode=Gradients::Direct>
-    AERO_HOST_DEVICE void assemble_row(MeshIndex node) const {
-        finish_row<d,mode,false>(node,offsets[node],offsets[node+1],0);
+    template<Gradients mode=Gradients::Direct>
+    AERO_HOST_DEVICE void assemble(MeshIndex node) const {
+        finish_row<mode,false>(node,offsets[node],offsets[node+1],0);
     }
     // Собирает часть вязких вкладов, относящуюся к одному срезу рабочей группы.
     AERO_HOST_DEVICE void assemble_slice(const GradientSlice& slice,MeshIndex first_vertex) const {
         if (tetra.cells && !tetra.all_hex)
-            finish_row<3,Gradients::MixedElement,true>(slice.node,slice.first,slice.end,first_vertex);
+            finish_row<Gradients::MixedElement,true>(slice.node,slice.first,slice.end,first_vertex);
         else
-            finish_row<3,Gradients::Element,true>(slice.node,slice.first,slice.end,first_vertex);
-    }
-    // Собирает узловые вклады вязкого оператора из подготовленных градиентов.
-    template<Gradients mode=Gradients::Direct>
-    AERO_HOST_DEVICE void assemble(MeshIndex node) const {
-        if (dim == 3) assemble_row<3,mode>(node);
-        else if (dim == 2) assemble_row<2,mode>(node);
-        else assemble_row<1,mode>(node);
+            finish_row<Gradients::Element,true>(slice.node,slice.first,slice.end,first_vertex);
     }
 };
 }

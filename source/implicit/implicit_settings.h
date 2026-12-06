@@ -30,6 +30,8 @@ struct NewtonSettings : MatrixSettings {
     }
     bool second_order = false;      // BDF2 использует два последних принятых состояния.
     unsigned linear_max_iterations = default_solver_max_iter; // Предел итераций BiCGSTAB для одной правой части.
+    // Число поправок Ньютона для SA за внешнюю итерацию BDF или за псевдошаг steady.
+    unsigned sa_max_corrections = 1;
     double linear_relative = 1.e-8; // Норма линейной невязки относительно нормы текущей правой части.
     double newton_relative = 1.e-6; // Норма невязки BDF относительно начального значения на этом шаге.
     unsigned max_iterations = 20;   // Предельное число поправок к состоянию за один шаг по времени.

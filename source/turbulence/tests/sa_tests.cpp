@@ -43,7 +43,8 @@ void test_shared_diffusion() {
     t.sa.diffusion.molecular_mean=&molecular;
     t.refresh_diffusivity(0);
     const double dynamic_mean=1.+(2.*2.+3.*5.+2.*2.+7.*8.)/4.;
-    t.assemble_sa_row<1,false,false,false,true>(0,false);
+    t.dim=1;
+    t.assemble_sa_row<false,false,false,true>(0,false);
     aero_test::require(mean==dynamic_mean && std::abs(result-3.*dynamic_mean/(2.*3.))<1.e-14,
                        "SA diffusion: dynamic cell coefficient, inverse nodal density");
 }
@@ -84,28 +85,36 @@ void test_sa_convection() {
     w[0] = .125;
     aero_test::require(flux(2.,0)==.25, "bound on additional outflow");
 
-    // Упакованный полный шаблон берёт дальний наклон со стороны донора.
-    // Разные значения на двух концах проверяют ориентацию при смене знака потока.
-    using namespace aero::residual_detail;
-    WenoEdgeTile<5> tile{};
-    tile.order[0].flags=9;
-    const unsigned anchors[]{2,1,3,0,4};
-    for (unsigned row=0; row<5; ++row) {
-        const auto first=first_slope_term(row);
-        tile.nodes(first,0)=anchors[row];
-        tile.nodes(first+1,0)=anchors[row]+1;
-        tile.weights(first-row,0)=1.;
+    // Полный шаблон MP5 берёт дальний наклон со стороны донора.
+    const ReconstructionIndex starts[]{0,2,4,6,8,10,12,14,16};
+    const ReconstructionIndex anchors[]{2,1,3,0,2,3,1,4}, mp_owners[]{2,3};
+    ReconstructionIndex support[16];
+    double slope_weights[16];
+    for (unsigned row=0; row<8; ++row) {
+        support[2*row]=anchors[row];
+        support[2*row+1]=anchors[row]+1;
+        slope_weights[2*row]=-1.;
+        slope_weights[2*row+1]=1.;
     }
-    const double profile[]{1.,1.2,1.45,1.8,2.4,3.1};
+    const unsigned char orders[]{5,5};
+    const double epsilon[]{1.e-6,1.e-6}, profile[]{1.,1.2,1.45,1.8,2.4,3.1};
     face.begin=2; face.end=3; face.use_nodal_traces=0;
+    stencil.node_count=6;
+    stencil.row_owner=mp_owners;
+    stencil.weno_order=orders;
+    stencil.weno_epsilon_scale=epsilon;
+    stencil.slope_offsets=starts;
+    stencil.slope_nodes=support;
+    stencil.slope_weights=slope_weights;
+    stencil.mp5.enabled=true;
     stencil.mp5.alpha=4.;
-    const SaEdgeConvection packed{stencil,&face,nullptr,&gas,profile,&result,1.,0.};
+    const SaEdgeConvection mp{stencil,&face,nullptr,&gas,profile,&result,1.,0.};
     gas.flux[0]=2.;
-    packed.packed<5,true>(0,&tile);
-    aero_test::require(std::abs(result-aero::mp5::increment(.2,.25,.35,.6,4.))<1.e-14,"packed left SA flux");
+    mp(0);
+    aero_test::require(std::abs(result-aero::mp5::increment(.2,.25,.35,.6,4.))<1.e-14,"left MP5 SA flux");
     gas.flux[0]=-2.;
-    packed.packed<5,true>(0,&tile);
-    aero_test::require(std::abs(result-aero::mp5::increment(.7,.6,.35,.25,4.))<1.e-14,"packed right SA flux");
+    mp(0);
+    aero_test::require(std::abs(result-aero::mp5::increment(.7,.6,.35,.25,4.))<1.e-14,"right MP5 SA flux");
 }
 // Проверяет историю фактически принятого изменения, проекцию на стенке и обе
 // временные диагонали тем же вызовом, который выполняет внутренний решатель.
@@ -388,9 +397,9 @@ int main() {
         // Твердотельное вращение и простой сдвиг различают частоту (А.4) и модуль ротора.
         VelocityGradient rigid{};
         rigid(0,1)=2.; rigid(1,0)=-2.;
-        aero_test::require(production_frequency<2>(rigid,.5)==-2.,"SA solid rotation");
+        aero_test::require(production_frequency(2,rigid,.5)==-2.,"SA solid rotation");
         rigid(1,0)=0.;
-        aero_test::require(production_frequency<2>(rigid,.5)==1.,"SA simple shear");
+        aero_test::require(production_frequency(2,rigid,.5)==1.,"SA simple shear");
         test_sigma_spectrum();
         test_sigma_filter_geometry();
         // Половина демпфирования при chi=cv1 даёт независимую проверку обращения.

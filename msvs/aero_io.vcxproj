@@ -14,6 +14,8 @@
     <ClCompile Include="..\source\io\expression.cpp" />
     <ClInclude Include="..\source\io\expression.h" />
     <ClCompile Include="..\source\io\fields.cpp" />
+    <ClCompile Include="..\source\io\field_history.cpp" />
+    <ClInclude Include="..\source\io\field_history.h" />
     <ClInclude Include="..\source\io\fields.h" />
     <ClCompile Include="..\source\io\fields_mesh.cpp" />
     <ClCompile Include="..\source\io\report.cpp" />

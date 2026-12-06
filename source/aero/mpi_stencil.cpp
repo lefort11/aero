@@ -308,7 +308,7 @@ ReconstructionStencilView PartitionStencil::view(MeshIndex state_nodes) const {
             row_owner.data(),      linear.weights.data(),
             slopes.offsets.data(), slopes.nodes.data(),
             slopes.weights.data(), weno_order.empty() ? nullptr : weno_order.data(),
-            epsilon_scale.data(), mp5,nullptr,false,nullptr,false,false,false,nullptr,nullptr,nullptr,0,{}};
+            epsilon_scale.data(), mp5,nullptr,false,nullptr,false,false,false,nullptr,nullptr,nullptr,0,{},matching_edge_slopes};
 }
 
 namespace {
@@ -498,6 +498,7 @@ PartitionStencil prepare_partition_stencil(const MeshPartition& part, const Peri
     if (pl && w.sum(options.wall_labels.size()))
         depth = partition_layer_depths(part, halo, options, w);
     PartitionStencil result;
+    result.matching_edge_slopes = weno;
     result.mp5 = {options.scheme == ReconstructionScheme::Mp5, options.scheme == ReconstructionScheme::MPWENO5,
                   options.mpweno_ad_corr, options.mp5_alpha};
     w.local([&] {

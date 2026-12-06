@@ -142,7 +142,8 @@ void add_rule(Section& section, const std::string& line, const std::string& wher
 
 // Связывает граничные секции постановки с участками загруженной сетки.
 CaseBoundaries read_case_boundaries(const std::string& path, const MeshData& mesh, bool linear,
-                                   std::vector<std::string>* warnings, BoundaryTemperature temperature) {
+                                   std::vector<std::string>* warnings, BoundaryTemperature temperature,
+                                   AmbientGas ambient, double mach_inf) {
     auto input = settings_detail::open(path);
     CaseBoundaries result;
     result.patches.by_patch.resize(mesh.patch_names.size());
@@ -198,7 +199,8 @@ CaseBoundaries read_case_boundaries(const std::string& path, const MeshData& mes
         const bool needs_ref = table ? !dynamic && (section.profile.columns & GasColumns) != GasColumns :
                                        !dynamic && rule && rule->uses_reference();
         if (needs_ref && rule && !rule->reference.mask) {
-            const auto q = temperature.gas.primitive(mesh.dimension);
+            // Секция без собственного состояния берёт параметры внешней среды из gas.txt.
+            const auto q = temperature.gas.primitive(mesh.dimension,ambient,mach_inf<0. ? temperature.gas.mach : mach_inf);
             auto& ref = rule->reference;
             ref.mask = (1u << (mesh.dimension+2)) - 1;
             ref.primitive[0] = q.front() - (linear ? temperature.background_rho : 0.);

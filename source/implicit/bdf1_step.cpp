@@ -182,23 +182,23 @@ struct BdfStep::Storage {
         apply_rows(device, rows, trial);
     }
 
-    // На цельной плоской сетке уточняем наиболее активные строки до общей
+    // На цельной сетке уточняем наиболее активные строки до общей
     // проверки газа и SA. В остальных раскладках достаточно временной пробы.
     void predict_local_rows(const NewtonUpdate& gas,const double* initial,double threshold) const {
-        if (!partition.trial_flux || partition.owned || rows!=grid.nodes || grid.faces>=rows*4 ||
-            grid.dim!=2 || !grid.packed.tiles || !grid.packed.gas ||
+        if (!partition.trial_flux || partition.owned || rows!=grid.nodes || grid.faces>=rows*grid.components() ||
+            !grid.stencil.weno_order || !grid.packed.gas || grid.packed.state_nodes!=rows ||
+            grid.options.solver!=ResidualSolver::Roe ||
             grid.options.variables!=ResidualVariables::Characteristic || grid.stencil.mp5.weno ||
             grid.options.mp6_hybrid!=0.) return;
 #ifdef AERO_WITH_KOKKOS_GPU
         if (device >= 0) {
-            if (partition.trial_faces)
-                device_work::check(device_work::aero_device_local_gas_prediction(device,rows,gas,
-                                   partition.trial_flux,partition.trial_faces,initial,threshold));
+            device_work::check(device_work::aero_device_local_gas_prediction(device,rows,gas,
+                                   partition.trial_flux,initial,threshold));
             return;
         }
 #endif
         host_parallel::ensure_runtime();
-        predict_local_gas(host_parallel::Execution(),rows,gas,partition.trial_flux,nullptr,initial,threshold);
+        predict_local_gas(host_parallel::Execution(),rows,gas,partition.trial_flux,initial,threshold);
     }
 
     // Выполняет выбранное обновление полей Ньютона на CPU или GPU.
@@ -330,7 +330,7 @@ NewtonResult BdfStep::advance(double* state, const double* initial, const double
                               const std::function<void()>& refresh_fluxes, const std::function<bool()>& try_prediction_fluxes,
                               const std::function<bool()>& confirm_prediction, const PhaseTiming& timing,
                               bool allow_extrapolation, double auto_pseudo_dt, const std::function<void(CoupledStart)>& coupled_start,
-                              const std::function<double()>& advance_transport) {
+                              const std::function<TransportResult()>& advance_transport) {
     auto& s = *storage_;
 #ifdef AERO_HAS_MULTIGRID
     s.matrix_on_step = false;
@@ -522,12 +522,15 @@ NewtonResult BdfStep::advance(double* state, const double* initial, const double
             // сначала заканчиваем обновление газа, затем один раз продвигаем SA.
             // На физическом слое повторяем согласование при тех же коэффициентах BDF.
             const bool gas_ready = norm <= initial_norm * settings.newton_relative;
-            const bool last = iteration == settings.max_iterations;
             const bool steady = s.partition.steady_steps != nullptr;
             double scalar_relative = 0.;
-            const bool sweep = advance_transport && (gas_ready || last || (iteration && !steady));
+            const bool sweep = advance_transport && (gas_ready || (steady ? iteration == settings.max_iterations : iteration > 0));
             if (sweep) {
-                scalar_relative = advance_transport();
+                const auto transport = advance_transport();
+                scalar_relative = transport.residual;
+                // Если начальный газ уже сошёлся, первая итерация BDF может состоять
+                // только из поправок SA. Простая проверка и предиктор расходуют ноль итераций.
+                if (!steady && iteration == 0 && transport.corrections > 0) ++iteration;
                 // После изменения вязкости и газ, и SA проверяются на одной паре полей.
                 norm = residual_norm();
                 if (!std::isfinite(norm) || !std::isfinite(scalar_relative))
@@ -535,7 +538,7 @@ NewtonResult BdfStep::advance(double* state, const double* initial, const double
             }
             const double gas_relative = initial_norm > 0. ? norm / initial_norm : (norm == 0. ? 0. : HUGE_VAL);
             const double relative = std::max(gas_relative,scalar_relative);
-            if (relative <= settings.newton_relative || last || (steady && sweep)) {
+            if (relative <= settings.newton_relative || iteration == settings.max_iterations || (steady && sweep)) {
                 // Оба условия завершают шаг с текущим полем и фактической невязкой.
                 // Для следующего шага BDF2 сохраняем историю и при остановке по лимиту.
                 // Экстраполяция самого поля использует общий шаг. Локальные
@@ -551,8 +554,11 @@ NewtonResult BdfStep::advance(double* state, const double* initial, const double
             if (sweep && gas_relative <= settings.newton_relative) continue;
             // Диагональ пространственной части берётся из баланса потоков. Временной
             // вклад a*V/dt добавляется при сборке системы для текущей поправки.
-            if (!spatial_predictor || iteration != 0)
-                assemblies += s.prepare_matrix(state,initial,volumes,dt/weights.leading,settings,iteration,timing);
+            // Первая газовая поправка обновляет временную диагональ сохранённой
+            // матрицы даже после внешних итераций, на которых менялась только SA.
+            const unsigned gas_iteration = static_cast<unsigned>(correction_iterations.size());
+            if (!spatial_predictor || gas_iteration != 0)
+                assemblies += s.prepare_matrix(state,initial,volumes,dt/weights.leading,settings,gas_iteration,timing);
             // Время BiCGSTAB включает обмены вектора, предобусловливание и
             // коллективные редукции всех скалярных произведений этой поправки.
             LinearResult result;

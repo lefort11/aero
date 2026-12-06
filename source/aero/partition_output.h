@@ -2,6 +2,8 @@
 #define AERO_PARTITION_OUTPUT_H
 #include "../io/diagnostic_fields.h"
 #include "../io/submesh.h"
+#include "../io/field_history.h"
+#include "surface_sampling.h"
 #include "indexed_io.h"
 #include "../bc/bc.h"
 #include <map>
@@ -14,6 +16,7 @@ struct RunSettings;
 // Одно соответствие между номерами сетки и строками файлов для полей и восстановления.
 struct PartitionFileLayout {
     FieldNodeSelection selection; // Исходные номера узлов, отпечаток сетки и её глобальные размеры.
+    std::vector<OwnedNode> average_rows; // All mesh nodes on this rank, including shared nodes on recovery.
     std::vector<OwnedNode> rows;  // Строки, за которые отвечает этот процесс в общем файле.
     std::string rank_directory;   // Имя подкаталога процесса относительно каталога результатов.
     bool global_fields = false;   // Есть хотя бы одна зона с коллективной записью в общий файл.
@@ -32,23 +35,37 @@ public:
     // Готовит каталоги и передаёт локальному выводу нумерацию расчётных узлов.
     PartitionOutput(const RunSettings& run, const MeshPartition& part, const PartitionFileLayout& layout,
                     const Processes& world, const std::string& directory, std::vector<MeshIndex>& node_dof,
-                    MeshIndex state_nodes, const BoundaryPatches& patches);
+                    MeshIndex state_nodes, const BoundaryPatches& patches, std::map<std::string,FieldAverage>& averages);
 
     // Записывает назначенные зоны из одного уже доступного на CPU состояния.
     void write(std::uint64_t step, double time, const std::vector<double>& state, bool final_field = false,const diagnostic::Fields& scalars={});
+    std::vector<MeshIndex> surface_slots() const;
+    void resume_histories(const std::string& original, std::uint64_t step, double time) {
+        previous_directory_=original;
+        recovered_step_=step;
+        recovered_time_=time;
+    }
 
 private:
     // Метаданные подсетки, точки интерполяции и схема записи среза.
     struct SliceOutput {
         std::unique_ptr<Mesh> geometry;      // Сетка среза хранится только для заказанной визуализации на ранге 0.
         FieldSnapshot metadata;             // Геометрия и отпечаток именно подсетки.
-        std::vector<SlicePoint> points;     // Номера концов в компактном списке источников.
+        std::vector<size_t> offsets;        // Строки разреженной матрицы интерполяции.
+        std::vector<SurfaceWeight> weights;
         std::vector<OwnedNode> sources;     // На каждом ранге только принадлежащие ему строки.
+        std::vector<std::vector<MeshIndex>> received_ids; // Порядок доноров каждого ранга, только на корневом.
         // Число элементов исходного набора для формирования среза.
-        std::size_t source_count;
+        std::size_t source_count = 0;
     };
     // Подготовленные срезы по именам выходных зон.
-    std::map<std::string,SliceOutput> slices_;
+    std::map<std::pair<std::string,FieldLocation>,SliceOutput> slices_;
+    std::map<std::string,FieldHistoryWriter> histories_;
+    HistoryReference history_reference_; // Один фон расчёта для всех поверхностных серий.
+    std::string previous_directory_;
+    std::uint64_t recovered_step_=0;
+    double recovered_time_=0.;
+    void prepare_surfaces(const RunSettings&,const MeshPartition&);
     // Поля сначала вычисляются в размерности исходной задачи (в срез 3D входит и uz).
     // Интерполируем именно заказанные столбцы, включая производные и пульсации.
     void write_slice(const OutputZone&,const std::vector<unsigned>&,std::uint64_t,double,
@@ -65,7 +82,9 @@ private:
     double reference_pressure_=0., dynamic_pressure_=0.;
     // Для Cp в файл попадают только узлы указанной стенки. На общей границе
     // двух разделов один и тот же исходный номер попадает в общий снимок один раз.
-    void write_wall(const OutputZone&, std::uint64_t, double, const std::vector<double>&);
+    void write_wall(const OutputZone&, std::uint64_t, double, const std::vector<double>&, const diagnostic::Fields&);
+    std::map<std::string,FieldAverage>& averages_;
+    std::vector<std::size_t> sample_slots_;
     const Processes& world_;            // Участники коллективной записи полей.
     const PartitionFileLayout& layout_; // Нумерация узлов принадлежит постановке расчёта.
     std::string directory_;             // Корень результатов текущего запуска или продолжения.

@@ -24,9 +24,8 @@ const char* aero_device_viscous_matrix(int device, const viscosity::Jacobian& ma
 #ifdef AERO_HAS_VISCOSITY
 #ifdef AERO_HAS_TURBULENCE
 // Вызывает общий оператор конвекции с адресами активной карты.
-const char* aero_device_sa_convection(const turbulence::SaEdgeConvection& edges,MeshIndex count,
-                                      const void* tiles,unsigned order) {
-    return on_device(nullptr,[&](const Execution& exec){ turbulence::execution::convection(exec,edges,count,tiles,order); });
+const char* aero_device_sa_convection(const turbulence::SaEdgeConvection& edges,MeshIndex count) {
+    return on_device(nullptr,[&](const Execution& exec){ turbulence::execution::convection(exec,edges,count); });
 }
 // Запускает те же строки скалярной матрицы, что и на CPU.
 const char* aero_device_scalar_rows(const turbulence::ScalarOperation& row,MeshIndex count) {

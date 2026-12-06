@@ -35,7 +35,6 @@ void RejectedGasState::check(const Processes& world, std::vector<MeshIndex>& fai
     if (total) throw RejectedGasState{std::move(failed), total};
 }
 
-namespace edge_tile = residual_detail::edge_tile;
 using Id = MeshIndex;
 using residual_detail::Surface;
 
@@ -174,61 +173,6 @@ PartitionWork PartitionOperator::work(Id leaves) const {
     return {leaves, owned.size(), state_nodes() - owned.size(), edges, nodes_.bytes(), edges_.bytes()};
 }
 
-namespace {
-using residual_detail::PackedEdgeOrder;
-using residual_detail::WenoEdgeTile;
-
-// У полной пары обе строки имеют запрошенный порядок. Только ядро чистой
-// MPWENO5 умеет в одной плитке совместить полную сторону и укороченную WENO3.
-PackedEdgeOrder packed_side_order(unsigned requested, unsigned left, unsigned right, bool allow_mixed) {
-    if (left == requested && right == requested)
-        return PackedEdgeOrder::from_sides(false, false);
-    if (allow_mixed && (left == 3 || left == 5) && (right == 3 || right == 5))
-        return PackedEdgeOrder::from_sides(left == 3, right == 3);
-    return {}; // Эту пару обработает общий обход разреженных строк.
-}
-
-// Упаковываем общий центральный и два ближних наклона. Пятый порядок добавляет два дальних.
-// Возвращаем порядки сторон только после успешной упаковки. Пустая запись
-// оставит ребро в списке для прохода по исходным разреженным строкам.
-template <unsigned scheme_order>
-PackedEdgeOrder pack_weno_edge(const PartitionStencil& stencil, MeshIndex edge, WenoEdgeTile<scheme_order>& tile,
-                               unsigned lane, bool allow_mixed) {
-    const unsigned left = stencil.weno_order[2 * edge], right = stencil.weno_order[2 * edge + 1];
-    auto order = packed_side_order(scheme_order, left, right, allow_mixed);
-    if (!order.ready())
-        return {};
-    const auto& rows = stencil.slopes;
-    // В исходной записи по четыре наклона с каждой стороны. Ближний правый наклон при WENO5
-    // доступен как противоположный у левой стороны (2), при WENO3 — как собственный у правой (4 + 1).
-    unsigned term = 0, weight = 0;
-    bool paired = true; // На координатной линии IJK каждый наклон задаёт одна пара узлов.
-    for (unsigned r = 0; r < tile.rows_per_edge; ++r) {
-        const auto row = 8 * edge + residual_detail::edge_slope_offset(r, left);
-        const auto first = rows.offsets[row], end = rows.offsets[row + 1];
-        const unsigned capacity = residual_detail::slope_terms(r);
-        const bool unused = (r == residual_detail::FarLeftSlope && order.shortened(0)) ||
-                            (r == residual_detail::FarRightSlope && order.shortened(1));
-        // Укороченной стороне дальний наклон не нужен. Для неё берём центральный
-        // узел и нулевые веса. Такую же нулевую разность дописываем, если луч
-        // попал точно в вершину и в строке оказалось меньше слагаемых.
-        const auto terms = unused ? 0 : end - first;
-        paired = paired && terms == 2;
-        if (!unused && (terms == 0 || terms > capacity))
-            return {};
-        const auto anchor = unused ? rows.offsets[8 * edge] : first;
-        for (unsigned j = 0; j < capacity; ++j, ++term) {
-            const auto node = j < terms ? first + j : anchor;
-            tile.nodes(term, lane) = static_cast<unsigned>(rows.nodes[node]);
-            if (j)
-                tile.weights(weight++, lane) = j < terms ? rows.weights[node] : 0.;
-        }
-    }
-    if (paired) order.flags |= 8u;
-    return order;
-}
-}
-
 // Выделяет узловой кэш газовых параметров для расчёта потоков.
 void PartitionOperator::prepare_nodal_gas() {
     if (grid_.options.background.active()) return;
@@ -237,75 +181,6 @@ void PartitionOperator::prepare_nodal_gas() {
         nodal_gas_.resize(state_nodes());
         grid_.packed.gas = nodal_gas_.data();
     }
-}
-
-// Упаковывает рёбра и строки WENO в блоки совместной обработки.
-template <unsigned scheme_order>
-void PartitionOperator::prepare_weno_tiles(std::vector<WenoEdgeTile<scheme_order>>& tiles) {
-    auto& g = grid_;
-    // На CPU пакеты используются для характеристик. У GPU есть также ядро,
-    // которое читает консервативные переменные или потоки из того же пакета.
-    const bool on_gpu = flux_.empty();
-    const bool characteristic = g.options.variables == ResidualVariables::Characteristic;
-    if (g.options.background.active() || g.dim != 2 || (!on_gpu && !characteristic) ||
-        g.options.solver != ResidualSolver::Roe || stencil_.weno_order.empty() ||
-        state_nodes() > std::numeric_limits<unsigned>::max())
-        return;
-    // На CPU потоки площадок хранятся в flux_. На GPU для малой сетки один общий запуск
-    // быстрее двух запусков для полных и остальных шаблонов. Веса реконструкции те же.
-    const MeshIndex small_gpu_edge_limit = 8192;
-    if (on_gpu && g.edges <= small_gpu_edge_limit)
-        return;
-    const auto count = edge_tile::count(g.edges);
-    const bool allow_mixed = scheme_order == 5 && on_gpu && characteristic &&
-                             g.stencil.mp5.weno && g.options.mp6_hybrid == 0;
-    tiles.resize(count);
-    parallel_for(count, [&](MeshIndex t) {
-        auto& tile = tiles[t];
-        for (unsigned lane = 0; lane < edge_tile::width; ++lane) {
-            const auto edge = edge_tile::edge(t,lane);
-            tile.order[lane] = edge < g.edges && !g.surfaces[edge].use_nodal_traces
-                ? pack_weno_edge(stencil_, edge, tile, lane, allow_mixed) : PackedEdgeOrder{};
-        }
-    });
-    bool have_packed_edges = false;
-    for (const auto face : compute_) {
-        if (face < g.edges) {
-            const auto& tile = tiles[edge_tile::index(face)];
-            const unsigned lane = edge_tile::lane(face);
-            if (tile.order[lane].complete()) {
-                have_packed_edges = true;
-                continue;
-            }
-            // При разных порядках сторон GPU возьмёт ребро в общий пакет MPWENO5.
-            // Сохраняем его место в списке остальных площадок для обычного пути.
-            have_packed_edges |= tile.order[lane].ready();
-        }
-        other_faces_.push_back(face);
-    }
-    if (!have_packed_edges) {
-        tiles.clear();
-        return;
-    }
-    // Границы уже идут после внутренних рёбер в compute_. Разделяем оставшиеся рёбра
-    // по способу расчёта следов один раз, до первой стадии. Это верно и для списка MPI.
-    auto boundary = std::find_if(other_faces_.begin(), other_faces_.end(), [&](Id f) { return f >= g.edges; });
-    auto nodal = std::stable_partition(other_faces_.begin(), boundary,
-                                       [&](Id f) { return !g.surfaces[f].use_nodal_traces; });
-    g.packed.mixed_edges = 0;
-    if (allow_mixed) {
-        // Уже включённые в пакет рёбра перемещаем в хвост разреженного списка.
-        const auto mixed = std::stable_partition(other_faces_.begin(), nodal, [&](Id f) {
-            return !tiles[edge_tile::index(f)].order[edge_tile::lane(f)].ready();
-        });
-        g.packed.mixed_edges = static_cast<Id>(nodal - mixed);
-    }
-    g.packed.sparse_edges = static_cast<Id>(nodal - other_faces_.begin());
-    g.packed.nodal_edges = static_cast<Id>(boundary - nodal);
-    g.packed.tiles = tiles.data();
-    g.packed.order = scheme_order;
-    g.packed.remaining = other_faces_.data();
-    g.packed.count = other_faces_.size();
 }
 
 // Строит шаблоны и добавляет в обмен удалённые узлы, нужные для реконструкции.
@@ -323,10 +198,6 @@ Id PartitionOperator::prepare_stencil(const MeshPartition& part, const PeriodicP
         }
         grid_.stencil = stencil_.view(state_nodes());
         prepare_nodal_gas();
-        if (options.scheme == ReconstructionScheme::Weno5 || reconstruction_scheme(options.scheme).family == ReconstructionFamily::Mp)
-            prepare_weno_tiles(weno5_tiles_);
-        else if (options.scheme == ReconstructionScheme::Weno3)
-            prepare_weno_tiles(weno3_tiles_);
     });
     return world_.sum(stencil_.incomplete);
 }
@@ -502,16 +373,6 @@ void PartitionOperator::layout_gpu(bool compact_buffer) {
     gpu_->set_viscosity(aes_.get());
 #endif
     gpu_->layout(grid_, compute_, owned, volumes_, state_nodes(), compact_buffer, world_.size == 1);
-    if (gpu_->active_grid().state) {
-        // При расчёте размера поле устройства ещё пусто. Здесь загрузка уже
-        // завершена: все три таблицы реконструкции имеют собственные адреса GPU.
-        grid_.packed.tiles = nullptr;
-        grid_.packed.remaining = nullptr;
-        grid_.packed.count = grid_.packed.sparse_edges = grid_.packed.nodal_edges = grid_.packed.mixed_edges = 0;
-        decltype(weno3_tiles_)().swap(weno3_tiles_);
-        decltype(weno5_tiles_)().swap(weno5_tiles_);
-        decltype(other_faces_)().swap(other_faces_);
-    }
     if (heights_) device_heights_ = gpu_->layout_node_scalars(grid_.nodes, heights_);
     if (need_pressure_rate_) device_pressure_rate_ = gpu_->layout_node_scalars(owned.size());
     if (steady_steps_) {
@@ -877,13 +738,20 @@ void PartitionOperator::copy_owned(const std::vector<double>& state, std::vector
 }
 
 // Обновляет копию текущих полей на CPU для записи результатов.
-void PartitionOperator::download(std::vector<double>& state) const {
+#ifdef AERO_WITH_KOKKOS_GPU
+void PartitionOperator::prepare_surface_readback(std::vector<Id> slots) {
+    gpu_->prepare_surface_readback(std::move(slots));
+}
+#endif
+void PartitionOperator::download(std::vector<double>& state, bool surface_only) const {
 #ifdef AERO_WITH_KOKKOS_GPU
     if (gpu_) {
-        gpu_->download(state);
+        if (surface_only) gpu_->download_surface(state);
+        else gpu_->download(state);
     }
 #else
     (void)state;
+    (void)surface_only;
 #endif
 }
 
@@ -1085,7 +953,7 @@ bool PartitionOperator::assemble_fluxes(const std::vector<double>& u, const std:
         batch.gas_current = batch.gas_current || validated_gas;
         if (first_order_start) batch.use_first_order();
 #ifdef AERO_WITH_KOKKOS_GPU
-        if (gpu_) gpu_->fluxes(batch, first_order_start);
+        if (gpu_) gpu_->fluxes(batch);
         else
 #endif
             residual_detail::cpu_face_fluxes(batch, ids_.data());
@@ -1524,10 +1392,7 @@ implicit::Partition PartitionOperator::linear_partition() {
     // Пробная steady_residual(false) не сохраняет строки в correction.
     // Поэтому multigrid может удерживать там сглаживатель до конца поиска.
     if (gpu_) part.coarse_product_persistent=true;
-    if (gpu_ && world_.size==1) {
-        part.trial_flux=gpu_->active_grid().flux;
-        part.trial_faces=gpu_->stored_faces();
-    }
+    if (gpu_ && world_.size==1) part.trial_flux=gpu_->active_grid().flux;
 #endif
     part.steady_steps = steady_steps_.get();
 #ifdef AERO_HAS_VISCOSITY
@@ -1745,7 +1610,7 @@ implicit::NewtonResult PartitionOperator::advance_bdf(std::vector<double>& state
         const bool validated_gas = validate && validate();
         return assemble_fluxes(state, initial, timing, true, false, false, validated_gas);
     };
-    std::function<double()> advance_transport;
+    std::function<implicit::TransportResult()> advance_transport;
 #ifdef AERO_HAS_TURBULENCE
     if (sa_active()) {
         sa_settings_ = settings;
@@ -1760,9 +1625,10 @@ implicit::NewtonResult PartitionOperator::advance_bdf(std::vector<double>& state
         sa_target_ = std::max(settings.newton_relative*initial_sa,
                               32.*std::numeric_limits<double>::epsilon()*start.transport.sa.ambient);
         advance_transport = [&] {
-            const double defect = evaluate_sa(state,timing,false,true);
-            if (defect == 0.) return 0.;
-            return sa_target_ > 0. ? (defect/sa_target_)*settings.newton_relative : HUGE_VAL;
+            auto transport = evaluate_sa(state,timing,false,true);
+            if (transport.residual != 0.)
+                transport.residual = sa_target_ > 0. ? (transport.residual/sa_target_)*settings.newton_relative : HUGE_VAL;
+            return transport;
         };
     }
 #endif

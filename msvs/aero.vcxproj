@@ -56,6 +56,9 @@
     <ClCompile Include="..\source\viscosity\grad.cpp" Condition="Exists('..\source\viscosity\grad.cpp')" />
     <ClInclude Include="..\source\aero\partition_operator.h" />
     <ClCompile Include="..\source\aero\partition_output.cpp" />
+    <ClCompile Include="..\source\aero\surface_output.cpp" />
+    <ClCompile Include="..\source\aero\surface_sampling.cpp" />
+    <ClInclude Include="..\source\aero\surface_sampling.h" />
     <ClInclude Include="..\source\aero\partition_output.h" />
     <ClCompile Include="..\source\aero\partition_report.cpp" />
     <ClInclude Include="..\source\aero\partition_report.h" />
@@ -91,7 +94,6 @@
     <ClInclude Include="..\source\parallel\kernel_math.h" />
     <ClInclude Include="..\source\parallel\kokkos_host.h" />
     <ClInclude Include="..\source\parallel\modules.h" />
-    <ClInclude Include="..\source\parallel\mpweno5_edges.h" />
     <ClInclude Include="..\source\parallel\parallel_for.h" />
     <ClInclude Include="..\source\parallel\pinned_buffer.h" />
     <ClInclude Include="..\source\parallel\row_table.h" />
@@ -102,16 +104,9 @@
     <ClInclude Include="..\source\parallel\device_memory.h" />
     <ClInclude Include="..\source\parallel\device_scope.h" />
     <ClCompile Include="..\source\parallel\device_work.cpp" />
-    <ClCompile Include="..\source\parallel\device_work_cartesian.cpp" />
-    <ClCompile Include="..\source\parallel\device_work_ebr.cpp" />
     <ClCompile Include="..\source\parallel\device_work_faces.cpp" />
-    <ClCompile Include="..\source\parallel\device_work_general.cpp" />
     <ClCompile Include="..\source\parallel\device_work_implicit.cpp" />
-    <ClCompile Include="..\source\parallel\device_work_nodal.cpp" />
-    <ClCompile Include="..\source\parallel\device_work_packed.cpp" />
     <ClCompile Include="..\source\parallel\device_work_transport.cpp" />
-    <ClCompile Include="..\source\parallel\device_work_unpacked.cpp" />
-    <ClCompile Include="..\source\parallel\device_work_weno.cpp" />
     <ClInclude Include="..\source\parallel\backend.h" />
     <ClInclude Include="..\source\parallel\device_platform.h" />
     <ClCompile Include="..\source\parallel\device_runtime.cpp" />

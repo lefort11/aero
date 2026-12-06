@@ -7,14 +7,9 @@
 #include <algorithm>
 #include "../../source/io/visualization/tecplot.h"
 #include "../../source/io/submesh.h"
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <sys/stat.h>
-#endif
+#include "../../source/io/field_history.h"
+#include "../../source/io/number_codec.h"
+#include "../../source/io/output_paths.h"
 #include <limits>
 #include <ostream>
 
@@ -22,31 +17,6 @@ namespace aero {
 namespace visfield {
 using tecplot::ExportError;
 namespace {
-// Проверяем идентификатор файла, чтобы распознать также относительный путь и ссылки.
-bool same_file(const char* input, const char* output) {
-#ifdef _WIN32
-    // Определяет файловую идентичность путей для защиты исходных данных от перезаписи.
-    const auto identify = [](const char* path, BY_HANDLE_FILE_INFORMATION& info) {
-        HANDLE h = CreateFileA(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                               nullptr, OPEN_EXISTING, 0, nullptr);
-        if (h == INVALID_HANDLE_VALUE) {
-            const auto error = GetLastError();
-            if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return false;
-            throw ExportError(std::string("Cannot inspect file: ") + path);
-        }
-        const bool ok = GetFileInformationByHandle(h, &info) != 0;
-        CloseHandle(h);
-        if (!ok) throw ExportError(std::string("Cannot identify file: ") + path);
-        return true;
-    };
-    BY_HANDLE_FILE_INFORMATION a{}, b{};
-    return identify(input, a) && identify(output, b) && a.dwVolumeSerialNumber == b.dwVolumeSerialNumber &&
-           a.nFileIndexHigh == b.nFileIndexHigh && a.nFileIndexLow == b.nFileIndexLow;
-#else
-    struct stat a{}, b{};
-    return stat(input, &a) == 0 && stat(output, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
-#endif
-}
 // Печатает синтаксис запуска и доступные параметры утилиты.
 void usage(std::ostream& out) {
     out << "Usage: visfield MESH OUTPUT.{plt,vtk} [--threads N]\n"
@@ -57,6 +27,7 @@ void usage(std::ostream& out) {
            "              With name.fields, defaults to name.plt beside the snapshot.\n"
            "  --threads N Positive thread count (default: OpenMP runtime settings).\n"
            "  --transient Write Tecplot time strands for animation (default: static zones).\n"
+           "  --frame N   Export zero-based frame N from a surface history (default: last complete).\n"
            "  -h, --help  Show this help.\n\n"
            "Mesh SHA-256 must match. Coordinates use the original mesh units.\n"
            "A successful export replaces an existing output file.\n"
@@ -114,6 +85,8 @@ int run_cli(int argc, const char* const* argv, std::ostream& out, std::ostream& 
             return 1;
         }
         tecplot::Options options;
+        bool frame_requested=false;
+        std::uint64_t frame=0;
         options.time_strands = false; // Обычный запуск экспортирует один снимок для работы с отдельными зонами.
         for (int i = end_paths; i < argc; ++i) {
             const std::string flag = argv[i];
@@ -121,6 +94,10 @@ int run_cli(int argc, const char* const* argv, std::ostream& out, std::ostream& 
                 options.threads = positive(argv[++i]);
             else if (flag == "--transient" && !options.time_strands)
                 options.time_strands = true;
+            else if (flag=="--frame" && !frame_requested && i+1<argc) {
+                frame=number_codec::parse_decimal(argv[++i],[](const char* why){throw ExportError(why);});
+                frame_requested=true;
+            }
             else {
                 usage(err);
                 return 1;
@@ -132,6 +109,7 @@ int run_cli(int argc, const char* const* argv, std::ostream& out, std::ostream& 
         // действует прежний вызов «сетка, выход». Три пути всегда заданы явно.
         const bool default_output = end_paths == 3 && has_extension(argv[2], ".fields");
         const bool with_fields = end_paths == 4 || default_output;
+        if (frame_requested && !with_fields) throw ExportError("--frame requires a field history");
         const std::string path = default_output ? visualization_filename(argv[2], ".plt") : argv[end_paths - 1];
         const bool vtk_output = has_extension(path, ".vtk");
         if (options.time_strands && (!with_fields || vtk_output))
@@ -141,7 +119,16 @@ int run_cli(int argc, const char* const* argv, std::ostream& out, std::ostream& 
         const std::string input = argv[1];
         const Mesh mesh = has_extension(input, ".submesh") ? Submesh::read(input).mesh : Mesh::read(input);
         if (with_fields) {
-            const FieldSnapshot fields = FieldSnapshot::read(argv[2]);
+            FieldSnapshot fields;
+            if (FieldHistoryReader::matches(argv[2])) {
+                FieldHistoryReader history(argv[2]);
+                if (!history.frames()) throw ExportError("No complete frames in field history");
+                if (history.incomplete_tail()) err<<"Ignoring incomplete final history frame\n";
+                fields=history.read(frame_requested ? frame : history.frames()-1);
+            } else {
+                if (frame_requested) throw ExportError("--frame requires a field history");
+                fields=FieldSnapshot::read(argv[2]);
+            }
             if (vtk_output) export_vtk(path, mesh, &fields);
             else tecplot::write(path, mesh, fields, options);
             out << "Written: " << path << "; dimension=" << fields.dimension << ", cells=" << fields.counts[3]

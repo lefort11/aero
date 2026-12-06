@@ -10,11 +10,13 @@ visfield — экспорт в бинарные Tecplot 360 и VTK Legacy
   bin/visfield.exe grid.mesh grid.vtk
   bin/visfield.exe grid.mesh result_000100.fields result_000100.vtk
   bin/visfield.exe slice.submesh slice.fields slice.vtk
+  bin/visfield.exe panel.mesh history.fields frame.vtk --frame 12
   bin/visfield.exe --help
 
 Аргументы командной строки:
   MESH        внутренняя сетка AEROMESH v2/v3 или файл среза .submesh
-  FIELDS      необязательный файл полей AEROFIELDS v1
+  FIELDS      одиночный снимок AEROFIELDS v1 или поверхностная история AEROFH02.
+  --frame N   индекс кадра истории с нуля. По умолчанию читается последний полный кадр.
   OUTPUT      выходной путь. Расширение .vtk выбирает VTK, .plt — Tecplot.
               Для входного name.fields выходной путь можно опустить. В том же каталоге
               появится name.plt. Например, out/jet.0002.fields даст out/jet.0002.plt.

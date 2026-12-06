@@ -98,9 +98,9 @@ struct Transport {
         }
     }
     // Добавляет вклад упакованной плотной диффузионной строки.
-    template<unsigned neighbours>
-    AERO_HOST_DEVICE void add_dense(const DiffusionCell* blocks,RowRange row,double w,
+    AERO_HOST_DEVICE void element_diffusion(const DiffusionCell* blocks,RowRange row,double w,
                                     double& diffusion,double& diagonal) const {
+        const unsigned neighbours = sa.diffusion.short_blocks ? 3u : static_cast<unsigned>(DiffusionCell::neighbours);
         for (auto pos=row.first;pos<row.end;++pos) {
             const auto& block=blocks[pos];
             const double mean=sa.diffusion.element_mean[block.element];
@@ -110,14 +110,6 @@ struct Transport {
             diffusion+=mean*jump;
             diagonal+=::fabs(mean)*block.diagonal;
         }
-    }
-    // У треугольника и четырёхугольника не более трёх соседей в элементе.
-    // Таблица хранит семь мест для смешанных сеток. Здесь длина фактического
-    // цикла известна при компиляции, поэтому нулевые заполнители не загружаются.
-    AERO_HOST_DEVICE void element_diffusion(const DiffusionCell* blocks,RowRange row,double w,
-                                            double& diffusion,double& diagonal) const {
-        if (sa.diffusion.short_blocks) add_dense<3>(blocks,row,w,diffusion,diagonal);
-        else add_dense<7>(blocks,row,w,diffusion,diagonal);
     }
     // Добавляет диффузионные вклады объёмных элементов AES.
     template<bool host>
@@ -165,13 +157,10 @@ struct Transport {
             add_pairs(stencil.terms,row,stride,base_element,base_node,w,diffusion,diagonal);
         }
     }
-    // Собирает одну строку диффузии внутри элемента. На гексаэдре число пар
-    // известно при компиляции. Периодические копии обрабатывает общий коэффициент.
-    template<unsigned vertices>
+    // Обходит вершины элемента в порядке сетки, включая его периодические копии.
     AERO_HOST_DEVICE void diffuse_cell(const viscosity::CellView& cell,unsigned local,double w,
                                        double& jump,double& absolute_sum) const {
-        const unsigned local_vertices=vertices ? vertices : cell.count;
-        for (unsigned j=0;j<local_vertices;++j) {
+        for (unsigned j=0;j<cell.count;++j) {
             const double weight=diffusion_weight(shared_geometry,cell,local,j,heat_to_diffusion);
             if (weight==0.) continue;
             jump+=weight*(sa.w[cell.node[j]]-w);
@@ -187,8 +176,7 @@ struct Transport {
             const unsigned local=static_cast<unsigned>(entry%8);
             const auto& cell=cells[e];
             double jump=0., absolute_sum=0.;
-            if (cell.count==8) diffuse_cell<8>(cell,local,w,jump,absolute_sum);
-            else diffuse_cell<0>(cell,local,w,jump,absolute_sum);
+            diffuse_cell(cell,local,w,jump,absolute_sum);
             const double mean=sa.diffusion.element_mean[e];
             rate+=mean*jump;
             if (collect_cfl) diagonal+=::fabs(mean)*absolute_sum;
@@ -196,7 +184,7 @@ struct Transport {
     }
     // Схема первого порядка по потоку массы сохраняет постоянное nu_tilde и при
     // переменной плотности. На втекании используем набегающий поток, на вытекании — значение узла.
-    template <unsigned d, bool reuse_gas, bool host, bool axial,bool shared=false>
+    template <bool reuse_gas, bool host, bool axial,bool shared=false>
     AERO_HOST_DEVICE void assemble_sa_row(MeshIndex k, bool save_rotation) const {
         const auto i = node(k);
         // Первый обход на новом газе собирает длину DDES в том же узле, где
@@ -214,8 +202,8 @@ struct Transport {
         const auto faces = shared ? gas_faces.row(i) : sa.face_rows[i];
         for (auto pos = faces.first; pos < faces.end; pos += (host ? 1 : sa.face_stride)) {
             const AxisFace compact=axial ? sa.axis_faces[pos] : AxisFace{};
-            const FaceTerm general = shared ? gas_faces.read(i,pos,edges,d) :
-                                     !axial && !host && sa.face_columns.area ? sa.face_columns.read<d>(pos) :
+            const FaceTerm general = shared ? gas_faces.read(i,pos,edges,dim) :
+                                     !axial && !host && sa.face_columns.area ? sa.face_columns.read(pos,dim) :
                                      axial ? FaceTerm{} : sa.face_terms[pos];
             const FaceTerm* face=&general;
             const residual_detail::OrientedFace orientation{axial ? compact.side_axis/4 : face->encoded};
@@ -252,20 +240,20 @@ struct Transport {
             }
             double jump_u[3]{};
             if (!reuse_gas && edge)
-                for (unsigned n=0;n<d;++n) jump_u[n]=gas_nodes[j].velocity[n]-gas.velocity[n];
+                for (unsigned n=0;n<dim;++n) jump_u[n]=gas_nodes[j].velocity[n]-gas.velocity[n];
             // На осевой площадке ненулевая только одна колонка градиента.
             const unsigned first=axial ? compact.side_axis%4 : 0;
-            const unsigned end=axial ? first+1 : d;
+            const unsigned end=axial ? first+1 : dim;
             for (unsigned m=first;m<end;++m) {
                 const double area=axial ? compact.area : face->area[m];
                 dw[m]+=area*jump;
                 if (!reuse_gas && edge)
-                    for (unsigned n=0;n<d;++n) velocity_gradient(n,m)+=area*jump_u[n];
+                    for (unsigned n=0;n<dim;++n) velocity_gradient(n,m)+=area*jump_u[n];
             }
         }
         const double inv_volume = reciprocal(volume[i]);
         double grad2 = 0.;
-        for (unsigned m = 0; m < d; ++m) {
+        for (unsigned m = 0; m < dim; ++m) {
             const double derivative = dw[m] * inv_volume;
             grad2 += derivative * derivative;
         }
@@ -277,7 +265,7 @@ struct Transport {
         diagonal+=diffusion_diagonal*inverse_density;
         // Пока Ньютон уточняет только рабочую вязкость, поле скорости неизменно.
         const double frequency=reuse_gas ? sa.frequency[i] :
-            production_frequency<d>(velocity_gradient,inv_volume);
+            production_frequency(dim,velocity_gradient,inv_volume);
         if (!reuse_gas && save_rotation)
             sa.frequency[i] = frequency;
         // В DDES меняется длина во всех членах источника SA. Скорость фиксирована
@@ -294,20 +282,11 @@ struct Transport {
     }
     // Геометрия площадок едина для всей подобласти. У осевой площадки
     // нужна одна компонента площади, у произвольной — все компоненты.
-    template<unsigned d,bool reuse_gas,bool host=false>
-    AERO_HOST_DEVICE void residual_row(MeshIndex k,bool save_rotation) const {
-        if (!host && !sa.face_rows) assemble_sa_row<d,reuse_gas,host,false,true>(k,save_rotation);
-        else if (sa.axis_faces) assemble_sa_row<d,reuse_gas,host,true>(k,save_rotation);
-        else assemble_sa_row<d,reuse_gas,host,false>(k,save_rotation);
-    }
-    // Вычисляет полную невязку переноса SA для выбранного узла.
-    template <bool reuse_gas> AERO_HOST_DEVICE void residual(MeshIndex k, bool save_rotation) const {
-        if (dim == 3)
-            residual_row<3, reuse_gas>(k, save_rotation);
-        else if (dim == 2)
-            residual_row<2, reuse_gas>(k, save_rotation);
-        else
-            residual_row<1, reuse_gas>(k, save_rotation);
+    template<bool reuse_gas,bool host=false>
+    AERO_HOST_DEVICE void residual(MeshIndex k,bool save_rotation) const {
+        if (!host && !sa.face_rows) assemble_sa_row<reuse_gas,host,false,true>(k,save_rotation);
+        else if (sa.axis_faces) assemble_sa_row<reuse_gas,host,true>(k,save_rotation);
+        else assemble_sa_row<reuse_gas,host,false>(k,save_rotation);
     }
 };
 enum class Operation {
@@ -485,9 +464,9 @@ struct Step {
     }
     // После изменения nu_tilde считаем строку заново и сразу используем
     // полученную правую часть для нормы BDF. Отдельный проход по полю не нужен.
-    template<unsigned dim,bool host>
+    template<bool host>
     AERO_HOST_DEVICE double updated_defect(MeshIndex k) const {
-        transport.residual_row<dim,true,host>(k,false);
+        transport.residual<true,host>(k,false);
         return magnitude(Norm::Bdf,k);
     }
     // Возвращает модуль величины SA, выбранной для контроля сходимости.

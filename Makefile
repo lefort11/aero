@@ -3,7 +3,7 @@
 CXX = g++
 # Исполнитель Kokkos задаётся один раз для солвера, библиотек и тестов.
 # Обычный make в Windows выпускает тот же GPU+MPI солвер, что и make aero.
-default_solver_build := $(and $(filter Windows_NT,$(OS)),$(filter aero,$(or $(MAKECMDGOALS),aero)))
+default_solver_build := $(and $(filter Windows_NT,$(OS)),$(filter aero fwh,$(or $(MAKECMDGOALS),aero)))
 KOKKOS_BACKEND ?= $(if $(default_solver_build),cuda,cpu)
 ifneq ($(filter $(KOKKOS_BACKEND),cuda hip),)
 kokkos_gpu := 1
@@ -253,6 +253,8 @@ include utils/visfield/visfield.mk
 include source/parallel/mpi.mk
 include utils/meshdec/meshdec.mk
 include utils/submesh/submesh.mk
+include utils/fwh/fwh.mk
+include utils/fwh_combine/fwh_combine.mk
 
 include source/reconstruction/reconstruction.mk
 

@@ -86,7 +86,7 @@ bool prepare_case_geometry(RunSettings& run, const MeshPartition& partition, con
                                                run.background.rho, run.background.p,
                                                {run.background.velocity[0],run.background.velocity[1],run.background.velocity[2]}};
         geometry.boundaries = read_case_boundaries(run.boundary_path, physical, run.background.active(),
-                                                   &run.input_warnings, temperature);
+                                                   &run.input_warnings, temperature, run.ambient, run.mach_inf);
         if (single && run.directories.interactive) {
             std::cout << "Accepted boundary settings\n" << settings_text(run.boundary_path);
         }

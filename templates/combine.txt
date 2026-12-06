@@ -1,0 +1,21 @@
+# Запуск из командной строки: fwh_combine combine.txt
+# Пути к сигналам и результатам отсчитываются от каталога этого файла.
+[signals]
+inner_side  = "signals/inner_side.tsv"
+inner_cap   = "signals/inner_cap.tsv"
+
+outer_left  = "signals/outer_left.tsv"
+outer_right = "signals/outer_right.tsv"
+outer_cap   = "signals/outer_cap.tsv"
+
+[operations]
+# Вклады кусков складываются со знаком для каждого момента и микрофона.
+inner   = sum(inner_side, inner_cap)
+outer   = sum(outer_left, outer_right, outer_cap)
+# Равный вес каждой замкнутой поверхности независимо от числа кусков.
+average = mean(inner, outer)
+
+[write]
+# Эта секция задаёт полный список выходных файлов. outer остаётся в памяти.
+inner   = "results/inner.dat"
+average = "results/average.dat"

@@ -35,11 +35,11 @@ void publish_zone_files(StagedFieldFile& native, const std::string& path, const 
     auto vtk_file = zone.vtk ? stage_visualization(path, false, mesh, snapshot, columns.get()) : nullptr;
     columns.reset(); // Windows требует закрыть поток перед переименованием файла.
     try {
-        if (plt) plt->publish(!zone.multi);
-        if (vtk_file) vtk_file->publish(!zone.multi);
-        native.publish(!zone.multi);
+        if (plt) plt->publish(!zone.numbered());
+        if (vtk_file) vtk_file->publish(!zone.numbered());
+        native.publish(!zone.numbered());
     } catch (...) {
-        if (zone.multi) {
+        if (zone.numbered()) {
             if (plt) plt->withdraw();
             if (vtk_file) vtk_file->withdraw();
         }
@@ -56,6 +56,6 @@ void write_zone_files(const std::string& directory, const OutputZone& zone,
     StagedFieldFile native(path);
     snapshot.write(native.temporary(), zone.format);
     if (zone.visualize()) publish_zone_files(native, path, zone, mesh, snapshot);
-    else native.publish(!zone.multi);
+    else native.publish(!zone.numbered());
 }
 }

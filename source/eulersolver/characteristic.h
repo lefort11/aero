@@ -28,14 +28,13 @@ KOKKOS_FORCEINLINE_FUNCTION void project_normal_waves(unsigned d, const double* 
 }
 
 // Проецирует вектор на волны, используя заранее проверенные базис Роу и единичную нормаль.
-template <unsigned fixed_dimension = 0, bool full_basis = true, class Basis>
-KOKKOS_FORCEINLINE_FUNCTION EulerStatus project_characteristic(const Basis& basis, const double* n,
+KOKKOS_FORCEINLINE_FUNCTION EulerStatus project_characteristic(const EulerRoeBasis& basis, const double* n,
                                                            double gamma, double kinetic, const double* u,
                                                            double* w, double inverse_sound = 0) {
-    const unsigned d = fixed_dimension ? fixed_dimension : basis.dimension;
+    const unsigned d = basis.dimension;
     double momentum[3] = {}, result[5] = {};
     project_normal_waves(d, basis.velocity, n, gamma, kinetic, basis.sound_speed, inverse_sound, u, momentum, result);
-    for (unsigned t = 0; full_basis && t + 1 < d; ++t)
+    for (unsigned t = 0; t + 1 < d; ++t)
         for (unsigned k = 0; k < d; ++k)
             result[2 + t] += basis.coefficient(k + 1, 2 + t) * momentum[k];
     for (unsigned c = 0; c < d + 2; ++c)
@@ -48,10 +47,8 @@ KOKKOS_FORCEINLINE_FUNCTION EulerStatus project_characteristic(const Basis& basi
 
 // Восстанавливает U = R·W. В расчёте рёбер build_roe_basis уже проверил матрицу.
 // Если вызывающий код передал неконечный элемент, он попадёт в результат и будет обнаружен до записи.
-template <unsigned fixed_width = 0, class Basis>
-KOKKOS_FORCEINLINE_FUNCTION EulerStatus expand_characteristic(unsigned width, const Basis& basis,
+KOKKOS_FORCEINLINE_FUNCTION EulerStatus expand_characteristic(unsigned count, const EulerRoeBasis& basis,
                                                            const double* waves, double* state) {
-    const unsigned count = fixed_width ? fixed_width : width;
     double result[5] = {};
     for (unsigned r = 0; r < count; ++r) {
         // Элементы одной строки R лежат подряд. Порядок сложения волн тот же для CPU и GPU.

@@ -4,6 +4,7 @@
 #include "output_settings.h"
 #include "flow_values.h"
 #include <functional>
+#include <map>
 
 namespace aero {
 // Публикует готовый снимок одной операцией. При ошибке сохраняется предыдущий выходной файл.
@@ -34,6 +35,14 @@ private:
 Field output_field(const std::string& name);
 
 // Все зоны используют общую последовательность принятых шагов и моментов записи.
+struct FieldAverage {
+    std::uint64_t count = 0;
+    unsigned columns = 0;
+    std::vector<double> sums;
+    std::uint64_t last_sample = 0;
+    void sample(std::uint64_t step, const FieldRows&, const std::vector<std::size_t>& slots, std::size_t nodes);
+};
+
 class OutputSchedule {
 public:
     // Создаёт расписание зон и выбирает их столбцы по размерности задачи.
@@ -42,14 +51,17 @@ public:
     void resume(std::uint64_t step, double time);
     // Ограничивает шаг ближайшим сроком записи активной зоны.
     double limit_dt(double time, double candidate) const;
+    double next_deadline(double time) const;
     // Проверяет, наступил ли шаг или физическое время записи зоны.
-    bool due(std::uint64_t step, double time) const;
+    bool due(std::uint64_t step, double time, bool final_field = false) const;
+    bool only_surface_gas_due(std::uint64_t step, double time) const;
     // Проверяет, понадобится ли столбец хотя бы одной зоне именно в этом снимке.
     bool column_due(unsigned column, std::uint64_t step, double time, bool final_field) const;
     // Записывает одну зону с выбранными столбцами.
-    using Writer = std::function<void(const OutputZone&, const std::vector<unsigned>& columns)>;
+    using Writer = std::function<void(const OutputZone&, const std::vector<unsigned>& columns, bool sample, bool publish)>;
     // Проверяет наличие активных зон вывода.
     bool has_zones() const { return !zones_.empty(); }
+    bool uses_average(const std::string& key) const;
     // Записывает зоны, срок которых наступил на принятом шаге.
     void write_due(std::uint64_t step, double time, const Writer& writer, bool final_field = false);
 
@@ -62,10 +74,15 @@ private:
         std::vector<unsigned> columns;
         // Следующий интервал расписания и последний записанный шаг.
         std::uint64_t next_tick = 1, last_step = 0;
+        std::uint64_t window = 1;
+        bool wrote = false;
+        double window_end() const;
+        bool closing(double time) const;
+        bool sampling(std::uint64_t step, double time) const;
         // Вычисляет ближайшее физическое время записи зоны по целочисленному номеру срока.
         double deadline() const;
         // Проверяет, наступил ли шаг или физическое время записи зоны.
-        bool due(std::uint64_t step, double time) const;
+        bool due(std::uint64_t step, double time, bool final_field = false) const;
     };
     // Состояние расписания отдельно по зонам.
     std::vector<Zone> zones_;
@@ -111,6 +128,10 @@ public:
 private:
     // Записывает поля текущего процесса по расписанию.
     LocalFieldOutput local_;
+    std::map<std::string, FieldAverage> averages_;
+    std::vector<std::size_t> slots_;
+    double gamma_;
+    unsigned dimension_;
 };
 }
 #endif

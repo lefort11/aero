@@ -1,7 +1,7 @@
 #include "../timestep/local_rate_limit.h"
 #include "../timestep/steady_step_spread.h"
 #include "../../tests/test_mesh.h"
-#include "residual_detail.h"
+#include "split_flux.h"
 #include "../aero/compact_slopes.h"
 #include "../reconstruction/device_stencil.h"
 #include "../parallel/upload_compact.h"
@@ -576,9 +576,9 @@ void first_order_side_flux() {
         if (mask & 4) std::copy_n(u+4, 4, expected.right);
         EulerFluxResult reference{}, result{};
         face.use_nodal_traces = 0;
-        require(finish_edge_flux<true,true>(g, face, u, u+4, base, expected, nullptr, reference), "reference flux");
+        require(finish_edge_flux(g, face, u, u+4, base, expected, nullptr, reference), "reference flux");
         face.use_nodal_traces = mask;
-        require(finish_edge_flux<true,true>(g, face, u, u+4, base, actual, nullptr, result), "marked flux");
+        require(finish_edge_flux(g, face, u, u+4, base, actual, nullptr, result), "marked flux");
         for (unsigned k = 0; k < 4; ++k) near(result.flux[k], reference.flux[k]);
         near(result.max_wave_speed, reference.max_wave_speed);
     }
@@ -807,6 +807,87 @@ void shared_characteristic_mp5() {
                 require(double_bits(reference.flux[k])==double_bits(result.flux[k]),"MP5 shared flux bits");
             require(reference.max_wave_speed==result.max_wave_speed,"MP5 shared wave speed");
         }
+    }
+}
+
+// Считаем фактически собранные строки до применения ограничителя.
+struct SlopeCountingReader : residual_detail::Reader {
+    unsigned& count;
+    SlopeCountingReader(const Reader& reader, unsigned& calls) : Reader(reader), count(calls) {}
+};
+bool project_slope(const SlopeCountingReader& r, bool characteristic, double* slope) {
+    ++r.count;
+    return residual_detail::project_slope(r,characteristic,slope);
+}
+
+void shared_mpweno_traces() {
+    using namespace residual_detail;
+    const Surface face{2,3,0,{1.,.5,-.75},1.,0};
+    // Дальняя левая строка использует три опоры, остальные — взвешенные двухузловые разности.
+    const ReconstructionIndex owners[]={2,3}, offsets[]={0,2,4,6,9,11,13,15,17};
+    const ReconstructionIndex nodes[]={2,3, 1,2, 3,4, 0,1,2, 2,3, 3,4, 1,2, 4,5};
+    const double weights[]={-1.,1., -.8,.8, -1.2,1.2, -.75,.5,.25, -1.,1., -1.2,1.2, -.8,.8, -.9,.9};
+    const double epsilon[]={.01,.02};
+    const unsigned char active_orders[]={3,5};
+    unsigned char orders[2];
+    Geometry g{};
+    g.nodes=6; g.faces=g.edges=1; g.surfaces=&face;
+    auto& st=g.stencil;
+    st.node_count=g.nodes; st.edge_count=1; st.row_owner=owners;
+    st.slope_offsets=offsets; st.slope_nodes=nodes; st.slope_weights=weights;
+    st.weno_order=orders; st.weno_epsilon_scale=epsilon;
+    for (unsigned d : {1u,2u,3u}) {
+        g.dim=d;
+        const unsigned width=g.components();
+        Values field(g.nodes*width);
+        for (unsigned n=0;n<g.nodes;++n)
+            for (unsigned k=0;k<width;++k)
+                field[n*width+k]=(k==0 ? 1. : k==width-1 ? 3. : 0.)+.21*std::sin(.53*(n+1)*(k+1));
+        g.options=ResidualOptions(ResidualVariables::Characteristic,ResidualSolver::Roe,1.4);
+        euler_detail::InterfaceGas gas;
+        EulerRoeBasis basis;
+        require(edge_gas(g,0,face,field.data()+2*width,field.data()+3*width,gas) &&
+                prepare_edge_basis(g,face,gas,basis),"MPWENO5 test basis");
+        for (auto left : active_orders) for (auto right : active_orders) {
+            orders[0]=left; orders[1]=right;
+            for (auto vars : {ResidualVariables::Characteristic,ResidualVariables::Conservative,ResidualVariables::Flux})
+            for (bool correction : {false,true}) {
+                st.mp5={false,true,correction,4.};
+                unsigned calls=0;
+                SlopeCountingReader reader({g,field.data(),face,basis,gas.normal,vars},calls);
+                EdgeTraces original,paired;
+                st.matching_edge_slopes=false;
+                require(reconstruct_edge_traces(reader,0,original),"MPWENO5 separate traces");
+                require(calls==weno_slope_count(left)+weno_slope_count(right),"separate slope count");
+                calls=0;
+                st.matching_edge_slopes=true;
+                require(reconstruct_edge_traces(reader,0,paired),"MPWENO5 paired traces");
+                require(calls==3u+unsigned(left==5)+unsigned(right==5),"shared slope count");
+                for (unsigned k=0;k<width;++k) {
+                    near(paired.left[k],original.left[k]);
+                    near(paired.right[k],original.right[k]);
+                }
+            }
+        }
+        // Сравниваем полный путь через поток ребра с независимым обходом обеих сторон.
+        // Одна и та же длинная строка читается из CSR и из списка исключений компактного шаблона.
+        orders[0]=orders[1]=5;
+        st.matching_edge_slopes=false;
+        const auto sparse=st;
+        EulerFluxResult reference{};
+        require(integrated_edge_flux(g,0,field.data(),reference),"separate MPWENO5 edge flux");
+        CompactSlopes storage;
+        storage.prepare(sparse);
+        for (bool compact : {false,true}) {
+            st=sparse;
+            st.matching_edge_slopes=true;
+            if (compact) require(storage.bind(st)==1,"one compact slope exception");
+            EulerFluxResult result{};
+            require(integrated_edge_flux(g,0,field.data(),result),"full MPWENO5 edge flux");
+            for (unsigned k=0;k<width;++k) near(result.flux[k],reference.flux[k]);
+            near(result.max_wave_speed,reference.max_wave_speed);
+        }
+        st=sparse;
     }
 }
 
@@ -1041,16 +1122,16 @@ void relative_stencil_rows() {
     }
 }
 
-// Специализированное CUDA-ядро должно считать ту же WENO3 для всех переменных,
-// включая неполные стороны, локальный первый порядок и ограничение следов.
-void pure_weno_flux() {
+// Продлеваем одномерное поле на 2D и 3D. Вдоль оси x все три реконструкции
+// должны совпасть: добавленные поперечные импульсы и потоки равны нулю.
+void weno_flux_dimensions() {
     using namespace residual_detail;
-    Surface face{2,3,0,{1./3.,2./3.,2./3.},1.,0};
+    Surface face{2,3,0,{1.,0.,0.},1.,0};
     const TwoNodeSlope pairs[]={{2,3,1.},{1,2,.8},{3,4,1.2}};
     unsigned char orders[2]={3,3};
     const double epsilon[]={.01,.02};
     Geometry g{};
-    g.dim=3; g.nodes=6; g.faces=g.edges=1; g.surfaces=&face;
+    g.nodes=6; g.faces=g.edges=1; g.surfaces=&face;
     g.options=ResidualOptions(ResidualVariables::Characteristic,ResidualSolver::Roe,1.4);
     auto& s=g.stencil;
     s.node_count=6; s.edge_count=1; s.owner_edges=&face;
@@ -1061,15 +1142,73 @@ void pure_weno_flux() {
         g.options.variables=variables;
         orders[0]=static_cast<unsigned char>(left); orders[1]=static_cast<unsigned char>(right);
         face.use_nodal_traces=static_cast<unsigned char>(mask);
-        double field[30];
-        for (unsigned n=0;n<6;++n) for (unsigned c=0;c<5;++c)
-            field[5*n+c]=(c==0 ? 1. : (c==4 ? 3. : 0.))+.15*std::sin(.23*(n+1)*(c+1));
-        EulerFluxResult reference{}, result{};
-        require(integrated_edge_flux(g,0,field,reference),"generic WENO flux");
-        require(integrated_edge_flux<false,false,0,false,false,3>(g,0,field,result),"pure WENO3 flux");
-        for (unsigned c=0;c<5;++c)
-            require(double_bits(reference.flux[c])==double_bits(result.flux[c]),"pure WENO3 flux bits");
-        require(reference.max_wave_speed==result.max_wave_speed,"pure WENO3 wave speed");
+        EulerFluxResult reference{};
+        for (unsigned d=1; d<=3; ++d) {
+            g.dim=d;
+            const unsigned width=g.components();
+            Values field(g.nodes*width,0.);
+            for (unsigned node=0; node<g.nodes; ++node) {
+                double* state=g.node_row(field.data(),node);
+                state[0]=1.+.15*std::sin(.23*(node+1));
+                state[1]=.15*std::sin(.46*(node+1));
+                state[d+1]=3.+.15*std::sin(.69*(node+1));
+            }
+            EulerFluxResult result{};
+            require(integrated_edge_flux(g,0,field.data(),result),"WENO flux");
+            require(result.components==width,"active WENO components");
+            if (d==1) reference=result;
+            near(result.flux[0],reference.flux[0]);
+            near(result.flux[1],reference.flux[1]);
+            near(result.flux[d+1],reference.flux[2]);
+            for (unsigned k=2; k<=d; ++k) near(result.flux[k],0.);
+            near(result.max_wave_speed,reference.max_wave_speed);
+        }
+    }
+}
+
+// Эталон полного шаблона до объединения размерностей. Строки содержат пять
+// компонент потока (с дополнением нулями) и скорость волны на наклонном ребре.
+void full_split_flux_dimensions() {
+    const double expected[2][3][6]={
+        {{.18286584170134088,1.3692643047873021,.82647805176069356,0.,0.,1.6153550431947781},
+         {.13603356953703316,1.218896490314666,.58566108496517477,.62178610722397076,0.,1.5095197757808194},
+         {-.022375485425093128,.95809209424017494,.47586438179568552,-.71758932063850611,-.07904300942310054,1.3550370616600886}},
+        {{.19192412787797658,1.3730730901980912,.83372813675543289,0.,0.,1.6153550431947781},
+         {.14001313764921314,1.2225700411982308,.59038386416648847,.60797997973940721,0.,1.5095197757808194},
+         {-.018848970605502266,.95432311598915065,.47958549407087325,-.72157224286483634,-.0811328088325063,1.3550370616600886}}
+    };
+    using namespace residual_detail;
+    Surface face{2,3,0,{1.,0.5,-0.75},1.,0};
+    const TwoNodeSlope neighbours[]={{1,2,.8},{3,4,1.2},{0,1,.75},{4,5,.9}};
+    const unsigned char orders[]={5,5};
+    const double epsilon[]={.01,.02};
+    Geometry g{};
+    g.nodes=6; g.faces=g.edges=1; g.surfaces=&face;
+    auto& stencil=g.stencil;
+    stencil.node_count=6; stencil.edge_count=1; stencil.owner_edges=&face;
+    stencil.weno_order=orders; stencil.weno_epsilon_scale=epsilon;
+    stencil.pairs=neighbours; stencil.shared_edge_slopes=true; stencil.central_from_edges=true;
+    for (unsigned mode=0; mode<2; ++mode) {
+        g.options=ResidualOptions(ResidualVariables::CharacteristicFlux,
+                                  mode ? ResidualSolver::Roe : ResidualSolver::LocalLF,1.4);
+        stencil.mp5={mode==0,mode==1,true,4.};
+        for (unsigned d=1; d<=3; ++d) {
+            g.dim=d;
+            std::vector<double> field(g.nodes*g.components());
+            for (unsigned n=0; n<g.nodes; ++n) {
+                double* state=g.node_row(field.data(),n);
+                state[0]=1.+.037*n;
+                for (unsigned k=1; k<=d; ++k)
+                    state[k]=.053*(1+n)*(k%2 ? 1. : -.7)+.035*((k+n)%3);
+                state[d+1]=3.+.16*n-.03*(n%2);
+            }
+            EulerFluxResult result{};
+            require(characteristic_flux(g,0,field.data(),result),"full split flux");
+            require(result.components==g.components(),"active split components");
+            for (unsigned k=0; k<result.components; ++k)
+                near(result.flux[k],expected[mode][d-1][k]);
+            near(result.max_wave_speed,expected[mode][d-1][5]);
+        }
     }
 }
 
@@ -1345,12 +1484,14 @@ int main(int argc, char** argv) {
         first_order_side_flux();
         trace_limiter_test();
         shared_characteristic_mp5();
+        shared_mpweno_traces();
         compact_linear_indices();
         compact_geometry_indices();
         split_ebr_geometry();
         compact_stencil_rows();
         relative_stencil_rows();
-        pure_weno_flux();
+        weno_flux_dimensions();
+        full_split_flux_dimensions();
         oblique_mp_limit();
         const int devices = ReconstructionContext::cuda_device_count();
         if (argc > 1 && aero_test::require_gpu_argument(argv[1]))

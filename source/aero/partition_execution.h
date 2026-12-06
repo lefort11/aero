@@ -13,12 +13,12 @@ KOKKOS_INLINE_FUNCTION void record_failed_node(const partition_detail::Grid& g, 
 }
 
 // Запускает поузловое обновление поля на выбранном контексте Kokkos.
-template <unsigned width, bool fused, class Space>
-void update_nodes(const Space& exec, partition_detail::Grid g, explicit_detail::Stage stage,
+template <bool fused, class Space>
+void advance_rows(const Space& exec, partition_detail::Grid g, explicit_detail::Stage stage,
                   double dt, bool save, const viscosity::Operator* material, const turbulence::View* sa) {
     for_indices(exec, "Aero: owned nodes", g.owned_count, KOKKOS_LAMBDA(Index k) {
-        if (!partition_detail::advance_owned_node<width,fused>(g.geometry, g.flux, g.volumes, g.owned, g.state,
-                                                              g.original, k, stage, dt, save, material, sa)) {
+        if (!partition_detail::advance_owned_node<fused>(g.geometry, g.flux, g.volumes, g.owned, g.state,
+                                                        g.original, k, stage, dt, save, material, sa)) {
             Kokkos::atomic_fetch_min(g.bad, Index(g.owned ? g.owned[k] : k));
             return;
         }
@@ -30,18 +30,6 @@ void update_nodes(const Space& exec, partition_detail::Grid g, explicit_detail::
             if (!ok) record_failed_node(g, node);
         }
     });
-}
-
-// Выбирает число компонент на весь пакет до входа в цикл по узлам.
-// Указатели на SA определяют, можно ли в том же проходе обновить турбулентное поле.
-template<bool fused,class Space>
-void advance_rows(const Space& exec,const Grid& grid,explicit_detail::Stage step,double dt,bool save,
-                  const viscosity::Operator* material,const turbulence::View* sa) {
-    switch (grid.geometry.dim) {
-    case 1: return update_nodes<3,fused>(exec,grid,step,dt,save,material,sa);
-    case 2: return update_nodes<4,fused>(exec,grid,step,dt,save,material,sa);
-    default: return update_nodes<5,fused>(exec,grid,step,dt,save,material,sa);
-    }
 }
 
 // Обменивает последовательность типизированных записей. Один индекс передаёт одну полную запись.

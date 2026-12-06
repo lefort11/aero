@@ -172,6 +172,8 @@ struct Fields {
     const double *pressure_rate = nullptr; // Мгновенная производная давления в неподвижном узле.
     // Данные вращения для вычисляемой диагностики.
     const double *rotation = nullptr;
+    const double* averaged = nullptr; // Accumulated rows in zone column order.
+    double average_count = 1.;
     const double *schlieren = nullptr; // Модуль пространственного градиента плотности.
 };
 // Теорема Гаусса: вклад в ротор равен векторному произведению площади

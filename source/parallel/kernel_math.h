@@ -39,10 +39,5 @@ KOKKOS_INLINE_FUNCTION void accumulate_infinity_norm(double component, double& l
     else if (magnitude > largest) largest = magnitude;
 }
 
-// Размерность известна до запуска параллельного цикла. Выбранная функция
-// специализируется на 1D, 2D или 3D без ветвления в каждой строке.
-template<class Launcher> inline Launcher for_dimension(unsigned dim, Launcher one, Launcher two, Launcher three) {
-    return dim == 1 ? one : (dim == 2 ? two : three);
-}
 }
 #endif

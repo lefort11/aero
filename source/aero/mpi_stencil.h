@@ -36,6 +36,7 @@ struct PartitionStencil {
     std::vector<double> epsilon_scale;
     // Порядок, доступный каждой стороне с учётом полноты геометрического шаблона.
     std::vector<unsigned char> weno_order;
+    bool matching_edge_slopes = false; // Обе стороны перенесены с одного исходного ребра.
     // Признаки использования узловых значений на сторонах.
     std::vector<unsigned char> nodal_traces;
     // Дополнительные состояния, которые надо получать от владельца для удалённых узлов шаблона.

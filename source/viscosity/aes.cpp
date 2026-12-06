@@ -619,8 +619,7 @@ void Aes::prepare(const MeshPartition& part, const PeriodicPartition* seam, cons
 // Формирует связи элементов с узлами для осреднения материальных коэффициентов.
 void Aes::prepare_material_vertices() {
     if (cells_.empty() || (!material_from_sa_ && !op_.computes_les())) return;
-    // Число вершин определяет специализацию ядра на обоих исполнителях.
-    // Обычная связность Cell уже содержит все нужные номера узлов.
+    // Для однородной сетки таблица материалов хранит одинаковое число вершин на ячейку.
     const auto count = cells_.front().count;
     if (count != 3 && count != 4 && count != 6 && count != 8) return;
     if (!std::all_of(cells_.begin(), cells_.end(), [=](const Cell& cell) { return cell.count == count; })) return;

@@ -233,11 +233,11 @@ void read_cells(detail::Builder& builder, const std::string& dir, bool hybrid, U
     topology.finish();
 }
 
-// Отдельная таблица связывает набор узлов внешней грани с числовой меткой и её именем.
-void read_boundaries(detail::Builder& builder, const std::string& dir, bool hybrid, U64 dim,
-                     U64 nodes_count, U64 boundary_count) {
+// В поверхностной сетке каждая запись bctopo задаёт ячейку с готовым контуром.
+void read_boundary_faces(detail::Builder& builder, const std::string& dir, bool hybrid, U64 dim,
+                         U64 nodes_count, U64 boundary_count, bool surface) {
     const std::map<U64, std::string> names =
-        boundary_count ? labels(join(dir, "label.txt")) : std::map<U64, std::string>();
+        boundary_count && !surface ? labels(join(dir, "label.txt")) : std::map<U64, std::string>();
     TextArray boundary(join(dir, "bctopo.msh"));
     std::set<detail::Nodes> seen;
     for (U64 f = 0; f < boundary_count; ++f) {
@@ -251,11 +251,15 @@ void read_boundaries(detail::Builder& builder, const std::string& dir, bool hybr
                 throw MeshError("another: boundary node index out of range");
         }
         const U64 tag = boundary.integer();
+        if (!seen.insert(detail::key(nodes)).second)
+            throw MeshError("another: duplicate boundary face");
+        if (surface) {
+            builder.cell(detail::cell_faces(100, nodes));
+            continue;
+        }
         const auto name = names.find(tag);
         if (name == names.end())
             throw MeshError("another: missing name for boundary label " + std::to_string(tag));
-        if (!seen.insert(detail::key(nodes)).second)
-            throw MeshError("another: duplicate boundary face");
         builder.mark(nodes, name->second);
     }
     boundary.finish();
@@ -275,7 +279,8 @@ Mesh read_another(const std::string& input, const Options& options) {
         throw MeshError("another: only 2D and 3D meshes are supported");
     const U64 nn = bounded(number(get(h, "num_node", "nn"))), ne = bounded(number(get(h, "num_elem", "nt"))),
               nb = bounded(number(get(h, "num_bndface", "nfacebc")));
-    if (!nn || !ne)
+    const bool surface = dim == 3 && ne == 0 && nb > 0;
+    if (!nn || (!ne && !surface))
         throw MeshError("another: empty volume/area mesh");
     for (const auto& pair : {std::make_pair("num_node_base", nn), std::make_pair("nnbase", nn),
                              std::make_pair("num_elem_base", ne), std::make_pair("ntbase", ne)}) {
@@ -292,13 +297,14 @@ Mesh read_another(const std::string& input, const Options& options) {
     if (type != h.end() && !hybrid && aero::lower_keyword(type->second) != "hex" && aero::lower_keyword(type->second) != "hexa" &&
         aero::lower_keyword(type->second) != "quad")
         throw MeshError("another: unsupported MeshType");
-    detail::Builder builder(static_cast<unsigned>(dim), options);
+    detail::Builder builder(surface ? 2u : static_cast<unsigned>(dim), options);
     read_coordinates(builder, dir, dim, nn);
-    read_cells(builder, dir, hybrid, dim, nn, ne);
-    read_boundaries(builder, dir, hybrid, dim, nn, nb);
+    if (!surface)
+        read_cells(builder, dir, hybrid, dim, nn, ne);
+    read_boundary_faces(builder, dir, hybrid, dim, nn, nb, surface);
     // У исходной сетки каждая внешняя грань должна иметь метку. Отсутствующую метку считаем ошибкой.
     Mesh result = builder.finish();
-    if (result.view().boundary_face_count != nb)
+    if (!surface && result.view().boundary_face_count != nb)
         throw MeshError("another: incomplete boundary topology");
     return result;
 }

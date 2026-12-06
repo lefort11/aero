@@ -1,6 +1,7 @@
 #ifndef AERO_RECOVERY_H
 #define AERO_RECOVERY_H
 #include "../io/settings.h"
+#include "../io/scheduled_output.h"
 #include "indexed_io.h"
 #include "../io/diagnostic_fields.h"
 #include <memory>
@@ -41,6 +42,8 @@ public:
         return norm == 0. ? 0. : std::numeric_limits<double>::infinity();
     }
     std::string stabilization_state; // CFL, счётчик успешных шагов и глобальные номера отмеченных узлов.
+    std::map<std::string,FieldAverage> averages;
+    const std::vector<OwnedNode>* average_rows = nullptr;
     bool has_samples = false; // Признак формата одинаков и на процессе с пустой подобластью.
     std::vector<diagnostic::Moments> samples; // Средние и последние значения для продолжения с тем же dt.
     std::unique_ptr<ScalarHistory> scalar; // Выделяется только для расчёта с уравнением SA.

@@ -1,4 +1,7 @@
 #include "scheduled_output.h"
+#include "sha256.h"
+#include <iomanip>
+#include <locale>
 #include "visualization/zone_files.h"
 #include "../mesh/mesh.h"
 #include "../eulersolver/euler.h"
@@ -7,10 +10,28 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <iostream>
+#include <numeric>
 #include <utility>
 
 namespace aero {
-// Выбирает физическую или диагностическую величину для столбца вывода.
+// Накопление по уникальным расчётным узлам, включая периодические отображения.
+void FieldAverage::sample(std::uint64_t step, const FieldRows& rows, const std::vector<std::size_t>& slots, std::size_t nodes) {
+    if (count && step == last_sample) return;
+    columns = static_cast<unsigned>(rows.columns.size());
+    const auto width = columns;
+    if (!width || nodes > sums.max_size() / width || (!slots.empty() && slots.back() >= nodes) ||
+        (count && sums.size() != nodes * width))
+        throw FieldError("output: incompatible averaging field size");
+    if (!count) sums.assign(nodes * width, 0.);
+    parallel_for(slots.size(), [&](std::size_t i) {
+        const auto slot = slots[i];
+        rows.visit(slot, slot, [&](std::size_t k, double value) { sums[slot * width + k] += value; });
+    });
+    ++count;
+    last_sample = step;
+}
+
 Field output_field(const std::string& name) {
     Field f;
     f.name = name;
@@ -23,7 +44,17 @@ Field output_field(const std::string& name) {
 ScheduledOutput::ScheduledOutput(const std::vector<OutputZone>& zones, const std::string& directory,
                                  const Mesh& mesh, double gamma, std::vector<std::uint64_t> node_dof,
                                  std::size_t state_nodes)
-    : OutputSchedule(zones, mesh.data().dimension) {
+    : OutputSchedule(zones, mesh.data().dimension), gamma_(gamma), dimension_(mesh.data().dimension) {
+    if (std::any_of(zones.begin(),zones.end(),[](const OutputZone& z){return z.average;})) {
+        slots_.assign(node_dof.begin(), node_dof.end());
+        if (slots_.empty()) {
+            slots_.resize(mesh.view().node_count);
+            std::iota(slots_.begin(), slots_.end(), std::size_t(0));
+        } else {
+            std::sort(slots_.begin(), slots_.end());
+            slots_.erase(std::unique(slots_.begin(), slots_.end()), slots_.end());
+        }
+    }
     if (!zones.empty())
         local_ = LocalFieldOutput(directory, mesh, gamma, std::move(node_dof), state_nodes);
 }
@@ -74,18 +105,62 @@ OutputSchedule::OutputSchedule(const std::vector<OutputZone>& zones, unsigned di
             } else if(key=="turbulence") {append(diagnostic::WorkingNu);append(diagnostic::EddyNu);}
             else append(diagnostic::column(key));
         }
+        if (config.average) {
+            io_detail::Sha256Buffer hash;
+            std::ostream key(&hash);
+            key.imbue(std::locale::classic());
+            key << std::setprecision(17) << config.tmin << ' ' << config.interval << ' ' << config.every_time
+                << ' ' << (config.every_time ? 0 : config.every_steps) << ' ' << config.name << '\n';
+            for (const auto& name : z.config.variables) key << name << '\n';
+            z.config.average_key = hash.hex_digest();
+        }
+        z.next_tick = config.tmin > 0. || config.appends_history() || config.average ? 0 : 1;
         zones_.push_back(z);
     }
 }
 // Вычисляет ближайшее физическое время записи зоны по целочисленному номеру срока.
 double OutputSchedule::Zone::deadline() const {
-    return static_cast<double>(next_tick) * config.every_time;
+    const double target = config.tmin + static_cast<double>(next_tick) * config.every_time;
+    if (target <= config.tmax) return target;
+    const double tolerance = std::min(config.every_time * .25, 4 * std::numeric_limits<double>::epsilon() * config.tmax);
+    return target - config.tmax <= tolerance ? config.tmax : std::numeric_limits<double>::infinity();
 }
-// Проверяет, наступил ли шаг или физическое время записи зоны.
-bool OutputSchedule::Zone::due(std::uint64_t step, double time) const {
+namespace {
+double time_tolerance(double interval, double time) {
+    return std::min(interval * .25, 4 * std::numeric_limits<double>::epsilon() * time);
+}
+}
+
+double OutputSchedule::Zone::window_end() const {
+    if (!window) return std::numeric_limits<double>::infinity();
+    const double end = config.tmin + static_cast<double>(window) * config.interval;
+    return end > config.tmax && end - config.tmax <= time_tolerance(config.interval, config.tmax)
+        ? config.tmax : end;
+}
+
+bool OutputSchedule::Zone::closing(double time) const {
+    const double end = window_end();
+    return std::isfinite(end) && end <= config.tmax && end - time <= time_tolerance(config.interval, end);
+}
+
+bool OutputSchedule::Zone::sampling(std::uint64_t step, double time) const {
+    if (!config.every_time) return step > 0 && step % config.every_steps == 0;
+    const double target = deadline();
+    return std::isfinite(target) && std::abs(time - target) <= time_tolerance(config.every_time, target);
+}
+
+bool OutputSchedule::Zone::due(std::uint64_t step, double time, bool final_field) const {
+    if (config.average) {
+        if (!window || window_end() > config.tmax || time > config.tmax ||
+            time + time_tolerance(config.interval, time) < config.tmin || (wrote && step <= last_step)) return false;
+        return sampling(step,time) || closing(time);
+    }
+    if (time < config.tmin || time > config.tmax) return false;
+    if (final_field) return !config.appends_history() || !wrote || step!=last_step;
+    if (step==0 && !wrote && config.appends_history() && config.every_time && config.tmin==0.) return true;
     if (step <= last_step)
         return false;
-    if (config.every_steps)
+    if (!config.every_time)
         return step % config.every_steps == 0;
     const double target = deadline();
     if (!std::isfinite(target))
@@ -101,9 +176,18 @@ bool OutputSchedule::Zone::due(std::uint64_t step, double time) const {
 void OutputSchedule::resume(std::uint64_t step, double time) {
     for (auto& zone : zones_) {
         zone.last_step = step;
-        if (!zone.config.every_time)
+        zone.wrote = true;
+        if (zone.config.average && time >= zone.config.tmin) {
+            double elapsed = (time-zone.config.tmin)/zone.config.interval;
+            if (!(elapsed < static_cast<double>(std::numeric_limits<std::uint64_t>::max())))
+                throw FieldError("output: restored window exceeds schedule range");
+            zone.window = static_cast<std::uint64_t>(elapsed) + 1;
+            if (zone.closing(time)) ++zone.window;
+            if (zone.config.multi == OutputFileMode::Replace && zone.window > 1) zone.window = 0;
+        }
+        if (!zone.config.every_time || time < zone.config.tmin || time >= zone.config.tmax)
             continue;
-        const double passed = std::floor(time / zone.config.every_time);
+        const double passed = std::floor((time - zone.config.tmin) / zone.config.every_time);
         const double limit = static_cast<double>(std::numeric_limits<std::uint64_t>::max());
         if (!(passed >= 0 && passed < limit))
             throw FieldError("output: restored time exceeds schedule range");
@@ -121,37 +205,75 @@ void OutputSchedule::resume(std::uint64_t step, double time) {
 double OutputSchedule::limit_dt(double time, double candidate) const {
     if (!(time >= 0 && std::isfinite(time) && candidate > 0 && std::isfinite(candidate)))
         throw FieldError("output: invalid time or proposed dt");
-    for (const auto& zone : zones_)
-        if (zone.config.every_time > 0) {
-            const double remaining = zone.deadline() - time;
-            if (!(remaining > 0))
-                throw FieldError("[" + zone.config.name + "] pending output at current time");
-            candidate = std::min(candidate, remaining);
+    return std::min(candidate, next_deadline(time) - time);
+}
+
+double OutputSchedule::next_deadline(double time) const {
+    double nearest = std::numeric_limits<double>::infinity();
+    for (const auto& zone : zones_) {
+        if (zone.config.average) {
+            const double end = zone.window_end();
+            if (!zone.window || end > zone.config.tmax) continue;
+            if (!(end > time)) throw FieldError("[" + zone.config.name + "] averaging window cannot advance");
+            nearest = std::min(nearest, end);
         }
-    return candidate;
+        if (zone.config.every_time > 0 && time < zone.config.tmax) {
+            const double target = zone.deadline();
+            if (!(target > time))
+                throw FieldError("[" + zone.config.name + "] pending output at current time");
+            nearest = std::min(nearest, target);
+        }
+    }
+    return nearest;
 }
 // Проверяет, наступил ли шаг или физическое время записи зоны.
-bool OutputSchedule::due(std::uint64_t step, double time) const {
+bool OutputSchedule::due(std::uint64_t step, double time, bool final_field) const {
     if (!(time >= 0 && std::isfinite(time)))
         throw FieldError("output: invalid accepted time");
     bool any = false;
     for (const auto& zone : zones_)
-        if (zone.due(step, time))
+        if (zone.due(step, time, final_field))
             any = true;
     return any;
 }
 // Проверяет, понадобится ли столбец хотя бы одной зоне именно в этом снимке.
 bool OutputSchedule::column_due(unsigned column, std::uint64_t step, double time, bool final_field) const {
     for (const auto& zone : zones_)
-        if ((final_field || zone.due(step, time)) &&
+        if (zone.due(step, time, final_field) && (!zone.config.average || zone.sampling(step,time)) &&
             std::find(zone.columns.begin(), zone.columns.end(), column) != zone.columns.end())
             return true;
     return false;
 }
-// Формирует выбранные поля и записывает снимок зоны в нужном формате.
+// Для основных полей поверхности достаточно выгрузить только узлы-доноры.
+bool OutputSchedule::only_surface_gas_due(std::uint64_t step, double time) const {
+    for (const auto& zone : zones_) if (zone.due(step,time)) {
+        if (zone.config.average || zone.config.submesh.empty()) return false;
+        for (auto c : zone.columns) if (c > diagnostic::Energy && c != diagnostic::Mach) return false;
+    }
+    return true;
+}
+bool OutputSchedule::uses_average(const std::string& key) const {
+    return std::any_of(zones_.begin(),zones_.end(),[&](const Zone& z){return z.config.average && z.config.average_key == key;});
+}
+
 void ScheduledOutput::write(std::uint64_t step, double time, const std::vector<double>& state) {
-    write_due(step, time, [&](const OutputZone& zone, const std::vector<unsigned>& columns) {
-        local_.write(zone, columns, step, time, state);
+    write_due(step, time, [&](const OutputZone& zone, const std::vector<unsigned>& columns, bool sample, bool publish) {
+        diagnostic::Fields data;
+        if (zone.average) {
+            auto& average = averages_[zone.name];
+            const LinearBackground background{};
+            if (sample) average.sample(step, {state.data(), dimension_, gamma_, background, data, columns},
+                                       slots_, state.size() / (dimension_ + 2));
+            if (!publish) return;
+            if (!average.count) {
+                std::cerr << "[" << zone.name << "] no samples in window ending at " << time << '\n';
+                return;
+            }
+            data.average_count = static_cast<double>(average.count);
+            data.averaged = average.sums.data();
+        }
+        local_.write(zone, columns, step, time, state, data);
+        if (zone.average) averages_.erase(zone.name);
     });
 }
 // Записывает зоны, срок которых наступил на принятом шаге.
@@ -159,10 +281,15 @@ void OutputSchedule::write_due(std::uint64_t step, double time, const Writer& wr
     if (!final_field && !due(step, time))
         return;
     for (auto& zone : zones_)
-        if (final_field || zone.due(step, time)) {
-            writer(zone.config, zone.columns);
+        if (zone.due(step, time, final_field)) {
+            const bool sample = !zone.config.average || zone.sampling(step,time);
+            const bool publish = !zone.config.average || zone.closing(time);
+            writer(zone.config, zone.columns, sample, publish);
+            if (zone.config.average && publish)
+                zone.window = zone.config.multi == OutputFileMode::Replace ? 0 : zone.window + 1;
+            zone.wrote = true;
             zone.last_step = step;
-            if (!final_field && zone.config.every_time > 0)
+            if (sample && (zone.config.average || !final_field) && zone.config.every_time > 0)
                 ++zone.next_tick;
         }
 }

@@ -8,6 +8,7 @@
 #include "startup.h"
 #include <fstream>
 #include <numeric>
+#include <iostream>
 
 namespace aero {
 namespace {
@@ -72,13 +73,14 @@ PartitionFileLayout::PartitionFileLayout(const RunSettings& run, const MeshParti
     }
     // Итоговая контрольная точка всегда использует исходные номера узлов.
     world.local([&] {
+        const bool averaging = std::any_of(run.output_zones.begin(), run.output_zones.end(),
+                                           [](const OutputZone& z) { return z.average; });
         for (MeshIndex node = 0; node < part.nodes.size(); ++node) {
-            if (part.node_owners[node] != world.rank) {
-                continue;
-            }
             const auto slot = seam ? seam->node_dof[node] : node;
             const auto representative = seam ? seam->ids[slot] : part.nodes[node];
-            rows.push_back({part.nodes[node], representative, slot});
+            const OwnedNode row{part.nodes[node], representative, slot};
+            if (averaging) average_rows.push_back(row);
+            if (part.node_owners[node] == world.rank) rows.push_back(row);
         }
     });
 }
@@ -87,44 +89,30 @@ PartitionFileLayout::PartitionFileLayout(const RunSettings& run, const MeshParti
 PartitionOutput::PartitionOutput(const RunSettings& run, const MeshPartition& part,
                                  const PartitionFileLayout& layout, const Processes& world,
                                  const std::string& directory, std::vector<MeshIndex>& node_dof,
-                                 MeshIndex state_nodes, const BoundaryPatches& patches)
-    : schedule(run.output_zones, layout.selection.dimension), world_(world), layout_(layout),
+                                 MeshIndex state_nodes, const BoundaryPatches& patches, std::map<std::string,FieldAverage>& averages)
+    : schedule(run.output_zones, layout.selection.dimension),
+      history_reference_{}, averages_(averages), world_(world), layout_(layout),
       directory_(directory), background_(run.background), gamma_(run.gamma) {
+    for (auto it = averages_.begin(); it != averages_.end();) {
+        if (!schedule.uses_average(it->first)) it = averages_.erase(it);
+        else ++it;
+    }
+    for (const auto& row : layout.average_rows) sample_slots_.push_back(row.slot);
+    std::sort(sample_slots_.begin(), sample_slots_.end());
+    sample_slots_.erase(std::unique(sample_slots_.begin(), sample_slots_.end()), sample_slots_.end());
     const bool single = world.size == 1;
     const auto mesh=part.mesh.view();
-    std::string parent_hash=part.mesh_sha256;
-    world.local([&] {
-        for (const auto& zone:run.output_zones) {
-            if (zone.submesh.empty() || slices_.count(zone.submesh)) continue;
-            auto input=Submesh::read(zone.submesh);
-            if (parent_hash.empty() && single) parent_hash=FieldSnapshot::mesh_fingerprint(part.mesh);
-            if (input.parent_hash!=parent_hash || input.parent_nodes!=part.global_counts[0])
-                throw FieldError("Submesh belongs to a different parent mesh: "+zone.submesh);
-            auto& slice=slices_[zone.submesh];
-            slice.metadata=FieldSnapshot(input.mesh,0,0.);
-            std::map<MeshIndex,MeshIndex> compact;
-            // От одного исходного узла могут зависеть сразу несколько точек среза.
-            // При выводе его значения пересылаются ровно один раз.
-            slice.points=std::move(input.points);
-            // Несколько зон могут писать один срез с разными наборами форматов.
-            if (!world.rank && std::any_of(run.output_zones.begin(), run.output_zones.end(),
-                    [&](const OutputZone& other) { return other.submesh == zone.submesh && other.visualize(); }))
-                slice.geometry.reset(new Mesh(std::move(input.mesh)));
-            for (auto& point:slice.points) {
-                for (auto* node:{&point.first,&point.second}) {
-                    const auto index=compact.size();
-                    *node=compact.emplace(*node,index).first->second;
-                }
-            }
-            slice.source_count=compact.size();
-            for (auto row:layout.rows) {
-                const auto found=compact.find(row.id);
-                if (found==compact.end()) continue;
-                row.id=found->second;
-                slice.sources.push_back(row);
-            }
-        }
-    });
+    for (const auto& zone:run.output_zones) {
+        if (!zone.appends_history()) continue;
+        const bool linear=run.background.active();
+        if (!linear && !run.ambient.p && !run.mach)
+            throw FieldError("Surface history requires gas.txt: p_inf or mach > 0");
+        const auto ambient=linear ? AmbientGas{run.background.rho,run.background.p} :
+                                    FreestreamGas{run.gamma,run.mach,0.,0.}.ambient(run.ambient);
+        history_reference_={ambient.rho,ambient.p,linear};
+        break;
+    }
+    prepare_surfaces(run,part);
     // Локальный вывод обходится сеткой раздела. Общая визуализация требует исходной нумерации.
     if (!single && !world.rank && std::any_of(run.output_zones.begin(), run.output_zones.end(),
             [](const OutputZone& z) { return z.global && z.visualize() && z.wall_label.empty() && z.submesh.empty(); }))
@@ -182,7 +170,7 @@ PartitionOutput::PartitionOutput(const RunSettings& run, const MeshPartition& pa
 // Для Cp в файл попадают только узлы указанной стенки. На общей границе
 // двух разделов один и тот же исходный номер попадает в общий снимок один раз.
 void PartitionOutput::write_wall(const OutputZone& zone, std::uint64_t step, double time,
-                                 const std::vector<double>& state) {
+                                 const std::vector<double>& state, const diagnostic::Fields& data) {
     // Номер узла стенки, его координаты и коэффициент давления для записи.
     struct Row {MeshIndex id; Coordinate xyz; double cp;};
     const bool global=zone.global && world_.size>1;
@@ -191,7 +179,7 @@ void PartitionOutput::write_wall(const OutputZone& zone, std::uint64_t step, dou
     world_.local([&] {
         for (const auto& n:walls_.at(zone.wall_label)) {
             const double* u=state.data()+n.slot*(dim+2);
-            const double p=output_values(dim,u,gamma_,n.slot,background_)[diagnostic::Pressure];
+            const double p=data.averaged ? data.averaged[n.slot] / data.average_count : output_values(dim,u,gamma_,n.slot,background_)[diagnostic::Pressure];
             rows.push_back({n.id,n.point,(p-reference_pressure_)/dynamic_pressure_});
         }
     });
@@ -237,61 +225,37 @@ void PartitionOutput::write_wall(const OutputZone& zone, std::uint64_t step, dou
     });
 }
 
-// Поля сначала вычисляются в размерности исходной задачи (в срез 3D входит и uz).
-// Интерполируем именно заказанные столбцы, включая производные и пульсации.
-void PartitionOutput::write_slice(const OutputZone& zone,const std::vector<unsigned>& columns,
-        std::uint64_t step,double time,const std::vector<double>& state,const diagnostic::Fields& scalars) {
-    const auto& slice=slices_.at(zone.submesh);
-    const FieldRows fields{state.data(), layout_.selection.dimension, gamma_, background_, scalars, columns};
-    Processes::Messages send(world_.size);
-    world_.local([&] {
-        auto& bytes=send[0];
-        for (const auto& row:slice.sources) {
-            bytes.append(reinterpret_cast<const char*>(&row.id),sizeof(row.id));
-            fields.visit(row.slot, row.id, [&](std::size_t, double value) {
-                bytes.append(reinterpret_cast<const char*>(&value),sizeof(value));
-            });
-        }
-    });
-    const auto received=world_.size==1 ? std::move(send) : world_.exchange(send);
-    world_.local([&] {
-        if (world_.rank) return;
-        std::vector<double> values(slice.source_count*columns.size());
-        const auto width=sizeof(double)*columns.size();
-        for (const auto& bytes:received) {
-            for (std::size_t pos=0;pos<bytes.size();pos+=sizeof(MeshIndex)+width) {
-                MeshIndex index;
-                std::memcpy(&index,bytes.data()+pos,sizeof(index));
-                std::memcpy(values.data()+index*columns.size(),bytes.data()+pos+sizeof(index),width);
-            }
-        }
-        auto snapshot=slice.metadata;
-        snapshot.step=step;
-        snapshot.time=time;
-        for (std::size_t c=0;c<columns.size();++c) {
-            auto field=output_field(zone.variables[c]);
-            field.values.reserve(slice.points.size());
-            for (const auto& p:slice.points) {
-                const double a=values[p.first*columns.size()+c], b=values[p.second*columns.size()+c];
-                field.values.push_back(p.first==p.second ? a : (1.-p.weight)*a+p.weight*b);
-            }
-            snapshot.fields.push_back(std::move(field));
-        }
-        write_zone_files(directory_, zone, slice.geometry.get(), snapshot);
-    });
-}
-
 // Записывает назначенные зоны из одного уже доступного на CPU состояния.
 void PartitionOutput::write(std::uint64_t step, double time, const std::vector<double>& state, bool final_field,const diagnostic::Fields& scalars) {
-    schedule.write_due(step, time, [&](const OutputZone& zone, const std::vector<unsigned>& columns) {
-        if (!zone.submesh.empty()) { write_slice(zone,columns,step,time,state,scalars); return; }
-        if (!zone.wall_label.empty()) { write_wall(zone,step,time,state); return; }
-        if (world_.size > 1 && zone.global) {
-            write_global_fields(world_, directory_, zone, columns, layout_.selection, layout_.rows, gamma_,
-                                step, time, state, background_,scalars, global_mesh_.get());
-        } else {
-            world_.local([&] { local_.write(zone, columns, step, time, state,scalars); });
+    schedule.write_due(step, time, [&](const OutputZone& zone, const std::vector<unsigned>& columns, bool sample, bool publish) {
+        auto data = scalars;
+        if (zone.average) {
+            auto& average = averages_[zone.average_key];
+            if (sample) world_.local([&] {
+                const std::vector<unsigned> pressure{diagnostic::Pressure};
+                const unsigned dim = layout_.selection.dimension;
+                average.sample(step, {state.data(), dim, gamma_, background_, scalars, zone.wall_label.empty() ? columns : pressure},
+                               sample_slots_, state.size() / (dim + 2));
+            });
+            if (!publish) return;
+            if (!average.count) {
+                if (!world_.rank) std::cerr << "[" << zone.name << "] no samples in window ["
+                    << time-zone.interval << ", " << time << "]\n";
+                averages_.erase(zone.average_key);
+                return;
+            }
+            data.average_count = static_cast<double>(average.count);
+            data.averaged = average.sums.data();
         }
+        if (!zone.submesh.empty()) write_slice(zone,columns,step,time,state,data);
+        else if (!zone.wall_label.empty()) write_wall(zone,step,time,state,data);
+        else if (world_.size > 1 && zone.global) {
+            write_global_fields(world_, directory_, zone, columns, layout_.selection, layout_.rows, gamma_,
+                                step, time, state, background_,data, global_mesh_.get());
+        } else {
+            world_.local([&] { local_.write(zone, columns, step, time, state,data); });
+        }
+        if (zone.average) averages_.erase(zone.average_key);
     }, final_field);
 }
 }

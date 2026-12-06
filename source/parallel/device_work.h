@@ -26,8 +26,7 @@ AERO_DEVICE_ENTRY const char* aero_device_scalar_rows(const turbulence::ScalarOp
 // Выполняет выбранную операцию над полем SA.
 AERO_DEVICE_ENTRY const char* aero_device_sa_step(const turbulence::Step&, turbulence::Operation);
 // Собирает конвективный перенос рабочей вязкости SA на GPU.
-AERO_DEVICE_ENTRY const char* aero_device_sa_convection(const turbulence::SaEdgeConvection&, MeshIndex,
-                                                        const void* tiles,unsigned order);
+AERO_DEVICE_ENTRY const char* aero_device_sa_convection(const turbulence::SaEdgeConvection&, MeshIndex);
 // Вычисляет максимальную норму выбранной величины SA на GPU.
 AERO_DEVICE_ENTRY const char* aero_device_sa_norm(const turbulence::Step&, turbulence::Norm, bool, double*);
 #endif
@@ -41,8 +40,7 @@ AERO_DEVICE_ENTRY const char* aero_device_viscosity(const viscosity::Operator&, 
 // Подготавливает единичные нормали площадок в базисе решателя.
 AERO_DEVICE_ENTRY const char* aero_device_normals(const residual_detail::Geometry&);
 // Вычисляет численные потоки выбранного набора площадок на GPU.
-AERO_DEVICE_ENTRY const char* aero_device_faces(const residual_detail::FaceBatch&, Index* bad, void* stream,
-                                               const residual_detail::FaceBatch* device_faces);
+AERO_DEVICE_ENTRY const char* aero_device_faces(const residual_detail::FaceBatch&, Index* bad, void* stream);
 // Собирает узловую невязку из ориентированных потоков площадок на GPU.
 AERO_DEVICE_ENTRY const char* aero_device_gather(const residual_detail::Geometry&, const EulerFluxResult*,
                                                 double* residual, Index* bad, void* stream);

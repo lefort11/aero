@@ -99,6 +99,7 @@ public:
     void reserve_gpu(bool compact_buffer, GpuMemoryFit& fit, const implicit::NewtonSettings* settings);
     // Передаёт начальное и текущее состояния на GPU перед первым шагом.
     void upload_state(const std::vector<double>& state, const std::vector<double>& initial);
+    void prepare_surface_readback(std::vector<Id> slots);
 #endif
     // Обновляет порядок со стороны отмеченных узлов после согласования маски по MPI.
     bool first_order_start = false; // На текущем шаге все рёбра используют узловые состояния до t_fo.
@@ -120,7 +121,7 @@ public:
     FlowSummary steady_report(std::uint64_t number, Report& report, std::vector<double>& host) const;
 #endif
     // Обновляет копию текущих полей на CPU для записи результатов.
-    void download(std::vector<double>& state) const;
+    void download(std::vector<double>& state, bool surface_only = false) const;
     // Обменивает значения узлов после стадии на активном вычислительном устройстве.
     void halo(std::vector<double>& u, double* seconds);
     // Заполняет узлы соседей в памяти CPU при подготовке и восстановлении расчёта.
@@ -283,10 +284,10 @@ private:
     // Пересчитывает поправку при каждом изменении газа или рабочей вязкости, затем передаёт её соседу.
     void prepare_sa_convection(const turbulence::Step&) const;
     // Собирает оператор SA с учётом уже подготовленных потоков и строк.
-    double evaluate_sa(const std::vector<double>& state,SolverTimings& timing,bool rates_ready=false,bool rows_ready=false,
+    implicit::TransportResult evaluate_sa(const std::vector<double>& state,SolverTimings& timing,bool rates_ready=false,bool rows_ready=false,
                      bool reference_only=false,bool intermediate_explicit=false);
     // Решает стадию SA с учётом готовности потоков и диффузионных строк.
-    double solve_sa_stage(const std::vector<double>& state,bool rates_ready,bool rows_ready,bool reference_only,
+    implicit::TransportResult solve_sa_stage(const std::vector<double>& state,bool rates_ready,bool rows_ready,bool reference_only,
                           bool intermediate_explicit);
     std::unique_ptr<PartitionTransfers> turbulence_exchange_; // Те же владельцы узлов, один скаляр на запись.
     std::unique_ptr<PartitionTransfers> sa_edge_exchange_; // Одна поправка на общее ребро MPI.
@@ -303,8 +304,6 @@ private:
     double sa_dt_ = 0., sa_previous_dt_ = 0., sa_target_ = 0., sa_tol_ = 0.;
     bool ddes_filter_pending_ = false; // Газ уже обновлён, а фильтр DDES ещё относится к началу шага.
     double sa_rate_dt_ = 0.; // Интервал между двумя последними балансами SA для пробного поля steady LTS.
-    // Число итераций уточнения SA.
-    unsigned sa_iterations_ = 0;
     // Признаки двухслойной истории и неявного интегрирования SA.
     bool sa_bdf2_ = false, sa_implicit_time_ = false;
     bool sa_prediction_pending_ = false; // Газовый предиктор изменил газ при фиксированной nu_tilde.
@@ -388,11 +387,6 @@ private:
     const Processes& world_;                         // Все процессы этого расчёта.
     // Выделяет узловой кэш газовых параметров для расчёта потоков.
     void prepare_nodal_gas(); // Резервирует одну запись на собственный или удалённый узел.
-    // Упаковывает рёбра и строки WENO в блоки совместной обработки.
-    template <unsigned order> void prepare_weno_tiles(std::vector<residual_detail::WenoEdgeTile<order>>& tiles); // Готовит общую для CPU и GPU геометрию полных двумерных шаблонов WENO3 и WENO5.
-    std::vector<residual_detail::WenoEdgeTile<3>> weno3_tiles_; // По 32 шаблона третьего порядка.
-    std::vector<residual_detail::WenoEdgeTile<5>> weno5_tiles_; // Дальние наклоны нужны пятому порядку.
-    std::vector<MeshIndex> other_faces_; // Оставшиеся поверхности этого процесса и физические границы.
     std::vector<residual_detail::FaceNormal> normals_; // Направление потока на каждом ребре, на CPU.
     std::vector<EulerState> nodal_gas_; // Величины текущей стадии для рёбер на CPU.
     bool gas_current_ = false; // В однопроцессном расчёте стадия обновляет сразу и поле, и этот массив.

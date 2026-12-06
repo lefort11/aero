@@ -47,8 +47,8 @@ struct FaceMomentumAxes {
 // left и right на входе содержат обычные декартовы приращения MP5 или MPWENO5.
 // Рассчитываем добавку к ним в осях грани. Для состояния общий вес относится
 // к плотности, нормальному импульсу и энергии. Для потока — к потокам этих величин.
-template <bool weno, unsigned rows, unsigned width>
-AERO_HOST_DEVICE inline void correct_cartesian_pair(const FaceMomentumAxes& axes, const FixedMatrix<double,rows,width>& slopes,
+template<bool weno>
+AERO_HOST_DEVICE inline void correct_cartesian_pair(const FaceMomentumAxes& axes, const FixedMatrix<double,5,5>& slopes,
                                                    Mp5Settings settings, double h, double* left, double* right) {
     FixedMatrix<double,5,5> local_slopes;
     double local_left[5], local_right[5];

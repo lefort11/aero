@@ -10,7 +10,9 @@ IO_LIBRARY := $(BUILD)/libaero_io.a
 IO_DIR := source/io
 FIELD_HEADERS := $(LABEL_HEADER) $(NATIVE_FORMAT) $(IO_DIR)/fields.h $(IO_DIR)/sha256.h
 FIELD_SOURCES := $(IO_DIR)/fields.cpp $(IO_DIR)/fields_mesh.cpp $(IO_DIR)/sha256.cpp
+$(BUILD)/io_field_history.o: $(IO_DIR)/field_history.h $(IO_DIR)/scheduled_output.h
 FIELD_OBJECTS := $(patsubst $(IO_DIR)/%.cpp,$(BUILD)/io_%.o,$(FIELD_SOURCES))
+FIELD_OBJECTS += $(BUILD)/io_field_history.o
 VIS_DIR := $(IO_DIR)/visualization
 VIS_WRITERS := $(VIS_DIR)/tecplot.cpp $(VIS_DIR)/vtk.cpp
 VIS_SOURCES := $(VIS_WRITERS) $(VIS_DIR)/zone_files.cpp
@@ -24,9 +26,10 @@ FIELD_TEST := $(BUILD)/io_fields_tests$(EXE)
 FIELD_DEBUG_TEST := $(BUILD)/io_fields_tests_debug$(EXE)
 SETTINGS_OBJECTS := $(BUILD)/settings.o $(BUILD)/io_output_settings.o
 $(BUILD)/settings.o $(BUILD)/report_explicit.o: source/eulersolver/linear_euler.h
+$(BUILD)/settings.o $(BUILD)/settings_boundary.o: source/io/freestream.h
 $(BUILD)/settings.o: source/timestep/stabilization.h source/implicit/implicit_settings.h source/implicit/bdf1_step.h
 OUTPUT_HEADERS := $(VIS_HEADERS) $(IO_DIR)/output_settings.h $(IO_DIR)/scheduled_output.h $(IO_DIR)/fields.h $(IO_DIR)/diagnostic_fields.h
-$(BUILD)/io_staged_field_file.o: $(IO_DIR)/scheduled_output.h $(IO_DIR)/output_settings.h
+$(BUILD)/io_staged_field_file.o: $(IO_DIR)/scheduled_output.h $(IO_DIR)/output_settings.h $(IO_DIR)/output_paths.h
 $(BUILD)/io_output_settings.o: $(NUMBER_CODEC) $(OUTPUT_HEADERS) $(IO_DIR)/settings_text.h
 ifneq ($(wildcard source/eulersolver/euler.h),)
 SETTINGS_OBJECTS += $(BUILD)/io_staged_field_file.o $(BUILD)/io_scheduled_output.o

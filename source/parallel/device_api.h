@@ -79,10 +79,9 @@ AERO_DEVICE_ENTRY const char* aero_device_newton_residual(int device, MeshIndex 
 AERO_DEVICE_ENTRY const char* aero_device_newton_update(int device, MeshIndex nodes, const implicit::NewtonUpdate&);
 // Экстраполирует принятое поле по компактной истории на той же карте.
 AERO_DEVICE_ENTRY const char* aero_device_time_prediction(int device, MeshIndex rows, const implicit::TimePrediction&);
-// Уточняет пробу на отдельных узлах цельной двумерной сетки.
+// Уточняет пробу на отдельных узлах цельной сетки.
 AERO_DEVICE_ENTRY const char* aero_device_local_gas_prediction(int device, MeshIndex rows, const implicit::NewtonUpdate&,
-                                                               EulerFluxResult* flux,const residual_detail::FaceBatch* stored,
-                                                               const double* initial,double threshold);
+                                                               EulerFluxResult* flux,const double* initial,double threshold);
 // Вычисляет частичные сводки steady без копирования полей на CPU.
 AERO_DEVICE_ENTRY const char* aero_device_steady_report(const SteadyReport&);
 // Вычисляет скалярные произведения для стабилизации BiCGSTAB на GPU.

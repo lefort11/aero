@@ -1,6 +1,7 @@
 """Сверяет перенос SA, влияние турбулентной вязкости на газ и восстановление BDF2."""
 import measurements
 import math
+import os
 import re
 import shutil
 from pathlib import Path
@@ -496,6 +497,32 @@ def planar_sigma(case,args):
     assert all(measurements.compare(laminar[k], "==", ref[k]) for k in laminar)
 
 
+def check_sa_correction_limits(case, args, options):
+    """Считает реальные поправки SA, когда газ в канале изначально в равновесии."""
+    env = dict(os.environ, AERO_PROFILE_BDF="1")
+    for scheme in ("bdf1", "bdf2", "steady"):
+        # Вывод через полшага даёт два физических слоя, включая BDF2 с историей.
+        # В steady первая проверка установления завершает расчёт после одного псевдошага.
+        steady = scheme == "steady"
+        for limit in (1, 2):
+            output = case / f"sa-limit-{scheme}-{limit}"
+            command = [args.aero.resolve(), f"--input={case}", f"--output={output}", *options,
+                       f"main:time_scheme={scheme}", "main:report_every=1", "implicit:newton_without_predictor=on",
+                       "implicit:newton_max_iter=2", f"implicit:sa_max_corrections={limit}"]
+            if steady:
+                command += ["implicit:steady_tol=.9999", "implicit:steady_max_steps=1"]
+            log = run(command, env=env)
+            # Строка отчёта Ньютона завершает список поправок за принятый шаг.
+            steps = re.split(r"(?m)^Newton +\d+/\d+ iterations", log)[:-1]
+            corrections = [list(map(int, re.findall(r"(?m)^SA Newton (\d+):", step))) for step in steps]
+            full = list(range(1, limit + 1)) * (1 if steady else 2)
+            if len(steps) != (1 if steady else 2) or corrections[0] != full:
+                raise AssertionError((scheme, limit, corrections))
+            # На следующем слое обе невязки могут удовлетворить допуску раньше.
+            if any(len(step) > len(full) or any(i > limit for i in step) for step in corrections[1:]):
+                raise AssertionError((scheme, limit, corrections))
+
+
 # Проверяет турбулентные условия на стенках со скольжением и прилипанием.
 def walls(case,args):
     case.mkdir()
@@ -523,13 +550,15 @@ def walls(case,args):
     output = case / "output.txt"
     schedule = output.read_text()
     output.write_text(schedule.replace("every_time=.005", "every_steps=1"))
-    capped = ["main:time_scheme=bdf1", "main:final_time=1", "main:cfl=1e6",
-              "gas:reynolds=1", "implicit:newton_tol=1e-12"]
+    large_step = ["main:final_time=1", "main:cfl=1e6", "gas:reynolds=1", "implicit:newton_tol=1e-12"]
+    capped = ["main:time_scheme=bdf1", *large_step]
     field = solve(case,args,"capped-sa",options=capped)
     meta, _ = binary_snapshot(case / "capped-sa/state.fields")
     assert measurements.compare(meta[3:], "==", (1, 1.)) and all(math.isfinite(w) and measurements.compare(w, ">=", 0.) for w in field["nu_tilde"])
     assert measurements.compare(max(field["nu_tilde"]), ">", 0.)
     compare_backends(case,args,"capped-sa",field,capped)
+    output.write_text(schedule.replace("every_time=.005", "every_time=.5"))
+    check_sa_correction_limits(case, args, large_step)
     output.write_text(schedule)
     # Та же сетка со скольжением должна сохранять касательную скорость и фоновую SA.
     bc=case/"bc.txt"

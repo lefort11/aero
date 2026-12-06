@@ -2,8 +2,16 @@
 #define AERO_IO_OUTPUT_SETTINGS_H
 
 #include "fields.h"
+#include <limits>
 
 namespace aero {
+// Способ хранения результатов одной зоны. Значения совпадают с параметром multi в output.txt.
+enum class OutputFileMode {
+    Replace = 0,  // Последний снимок заменяет предыдущий файл.
+    Numbered = 1, // Каждый снимок получает отдельный файл с номером шага.
+    Append = 2    // Все кадры поверхности дописываются в один бинарный файл истории.
+};
+
 // Параметры файла, набора полей и расписания одной зоны вывода.
 struct OutputZone {
     // Имя секции и путь к выходному файлу относительно каталога результатов.
@@ -12,12 +20,21 @@ struct OutputZone {
     std::vector<std::string> variables;
     std::string wall_label; // Одна физическая метка для отдельного поверхностного файла Cp.
     std::string submesh; // Путь к геометрии среза и таблице интерполяции.
+    FieldLocation location = FieldLocation::Node; // Узлы поверхности или центры её ячеек.
+    std::string average_key; // Checkpoint identity for the expanded list of fields and sampling schedule.
+    bool average = false;
+    double interval = 0.;
+    double tmin = 0., tmax = std::numeric_limits<double>::infinity();
     // Интервал в принятых шагах. Для расписания по физическому времени используется every_time.
     std::uint64_t every_steps = 0;
     // Интервал снимков в единицах физического времени.
     double every_time = 0;
-    // Режим серии файлов; в имени каждого снимка учитывается номер шага.
-    bool multi = false;
+    // По умолчанию любая зона хранит последний снимок по указанному пути.
+    OutputFileMode multi = OutputFileMode::Replace;
+    // Проверяет, входит ли номер шага в имя выходного файла.
+    bool numbered() const { return multi == OutputFileMode::Numbered; }
+    // Проверяет, требуется ли писатель многокадровой истории поверхности.
+    bool appends_history() const { return multi == OutputFileMode::Append; }
     // В MPI общая зона записывается одним файлом в исходной нумерации, локальная — по разделам.
     bool global = false;
     // Дополнительные файлы визуализации публикуются рядом с основным снимком.

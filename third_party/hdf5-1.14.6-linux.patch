@@ -44,3 +44,648 @@
  
      /* Check that the object found is the correct type */
      if (H5O_obj_type(&dset->oloc, &obj_type) < 0)
+--- a/src/H5B.c
++++ b/src/H5B.c
+@@ -1341,8 +1341,8 @@
+                     bt_flags = H5AC__NO_FLAGS_SET;
+                     HGOTO_ERROR(H5E_BTREE, H5E_CANTUNPROTECT, H5B_INS_ERROR, "unable to free B-tree node");
+                 } /* end if */
+-                bt       = NULL;
+-                bt_flags = H5AC__NO_FLAGS_SET;
++                bt = NULL; /* The deleted node has no sibling keys left to patch. */
++                HGOTO_DONE(H5B_INS_REMOVE);
+             }
+             else {
+                 /* We removed the last child in the root node, set the level
+--- a/src/H5system.c
++++ b/src/H5system.c
+@@ -995,9 +995,9 @@
+ herr_t
+ H5_dirname(const char *path, char **dirname)
+ {
+-    char  *sep;
+-    char  *out       = NULL;
+-    herr_t ret_value = SUCCEED;
++    const char *sep;
++    char       *out       = NULL;
++    herr_t      ret_value = SUCCEED;
+ 
+     FUNC_ENTER_NOAPI_NOINIT
+ 
+@@ -1279,7 +1279,7 @@
+         free(arg);
+     }
+     else {
+-        char *cp; /* pointer into current token */
++        const char *cp; /* pointer into current token */
+ 
+         /* short command line option */
+         optchar = argv[H5_optind][sp];
+--- a/src/H5Fint.c
++++ b/src/H5Fint.c
+@@ -859,7 +859,7 @@
+ 
+         /* Adjust temporary file name if file not opened */
+         if (NULL == src_file) {
+-            char *ptr;
++            const char *ptr;
+ 
+             /* Get last component of file_name */
+             H5_GET_LAST_DELIMITER(file_name, ptr)
+--- a/src/H5FDfamily.c
++++ b/src/H5FDfamily.c
+@@ -215,7 +215,7 @@
+     const char *suffix           = "-%06d";
+     size_t      old_filename_len = 0;
+     size_t      new_filename_len = 0;
+-    char       *file_extension   = NULL;
++    const char *file_extension   = NULL;
+     char       *tmp_buffer       = NULL;
+     char       *ret_value        = NULL;
+ 
+--- a/src/H5FDsplitter.c
++++ b/src/H5FDsplitter.c
+@@ -516,7 +516,7 @@
+ {
+     const char *suffix           = "_wo";
+     size_t      old_filename_len = 0;
+-    char       *file_extension   = NULL;
++    const char *file_extension   = NULL;
+     herr_t      ret_value        = SUCCEED;
+ 
+     FUNC_ENTER_PACKAGE
+--- a/src/H5trace.c
++++ b/src/H5trace.c
+@@ -241,16 +241,17 @@
+ 
+         /* Array parameter, possibly with another argument as the array size */
+         if ('[' == *type) {
+-            char *rest;
+-
+             if ('a' == type[1]) {
++                char *rest;
++
+                 asize_idx = (int)strtol(type + 2, &rest, 10);
+                 assert(0 <= asize_idx && asize_idx < (int)NELMTS(asize));
+                 assert(']' == *rest);
+                 type = rest + 1;
+             }
+             else {
+-                rest = (char *)strchr(type, ']');
++                const char *rest = strchr(type, ']');
++
+                 assert(rest);
+                 type      = rest + 1;
+                 asize_idx = -1;
+--- a/test/hyperslab.c
++++ b/test/hyperslab.c
+@@ -985,7 +985,7 @@
+     TESTING(s);
+ 
+     /* Initialize */
+-    if (NULL == (dst = (int *)calloc(sizeof(int), ARRAY_FILL_SIZE * hi)))
++    if (NULL == (dst = (int *)calloc(ARRAY_FILL_SIZE * hi, sizeof(int))))
+         TEST_ERROR;
+ 
+     /* Setup */
+--- a/test/ntypes.c
++++ b/test/ntypes.c
+@@ -337,7 +337,7 @@
+     /* Allocate space for the points & check arrays */
+     if (NULL == (points = (s1 *)malloc(sizeof(s1) * DIM0 * DIM1)))
+         TEST_ERROR;
+-    if (NULL == (check = (s1 *)calloc(sizeof(s1), DIM0 * DIM1)))
++    if (NULL == (check = (s1 *)calloc(DIM0 * DIM1, sizeof(s1))))
+         TEST_ERROR;
+ 
+     /* Initialize the dataset */
+@@ -535,7 +535,7 @@
+      * Cray */
+     if (NULL == (tmp = malloc(DIM0 * DIM1 * H5Tget_size(native_type))))
+         TEST_ERROR;
+-    if (NULL == (bkg = calloc(sizeof(s1), DIM0 * DIM1)))
++    if (NULL == (bkg = calloc(DIM0 * DIM1, sizeof(s1))))
+         TEST_ERROR;
+ 
+     if (H5Dread(dataset, native_type, H5S_ALL, H5S_ALL, H5P_DEFAULT, tmp) < 0)
+@@ -650,7 +650,7 @@
+     /* Allocate space for the points & check arrays */
+     if (NULL == (points = (s1 *)malloc(sizeof(s1) * DIM0 * DIM1)))
+         TEST_ERROR;
+-    if (NULL == (check = (s1 *)calloc(sizeof(s1), DIM0 * DIM1)))
++    if (NULL == (check = (s1 *)calloc(DIM0 * DIM1, sizeof(s1))))
+         TEST_ERROR;
+ 
+     /* Initialize the dataset */
+@@ -754,7 +754,7 @@
+      * Cray */
+     if (NULL == (tmp = malloc(DIM0 * DIM1 * H5Tget_size(native_type))))
+         TEST_ERROR;
+-    if (NULL == (bkg = calloc(sizeof(s1), DIM0 * DIM1)))
++    if (NULL == (bkg = calloc(DIM0 * DIM1, sizeof(s1))))
+         TEST_ERROR;
+ 
+     if (H5Dread(dataset, native_type, H5S_ALL, H5S_ALL, H5P_DEFAULT, tmp) < 0)
+@@ -858,7 +858,7 @@
+     /* Allocate space for the points & check arrays */
+     if (NULL == (points = (s1 *)malloc(sizeof(s1) * DIM0 * DIM1)))
+         TEST_ERROR;
+-    if (NULL == (check = (s1 *)calloc(sizeof(s1), DIM0 * DIM1)))
++    if (NULL == (check = (s1 *)calloc(DIM0 * DIM1, sizeof(s1))))
+         TEST_ERROR;
+ 
+     /* Initialize the dataset */
+@@ -982,7 +982,7 @@
+      * Cray */
+     if (NULL == (tmp = malloc(DIM0 * DIM1 * H5Tget_size(native_type))))
+         TEST_ERROR;
+-    if (NULL == (bkg = calloc(sizeof(s1), DIM0 * DIM1)))
++    if (NULL == (bkg = calloc(DIM0 * DIM1, sizeof(s1))))
+         TEST_ERROR;
+ 
+     if (H5Dread(dataset, native_type, H5S_ALL, H5S_ALL, H5P_DEFAULT, tmp) < 0)
+@@ -1093,7 +1093,7 @@
+     /* Allocate space for the points & check arrays */
+     if (NULL == (points = (s1 *)malloc(sizeof(s1) * DIM0 * DIM1)))
+         TEST_ERROR;
+-    if (NULL == (check = (s1 *)calloc(sizeof(s1), DIM0 * DIM1)))
++    if (NULL == (check = (s1 *)calloc(DIM0 * DIM1, sizeof(s1))))
+         TEST_ERROR;
+ 
+     /* Initialize the dataset */
+@@ -1208,7 +1208,7 @@
+      * Cray */
+     if (NULL == (tmp = malloc(DIM0 * DIM1 * H5Tget_size(native_type))))
+         TEST_ERROR;
+-    if (NULL == (bkg = calloc(sizeof(s1), DIM0 * DIM1)))
++    if (NULL == (bkg = calloc(DIM0 * DIM1, sizeof(s1))))
+         TEST_ERROR;
+ 
+     if (H5Dread(dataset, native_type, H5S_ALL, H5S_ALL, H5P_DEFAULT, tmp) < 0)
+@@ -1471,7 +1471,7 @@
+     /* Allocate space for the points & check arrays */
+     if (NULL == (points = (s1 *)malloc(sizeof(s1) * DIM0 * DIM1 * 5)))
+         TEST_ERROR;
+-    if (NULL == (check = (s1 *)calloc(sizeof(s1), DIM0 * DIM1 * 5)))
++    if (NULL == (check = (s1 *)calloc(DIM0 * DIM1 * 5, sizeof(s1))))
+         TEST_ERROR;
+ 
+     /* Initialize the dataset */
+@@ -2430,7 +2430,7 @@
+     /* Allocate write & read buffers */
+     if (NULL == (dwbuf = (uint8_t *)malloc(sizeof(uint8_t) * SPACE2_DIM1 * SPACE2_DIM2)))
+         TEST_ERROR;
+-    if (NULL == (drbuf = (uint8_t *)calloc(sizeof(uint8_t), SPACE2_DIM1 * SPACE2_DIM2)))
++    if (NULL == (drbuf = (uint8_t *)calloc(SPACE2_DIM1 * SPACE2_DIM2, sizeof(uint8_t))))
+         TEST_ERROR;
+ 
+     /* Create dataspace for datasets */
+--- a/test/titerate.c
++++ b/test/titerate.c
+@@ -676,7 +676,7 @@
+     } s1_t;
+ 
+     /* Allocate & initialize array */
+-    names = (iter_info *)calloc(sizeof(iter_info), (ITER_NGROUPS + 2));
++    names = (iter_info *)calloc((ITER_NGROUPS + 2), sizeof(iter_info));
+     CHECK_PTR(names, "calloc");
+ 
+     /* Output message about test being performed */
+--- a/test/trefer.c
++++ b/test/trefer.c
+@@ -124,10 +124,10 @@
+     MESSAGE(5, ("Testing Reference Parameters\n"));
+ 
+     /* Allocate write & read buffers */
+-    wbuf = (H5R_ref_t *)calloc(sizeof(H5R_ref_t), SPACE1_DIM1);
+-    rbuf = (H5R_ref_t *)calloc(sizeof(H5R_ref_t), SPACE1_DIM1);
+-    tbuf = (H5R_ref_t *)calloc(sizeof(H5R_ref_t), SPACE1_DIM1);
+-    obuf = calloc(sizeof(unsigned), SPACE1_DIM1);
++    wbuf = (H5R_ref_t *)calloc(SPACE1_DIM1, sizeof(H5R_ref_t));
++    rbuf = (H5R_ref_t *)calloc(SPACE1_DIM1, sizeof(H5R_ref_t));
++    tbuf = (H5R_ref_t *)calloc(SPACE1_DIM1, sizeof(H5R_ref_t));
++    obuf = calloc(SPACE1_DIM1, sizeof(unsigned));
+ 
+     for (i = 0; i < SPACE1_DIM1; i++)
+         obuf[i] = i * 3;
+@@ -468,10 +468,10 @@
+     MESSAGE(5, ("Testing Object Reference Functions\n"));
+ 
+     /* Allocate write & read buffers */
+-    wbuf = calloc(sizeof(H5R_ref_t), SPACE1_DIM1);
+-    rbuf = calloc(sizeof(H5R_ref_t), SPACE1_DIM1);
+-    ibuf = calloc(sizeof(unsigned), SPACE1_DIM1);
+-    obuf = calloc(sizeof(unsigned), SPACE1_DIM1);
++    wbuf = calloc(SPACE1_DIM1, sizeof(H5R_ref_t));
++    rbuf = calloc(SPACE1_DIM1, sizeof(H5R_ref_t));
++    ibuf = calloc(SPACE1_DIM1, sizeof(unsigned));
++    obuf = calloc(SPACE1_DIM1, sizeof(unsigned));
+ 
+     for (i = 0; i < SPACE1_DIM1; i++)
+         obuf[i] = i * 3;
+@@ -571,7 +571,7 @@
+     VERIFY(obj_type, H5O_TYPE_NAMED_DATATYPE, "H5Rget_obj_type3");
+ 
+     /* Check copying a reference */
+-    wbuf_cp = calloc(sizeof(H5R_ref_t), 1);
++    wbuf_cp = calloc(1, sizeof(H5R_ref_t));
+     ret     = H5Rcopy(&wbuf[0], &wbuf_cp[0]);
+     CHECK(ret, FAIL, "H5Rcopy");
+ 
+@@ -838,9 +838,9 @@
+     MESSAGE(5, ("Testing Object Reference Functions within VLEN type\n"));
+ 
+     /* Allocate write & read buffers */
+-    wbuf = calloc(sizeof(H5R_ref_t), SPACE1_DIM1);
+-    ibuf = calloc(sizeof(unsigned), SPACE1_DIM1);
+-    obuf = calloc(sizeof(unsigned), SPACE1_DIM1);
++    wbuf = calloc(SPACE1_DIM1, sizeof(H5R_ref_t));
++    ibuf = calloc(SPACE1_DIM1, sizeof(unsigned));
++    obuf = calloc(SPACE1_DIM1, sizeof(unsigned));
+ 
+     for (i = 0; i < SPACE1_DIM1; i++)
+         obuf[i] = i * 3;
+@@ -1102,8 +1102,8 @@
+     MESSAGE(5, ("Testing Object Reference Functions within compound type\n"));
+ 
+     /* Allocate write & read buffers */
+-    ibuf = calloc(sizeof(unsigned), SPACE1_DIM1);
+-    obuf = calloc(sizeof(unsigned), SPACE1_DIM1);
++    ibuf = calloc(SPACE1_DIM1, sizeof(unsigned));
++    obuf = calloc(SPACE1_DIM1, sizeof(unsigned));
+ 
+     for (i = 0; i < SPACE1_DIM1; i++)
+         obuf[i] = i * 3;
+@@ -1411,10 +1411,10 @@
+     MESSAGE(5, ("Testing Dataset Region Reference Functions\n"));
+ 
+     /* Allocate write & read buffers */
+-    wbuf  = calloc(sizeof(H5R_ref_t), SPACE1_DIM1);
+-    rbuf  = calloc(sizeof(H5R_ref_t), SPACE1_DIM1);
+-    dwbuf = (uint8_t *)calloc(sizeof(uint8_t), (size_t)(SPACE2_DIM1 * SPACE2_DIM2));
+-    drbuf = (uint8_t *)calloc(sizeof(uint8_t), (size_t)(SPACE2_DIM1 * SPACE2_DIM2));
++    wbuf  = calloc(SPACE1_DIM1, sizeof(H5R_ref_t));
++    rbuf  = calloc(SPACE1_DIM1, sizeof(H5R_ref_t));
++    dwbuf = (uint8_t *)calloc((size_t)(SPACE2_DIM1 * SPACE2_DIM2), sizeof(uint8_t));
++    drbuf = (uint8_t *)calloc((size_t)(SPACE2_DIM1 * SPACE2_DIM2), sizeof(uint8_t));
+ 
+     for (tu8 = dwbuf, i = 0; i < (SPACE2_DIM1 * SPACE2_DIM2); i++)
+         *tu8++ = (uint8_t)(i * 3);
+@@ -1867,10 +1867,10 @@
+     MESSAGE(5, ("Testing 1-D Dataset Region Reference Functions\n"));
+ 
+     /* Allocate write & read buffers */
+-    wbuf  = calloc(sizeof(H5R_ref_t), (size_t)SPACE1_DIM1);
+-    rbuf  = calloc(sizeof(H5R_ref_t), (size_t)SPACE1_DIM1);
+-    dwbuf = (uint8_t *)calloc(sizeof(uint8_t), (size_t)SPACE3_DIM1);
+-    drbuf = (uint8_t *)calloc(sizeof(uint8_t), (size_t)SPACE3_DIM1);
++    wbuf  = calloc((size_t)SPACE1_DIM1, sizeof(H5R_ref_t));
++    rbuf  = calloc((size_t)SPACE1_DIM1, sizeof(H5R_ref_t));
++    dwbuf = (uint8_t *)calloc((size_t)SPACE3_DIM1, sizeof(uint8_t));
++    drbuf = (uint8_t *)calloc((size_t)SPACE3_DIM1, sizeof(uint8_t));
+ 
+     for (tu8 = dwbuf, i = 0; i < SPACE3_DIM1; i++)
+         *tu8++ = (uint8_t)(i * 3);
+@@ -3121,10 +3121,10 @@
+     }
+ 
+     /* Allocate write & read buffers */
+-    wbuf_obj = (hobj_ref_t *)calloc(sizeof(hobj_ref_t), SPACE1_DIM1);
+-    rbuf_obj = calloc(sizeof(H5R_ref_t), SPACE1_DIM1);
+-    wbuf_reg = calloc(sizeof(hdset_reg_ref_t), SPACE1_DIM1);
+-    rbuf_reg = calloc(sizeof(H5R_ref_t), SPACE1_DIM1);
++    wbuf_obj = (hobj_ref_t *)calloc(SPACE1_DIM1, sizeof(hobj_ref_t));
++    rbuf_obj = calloc(SPACE1_DIM1, sizeof(H5R_ref_t));
++    wbuf_reg = calloc(SPACE1_DIM1, sizeof(hdset_reg_ref_t));
++    rbuf_reg = calloc(SPACE1_DIM1, sizeof(H5R_ref_t));
+ 
+     /* Create dataspace for datasets */
+     sid1 = H5Screate_simple(SPACE1_RANK, dims1, NULL);
+@@ -3430,17 +3430,17 @@
+     MESSAGE(5, ("Testing Object Reference Performance\n"));
+ 
+     /* Allocate write & read buffers */
+-    wbuf            = calloc(sizeof(H5R_ref_t), SPACE1_DIM1);
+-    obuf            = calloc(sizeof(unsigned), SPACE1_DIM1);
+-    ibuf            = calloc(sizeof(unsigned), SPACE1_DIM1);
+-    wbuf_deprec     = (hobj_ref_t *)calloc(sizeof(hobj_ref_t), SPACE1_DIM1);
+-    rbuf            = (H5R_ref_t *)calloc(sizeof(H5R_ref_t), SPACE1_DIM1);
+-    rbuf_deprec     = (hobj_ref_t *)calloc(sizeof(hobj_ref_t), SPACE1_DIM1);
+-    tbuf            = (H5R_ref_t *)calloc(sizeof(H5R_ref_t), SPACE1_DIM1);
+-    wbuf_reg        = (H5R_ref_t *)calloc(sizeof(H5R_ref_t), SPACE1_DIM1);
+-    rbuf_reg        = (H5R_ref_t *)calloc(sizeof(H5R_ref_t), SPACE1_DIM1);
+-    wbuf_reg_deprec = (hdset_reg_ref_t *)calloc(sizeof(hdset_reg_ref_t), SPACE1_DIM1);
+-    rbuf_reg_deprec = (hdset_reg_ref_t *)calloc(sizeof(hdset_reg_ref_t), SPACE1_DIM1);
++    wbuf            = calloc(SPACE1_DIM1, sizeof(H5R_ref_t));
++    obuf            = calloc(SPACE1_DIM1, sizeof(unsigned));
++    ibuf            = calloc(SPACE1_DIM1, sizeof(unsigned));
++    wbuf_deprec     = (hobj_ref_t *)calloc(SPACE1_DIM1, sizeof(hobj_ref_t));
++    rbuf            = (H5R_ref_t *)calloc(SPACE1_DIM1, sizeof(H5R_ref_t));
++    rbuf_deprec     = (hobj_ref_t *)calloc(SPACE1_DIM1, sizeof(hobj_ref_t));
++    tbuf            = (H5R_ref_t *)calloc(SPACE1_DIM1, sizeof(H5R_ref_t));
++    wbuf_reg        = (H5R_ref_t *)calloc(SPACE1_DIM1, sizeof(H5R_ref_t));
++    rbuf_reg        = (H5R_ref_t *)calloc(SPACE1_DIM1, sizeof(H5R_ref_t));
++    wbuf_reg_deprec = (hdset_reg_ref_t *)calloc(SPACE1_DIM1, sizeof(hdset_reg_ref_t));
++    rbuf_reg_deprec = (hdset_reg_ref_t *)calloc(SPACE1_DIM1, sizeof(hdset_reg_ref_t));
+ 
+     for (i = 0; i < SPACE1_DIM1; i++)
+         obuf[i] = i * 3;
+--- a/test/trefer_deprec.c
++++ b/test/trefer_deprec.c
+@@ -542,10 +542,10 @@
+     MESSAGE(5, ("Testing Dataset Region Reference Functions\n"));
+ 
+     /* Allocate write & read buffers */
+-    wbuf  = (hdset_reg_ref_t *)calloc(sizeof(hdset_reg_ref_t), (size_t)SPACE1_DIM1);
++    wbuf  = (hdset_reg_ref_t *)calloc((size_t)SPACE1_DIM1, sizeof(hdset_reg_ref_t));
+     rbuf  = (hdset_reg_ref_t *)malloc(sizeof(hdset_reg_ref_t) * SPACE1_DIM1);
+     dwbuf = (uint8_t *)malloc(sizeof(uint8_t) * SPACE2_DIM1 * SPACE2_DIM2);
+-    drbuf = (uint8_t *)calloc(sizeof(uint8_t), (size_t)(SPACE2_DIM1 * SPACE2_DIM2));
++    drbuf = (uint8_t *)calloc((size_t)(SPACE2_DIM1 * SPACE2_DIM2), sizeof(uint8_t));
+ 
+     /* Create file access property list */
+     fapl = H5Pcreate(H5P_FILE_ACCESS);
+@@ -979,10 +979,10 @@
+     MESSAGE(5, ("Testing 1-D Dataset Region Reference Functions\n"));
+ 
+     /* Allocate write & read buffers */
+-    wbuf  = (hdset_reg_ref_t *)calloc(sizeof(hdset_reg_ref_t), (size_t)SPACE1_DIM1);
++    wbuf  = (hdset_reg_ref_t *)calloc((size_t)SPACE1_DIM1, sizeof(hdset_reg_ref_t));
+     rbuf  = (hdset_reg_ref_t *)malloc(sizeof(hdset_reg_ref_t) * SPACE1_DIM1);
+     dwbuf = (uint8_t *)malloc(sizeof(uint8_t) * SPACE3_DIM1);
+-    drbuf = (uint8_t *)calloc(sizeof(uint8_t), (size_t)SPACE3_DIM1);
++    drbuf = (uint8_t *)calloc((size_t)SPACE3_DIM1, sizeof(uint8_t));
+ 
+     /* Create the file access property list */
+     fapl = H5Pcreate(H5P_FILE_ACCESS);
+@@ -1539,9 +1539,9 @@
+     MESSAGE(5, ("Testing Deprecated Object Reference Functions\n"));
+ 
+     /* Allocate write & read buffers */
+-    wbuf_obj = (hobj_ref_t *)calloc(sizeof(hobj_ref_t), SPACE1_DIM1);
++    wbuf_obj = (hobj_ref_t *)calloc(SPACE1_DIM1, sizeof(hobj_ref_t));
+     rbuf_obj = (hobj_ref_t *)malloc(sizeof(hobj_ref_t) * SPACE1_DIM1);
+-    wbuf_reg = (hdset_reg_ref_t *)calloc(sizeof(hdset_reg_ref_t), SPACE1_DIM1);
++    wbuf_reg = (hdset_reg_ref_t *)calloc(SPACE1_DIM1, sizeof(hdset_reg_ref_t));
+     rbuf_reg = (hdset_reg_ref_t *)malloc(sizeof(hdset_reg_ref_t) * SPACE1_DIM1);
+ 
+     /* Create file */
+--- a/test/tselect.c
++++ b/test/tselect.c
+@@ -249,7 +249,7 @@
+     /* Allocate write & read buffers */
+     wbuf = (uint8_t *)malloc(sizeof(uint8_t) * SPACE2_DIM1 * SPACE2_DIM2);
+     CHECK_PTR(wbuf, "malloc");
+-    rbuf = (uint8_t *)calloc(sizeof(uint8_t), (size_t)(SPACE3_DIM1 * SPACE3_DIM2));
++    rbuf = (uint8_t *)calloc((size_t)(SPACE3_DIM1 * SPACE3_DIM2), sizeof(uint8_t));
+     CHECK_PTR(rbuf, "calloc");
+ 
+     /* Initialize write buffer */
+@@ -503,7 +503,7 @@
+     /* Allocate write & read buffers */
+     wbuf = (uint8_t *)malloc(sizeof(uint8_t) * SPACE2_DIM1 * SPACE2_DIM2);
+     CHECK_PTR(wbuf, "malloc");
+-    rbuf = (uint8_t *)calloc(sizeof(uint8_t), (size_t)(SPACE3_DIM1 * SPACE3_DIM2));
++    rbuf = (uint8_t *)calloc((size_t)(SPACE3_DIM1 * SPACE3_DIM2), sizeof(uint8_t));
+     CHECK_PTR(rbuf, "calloc");
+ 
+     /* Initialize write buffer */
+@@ -865,7 +865,7 @@
+     /* Allocate write & read buffers */
+     wbuf = (uint8_t *)malloc(sizeof(uint8_t) * SPACE4_DIM1 * SPACE4_DIM2 * SPACE4_DIM3);
+     CHECK_PTR(wbuf, "malloc");
+-    rbuf = (uint8_t *)calloc(sizeof(uint8_t), (size_t)(SPACE4_DIM1 * SPACE4_DIM2 * SPACE4_DIM3));
++    rbuf = (uint8_t *)calloc((size_t)(SPACE4_DIM1 * SPACE4_DIM2 * SPACE4_DIM3), sizeof(uint8_t));
+     CHECK_PTR(rbuf, "calloc");
+ 
+     /* Initialize write buffer */
+@@ -952,7 +952,7 @@
+     /* Allocate write & read buffers */
+     wbuf = (uint8_t *)malloc(sizeof(uint8_t) * SPACE2_DIM1 * SPACE2_DIM2);
+     CHECK_PTR(wbuf, "malloc");
+-    rbuf = (uint8_t *)calloc(sizeof(uint8_t), (size_t)(SPACE3_DIM1 * SPACE3_DIM2));
++    rbuf = (uint8_t *)calloc((size_t)(SPACE3_DIM1 * SPACE3_DIM2), sizeof(uint8_t));
+     CHECK_PTR(rbuf, "calloc");
+ 
+     /* Initialize write buffer */
+@@ -1106,7 +1106,7 @@
+     /* Allocate write & read buffers */
+     wbuf = (uint8_t *)malloc(sizeof(uint8_t) * SPACE2_DIM1 * SPACE2_DIM2);
+     CHECK_PTR(wbuf, "malloc");
+-    rbuf = (uint8_t *)calloc(sizeof(uint8_t), (size_t)(SPACE3_DIM1 * SPACE3_DIM2));
++    rbuf = (uint8_t *)calloc((size_t)(SPACE3_DIM1 * SPACE3_DIM2), sizeof(uint8_t));
+     CHECK_PTR(rbuf, "calloc");
+ 
+     /* Initialize write buffer */
+@@ -1301,7 +1301,7 @@
+     /* Allocate write & read buffers */
+     wbuf = (uint16_t *)malloc(sizeof(uint16_t) * SPACE2_DIM1 * SPACE2_DIM2);
+     CHECK_PTR(wbuf, "malloc");
+-    rbuf = (uint16_t *)calloc(sizeof(uint16_t), (size_t)(SPACE3_DIM1 * SPACE3_DIM2));
++    rbuf = (uint16_t *)calloc((size_t)(SPACE3_DIM1 * SPACE3_DIM2), sizeof(uint16_t));
+     CHECK_PTR(rbuf, "calloc");
+ 
+     /* Initialize write buffer */
+@@ -1447,7 +1447,7 @@
+     /* Allocate write & read buffers */
+     wbuf = (uint16_t *)malloc(sizeof(uint16_t) * SPACE2_DIM1 * SPACE2_DIM2);
+     CHECK_PTR(wbuf, "malloc");
+-    rbuf = (uint16_t *)calloc(sizeof(uint16_t), (size_t)(SPACE2_DIM1 * SPACE2_DIM2));
++    rbuf = (uint16_t *)calloc((size_t)(SPACE2_DIM1 * SPACE2_DIM2), sizeof(uint16_t));
+     CHECK_PTR(rbuf, "calloc");
+ 
+     /* Initialize write buffer */
+@@ -1588,7 +1588,7 @@
+     wbuf = (uint16_t *)malloc(sizeof(uint16_t) * SPACE8_DIM1 * SPACE8_DIM2 * SPACE8_DIM3 * SPACE8_DIM4);
+     CHECK_PTR(wbuf, "malloc");
+     rbuf =
+-        (uint16_t *)calloc(sizeof(uint16_t), (size_t)(SPACE8_DIM1 * SPACE8_DIM2 * SPACE8_DIM3 * SPACE8_DIM4));
++        (uint16_t *)calloc((size_t)(SPACE8_DIM1 * SPACE8_DIM2 * SPACE8_DIM3 * SPACE8_DIM4), sizeof(uint16_t));
+     CHECK_PTR(rbuf, "calloc");
+ 
+     /* Initialize write buffer */
+@@ -1734,7 +1734,7 @@
+     wbuf = (uint16_t *)malloc(sizeof(uint16_t) * SPACE8_DIM1 * SPACE8_DIM2 * SPACE8_DIM3 * SPACE8_DIM4);
+     CHECK_PTR(wbuf, "malloc");
+     rbuf =
+-        (uint16_t *)calloc(sizeof(uint16_t), (size_t)(SPACE8_DIM1 * SPACE8_DIM2 * SPACE8_DIM3 * SPACE8_DIM4));
++        (uint16_t *)calloc((size_t)(SPACE8_DIM1 * SPACE8_DIM2 * SPACE8_DIM3 * SPACE8_DIM4), sizeof(uint16_t));
+     CHECK_PTR(rbuf, "calloc");
+ 
+     /* Initialize write buffer */
+@@ -2003,9 +2003,9 @@
+     block_ptr  = &(block[SS_DR_MAX_RANK - large_rank]);
+ 
+     /* Allocate buffers */
+-    small_cube_buf_1 = (uint16_t *)calloc(sizeof(uint16_t), small_cube_size);
++    small_cube_buf_1 = (uint16_t *)calloc(small_cube_size, sizeof(uint16_t));
+     CHECK_PTR(small_cube_buf_1, "calloc");
+-    large_cube_buf_1 = (uint16_t *)calloc(sizeof(uint16_t), large_cube_size);
++    large_cube_buf_1 = (uint16_t *)calloc(large_cube_size, sizeof(uint16_t));
+     CHECK_PTR(large_cube_buf_1, "calloc");
+ 
+     /* Create a dataset transfer property list */
+@@ -2539,7 +2539,7 @@
+         *cube_ptr++ = (uint16_t)s;
+ 
+     /* Allocate cube buffer for zeroing values on disk */
+-    zero_buf = (uint16_t *)calloc(sizeof(uint16_t), max_cube_size);
++    zero_buf = (uint16_t *)calloc(max_cube_size, sizeof(uint16_t));
+     CHECK_PTR(zero_buf, "calloc");
+ 
+     for (large_rank = 1; large_rank <= max_rank; large_rank++) {
+@@ -2988,9 +2988,9 @@
+     assert(large_cube_size < (size_t)(64 * 1024));
+ 
+     /* Allocate & initialize buffers */
+-    small_cube_buf_1 = (uint16_t *)calloc(sizeof(uint16_t), small_cube_size);
++    small_cube_buf_1 = (uint16_t *)calloc(small_cube_size, sizeof(uint16_t));
+     CHECK_PTR(small_cube_buf_1, "calloc");
+-    large_cube_buf_1 = (uint16_t *)calloc(sizeof(uint16_t), large_cube_size);
++    large_cube_buf_1 = (uint16_t *)calloc(large_cube_size, sizeof(uint16_t));
+     CHECK_PTR(large_cube_buf_1, "calloc");
+ 
+     /* Create a dataset transfer property list */
+@@ -3615,7 +3615,7 @@
+         *cube_ptr++ = (uint16_t)s;
+ 
+     /* Allocate cube buffer for zeroing values on disk */
+-    zero_buf = (uint16_t *)calloc(sizeof(uint16_t), max_cube_size);
++    zero_buf = (uint16_t *)calloc(max_cube_size, sizeof(uint16_t));
+     CHECK_PTR(zero_buf, "calloc");
+ 
+     for (large_rank = 1; large_rank <= max_rank; large_rank++) {
+@@ -3681,9 +3681,9 @@
+     /* Allocate write & read buffers */
+     wbuf = (uint16_t *)malloc(sizeof(uint16_t) * SPACE2_DIM1 * SPACE2_DIM2);
+     CHECK_PTR(wbuf, "malloc");
+-    rbuf = (uint16_t *)calloc(sizeof(uint16_t), (size_t)(SPACE3_DIM1 * SPACE3_DIM2));
++    rbuf = (uint16_t *)calloc((size_t)(SPACE3_DIM1 * SPACE3_DIM2), sizeof(uint16_t));
+     CHECK_PTR(rbuf, "calloc");
+-    rbuf2 = (uint16_t *)calloc(sizeof(uint16_t), (size_t)(SPACE3_DIM1 * SPACE3_DIM2));
++    rbuf2 = (uint16_t *)calloc((size_t)(SPACE3_DIM1 * SPACE3_DIM2), sizeof(uint16_t));
+     CHECK_PTR(rbuf2, "calloc");
+ 
+     /* Initialize write buffer */
+@@ -3852,9 +3852,9 @@
+     /* Allocate write & read buffers */
+     wbuf = (uint16_t *)malloc(sizeof(uint16_t) * SPACE2_DIM1 * SPACE2_DIM2);
+     CHECK_PTR(wbuf, "malloc");
+-    rbuf = (uint16_t *)calloc(sizeof(uint16_t), (size_t)(SPACE3_DIM1 * SPACE3_DIM2));
++    rbuf = (uint16_t *)calloc((size_t)(SPACE3_DIM1 * SPACE3_DIM2), sizeof(uint16_t));
+     CHECK_PTR(rbuf, "calloc");
+-    rbuf2 = (uint16_t *)calloc(sizeof(uint16_t), (size_t)(SPACE3_DIM1 * SPACE3_DIM2));
++    rbuf2 = (uint16_t *)calloc((size_t)(SPACE3_DIM1 * SPACE3_DIM2), sizeof(uint16_t));
+     CHECK_PTR(rbuf2, "calloc");
+ 
+     /* Initialize write buffer */
+@@ -4070,7 +4070,7 @@
+     /* Allocate write & read buffers */
+     wbuf = (uint8_t *)malloc(sizeof(uint8_t) * SPACE2_DIM1 * SPACE2_DIM2);
+     CHECK_PTR(wbuf, "malloc");
+-    rbuf = (uint8_t *)calloc(sizeof(uint8_t), (size_t)(SPACE3_DIM1 * SPACE3_DIM2));
++    rbuf = (uint8_t *)calloc((size_t)(SPACE3_DIM1 * SPACE3_DIM2), sizeof(uint8_t));
+     CHECK_PTR(rbuf, "calloc");
+ 
+     /* Initialize write buffer */
+@@ -4278,7 +4278,7 @@
+     /* Allocate write & read buffers */
+     wbuf = (uint8_t *)malloc(sizeof(uint8_t) * SPACE7_DIM1 * SPACE7_DIM2);
+     CHECK_PTR(wbuf, "malloc");
+-    rbuf = (uint8_t *)calloc(sizeof(uint8_t), (size_t)(SPACE7_DIM1 * SPACE7_DIM2));
++    rbuf = (uint8_t *)calloc((size_t)(SPACE7_DIM1 * SPACE7_DIM2), sizeof(uint8_t));
+     CHECK_PTR(rbuf, "calloc");
+ 
+     /* Initialize write buffer */
+@@ -4408,7 +4408,7 @@
+     /* Allocate write & read buffers */
+     wbuf = (uint8_t *)malloc(sizeof(uint8_t) * SPACE2_DIM1 * SPACE2_DIM2);
+     CHECK_PTR(wbuf, "malloc");
+-    rbuf = (uint8_t *)calloc(sizeof(uint8_t), (size_t)(SPACE3_DIM1 * SPACE3_DIM2));
++    rbuf = (uint8_t *)calloc((size_t)(SPACE3_DIM1 * SPACE3_DIM2), sizeof(uint8_t));
+     CHECK_PTR(rbuf, "calloc");
+ 
+     /* Initialize write buffer */
+@@ -4635,7 +4635,7 @@
+     /* Allocate write & read buffers */
+     wbuf = (uint8_t *)malloc(sizeof(uint8_t) * SPACE2_DIM1 * SPACE2_DIM2);
+     CHECK_PTR(wbuf, "malloc");
+-    rbuf = (uint8_t *)calloc(sizeof(uint8_t), (size_t)(SPACE3_DIM1 * SPACE3_DIM2));
++    rbuf = (uint8_t *)calloc((size_t)(SPACE3_DIM1 * SPACE3_DIM2), sizeof(uint8_t));
+     CHECK_PTR(rbuf, "calloc");
+ 
+     /* Initialize write buffer */
+@@ -5413,7 +5413,7 @@
+     /* Allocate write & read buffers */
+     wbuf = (uint8_t *)malloc(sizeof(uint8_t) * SPACE4_DIM1 * SPACE4_DIM2 * SPACE4_DIM3);
+     CHECK_PTR(wbuf, "malloc");
+-    rbuf = (uint8_t *)calloc(sizeof(uint8_t), SPACE3_DIM1 * SPACE3_DIM2);
++    rbuf = (uint8_t *)calloc(SPACE3_DIM1 * SPACE3_DIM2, sizeof(uint8_t));
+     CHECK_PTR(rbuf, "calloc");
+ 
+     /* Initialize write buffer */
+@@ -5737,7 +5737,7 @@
+     /* Allocate write & read buffers */
+     wbuf = (uint8_t *)malloc(sizeof(uint8_t) * SPACE2_DIM1 * SPACE2_DIM2);
+     CHECK_PTR(wbuf, "malloc");
+-    rbuf = (uint8_t *)calloc(sizeof(uint8_t), (size_t)(SPACE2_DIM1 * SPACE2_DIM2));
++    rbuf = (uint8_t *)calloc((size_t)(SPACE2_DIM1 * SPACE2_DIM2), sizeof(uint8_t));
+     CHECK_PTR(rbuf, "calloc");
+ 
+     /* Initialize write buffer */
+@@ -5876,7 +5876,7 @@
+     /* Allocate write & read buffers */
+     wbuf = (uint8_t *)malloc(sizeof(uint8_t) * SPACE2_DIM1 * SPACE2_DIM2);
+     CHECK_PTR(wbuf, "malloc");
+-    rbuf = (uint8_t *)calloc(sizeof(uint8_t), (size_t)(SPACE2_DIM1 * SPACE2_DIM2));
++    rbuf = (uint8_t *)calloc((size_t)(SPACE2_DIM1 * SPACE2_DIM2), sizeof(uint8_t));
+     CHECK_PTR(rbuf, "calloc");
+ 
+     /* Initialize write buffer */
+@@ -6017,7 +6017,7 @@
+     /* Allocate write & read buffers */
+     wbuf = (uint8_t *)malloc(sizeof(uint8_t) * SPACE2_DIM1 * SPACE2_DIM2);
+     CHECK_PTR(wbuf, "malloc");
+-    rbuf = (uint8_t *)calloc(sizeof(uint8_t), (size_t)(SPACE2_DIM1 * SPACE2_DIM2));
++    rbuf = (uint8_t *)calloc((size_t)(SPACE2_DIM1 * SPACE2_DIM2), sizeof(uint8_t));
+     CHECK_PTR(rbuf, "calloc");
+ 
+     /* Initialize write buffer */
+@@ -6156,7 +6156,7 @@
+     /* Allocate write & read buffers */
+     wbuf = (uint8_t *)malloc(sizeof(uint8_t) * SPACE2_DIM1 * SPACE2_DIM2);
+     CHECK_PTR(wbuf, "malloc");
+-    rbuf = (uint8_t *)calloc(sizeof(uint8_t), (size_t)(SPACE2_DIM1 * SPACE2_DIM2));
++    rbuf = (uint8_t *)calloc((size_t)(SPACE2_DIM1 * SPACE2_DIM2), sizeof(uint8_t));
+     CHECK_PTR(rbuf, "calloc");
+ 
+     /* Initialize write buffer */
+@@ -6327,8 +6327,8 @@
+     /* Allocate write & read buffers */
+     wbuf = (int *)malloc(sizeof(int) * SPACE5_DIM1 * SPACE5_DIM2 * SPACE5_DIM3 * SPACE5_DIM4 * SPACE5_DIM5);
+     CHECK_PTR(wbuf, "malloc");
+-    rbuf = (int *)calloc(sizeof(int),
+-                         (size_t)(SPACE5_DIM1 * SPACE5_DIM2 * SPACE5_DIM3 * SPACE5_DIM4 * SPACE5_DIM5));
++    rbuf = (int *)calloc((size_t)(SPACE5_DIM1 * SPACE5_DIM2 * SPACE5_DIM3 * SPACE5_DIM4 * SPACE5_DIM5),
++                         sizeof(int));
+     CHECK_PTR(rbuf, "calloc");
+ 
+     /* Initialize write buffer */
+@@ -7999,7 +7999,7 @@
+     /* Allocate write & read buffers */
+     wbuf = (uint8_t *)malloc(sizeof(uint8_t) * SPACE7_DIM1 * SPACE7_DIM2);
+     CHECK_PTR(wbuf, "malloc");
+-    rbuf = (uint8_t *)calloc(sizeof(uint8_t), SPACE7_DIM1 * SPACE7_DIM2);
++    rbuf = (uint8_t *)calloc(SPACE7_DIM1 * SPACE7_DIM2, sizeof(uint8_t));
+     CHECK_PTR(rbuf, "calloc");
+ 
+     /* Initialize write buffer */
+@@ -13583,7 +13583,7 @@
+     /* Allocate buffers */
+     wbuf = (int *)malloc(sizeof(int) * SPACE10_DIM1);
+     CHECK_PTR(wbuf, "malloc");
+-    rbuf = (int *)calloc(sizeof(int), SPACE10_DIM1);
++    rbuf = (int *)calloc(SPACE10_DIM1, sizeof(int));
+     CHECK_PTR(rbuf, "calloc");
+ 
+     /* Initialize the write buffer */

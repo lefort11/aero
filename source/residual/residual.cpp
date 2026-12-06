@@ -2,8 +2,6 @@
 #include "flux_cfl.h"
 #include "boundary_flux_failure.h"
 #include "../bc/profile.h"
-#include "packed_weno.h"
-#include "flux_dispatch.h"
 #include "../parallel/parallel_for.h"
 #include "../parallel/upload_compact.h"
 #include "../parallel/wall_timer.h"
@@ -125,7 +123,7 @@ void launch_residual(Geometry, const double*, const double*, EulerFluxResult*, d
 void residual_detail::cpu_face_fluxes(const FaceBatch& batch, const MeshIndex* global_nodes) {
     host_parallel::ensure_runtime();
     Index bad = ~Index(0);
-    compute_flux_batch(host_parallel::Execution(), batch, &bad, &batch);
+    compute_flux_batch(host_parallel::Execution(), batch, &bad);
     if (bad == ~Index(0)) return;
     if (batch.is_boundary(bad)) throw BoundaryFluxFailure(bad);
     if (global_nodes)

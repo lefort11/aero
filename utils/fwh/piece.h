@@ -1,0 +1,35 @@
+#pragma once
+#include "settings.h"
+#include "../../source/io/field_history.h"
+#include "../../source/mesh/surface_geometry.h"
+#include "../../source/parallel/processes.h"
+#include <memory>
+
+namespace aero {
+namespace fwh {
+// Один кусок распределён между рангами по последовательным номерам точек истории.
+class Piece {
+public:
+    // Проверяет привязку истории, строит локальную квадратуру и индекс временных слоёв.
+    Piece(const Surface& config,const Processes& world);
+    // Пересекает входное окно с допустимыми временами наблюдения для локальных лучей.
+    void restrict_times(const Settings& settings,double& first,double& last) const;
+    // Суммирует вклад локальной части куска в таблицу на CPU или выбранном GPU.
+    void integrate(const Settings& settings,const std::vector<double>& observations,int device,std::vector<double>& pressure);
+    // Возвращает неизменное опорное состояние для сверки кусков.
+    const HistoryReference& reference() const { return segments_.front().file->reference(); }
+private:
+    // Открытый сегмент продолжения и карта нужных столбцов в его заголовке.
+    struct Segment {
+        std::unique_ptr<FieldHistoryReader> file; // Поток с выборочным доступом к данным.
+        std::array<size_t,5> columns;             // rho, ux, uy, uz и p.
+    };
+    std::vector<Segment> segments_;       // Сегменты в порядке времени.
+    std::vector<Knot> knots_;             // Единая временная сетка эмиссии.
+    std::vector<SurfaceElement> points_;  // Только собственные площадки в порядке файла.
+    size_t begin_=0;                      // Номер первой собственной площадки в истории.
+    // Декодирует пять столбцов блока и готовит источники сразу в конечной раскладке.
+    std::vector<Source> read_sources(const Medium& medium,size_t offset,size_t count);
+};
+}
+}

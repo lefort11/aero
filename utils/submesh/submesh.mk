@@ -12,3 +12,9 @@ $(BUILD)/mesh_slice$(EXE): $(SLICE_OBJECTS) $(BUILD)/mesh.o $(IO_LIBRARY)
 .PHONY: mesh_slice
 mesh_slice: $(BIN)/mesh_slice$(EXE)
 programs all: mesh_slice
+
+.PHONY: surface-output-qa
+surface-output-qa: aero mesh_slice meshdec visfield
+	$(running_test)
+	"$(PYTHON)" qa/surface_output.py --aero "$(BIN)/aero$(EXE)" --meshdec "$(BIN)/meshdec$(EXE)" $(if $(filter 1,$(WITH_MPI)),--mpi --mpiexec "$(MPIEXEC)") $(if $(and $(filter 1,$(kokkos_gpu)),$(MPI_BDF1_DEVICES)),--gpu-aero "$(BIN)/aero$(EXE)" --devices=$(MPI_BDF1_DEVICES))
+test: surface-output-qa

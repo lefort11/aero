@@ -125,10 +125,10 @@ void encode_node(const OwnedNode& n, char* row, unsigned width, const double* st
 }
 
 // Формирует заголовок контрольной точки с параметрами и отпечатком сетки.
-Packet header(Id count, unsigned width, double gamma, const std::string& hash, Id step, double time, bool history, bool adaptive, bool scalar, bool samples) {
+Packet header(Id count, unsigned width, double gamma, const std::string& hash, Id step, double time, bool history, bool adaptive, bool scalar, bool samples, bool averages) {
     Packet bytes{};
     std::memcpy(bytes.data(),scalar ? "AEROSAV" : "AERORCV",7);
-    bytes[7]=static_cast<char>('1'+(history?1:0)+(adaptive?2:0)+(samples?4:0));
+    bytes[7]=static_cast<char>('1'+(history?1:0)+(adaptive?2:0)+(samples?4:0)+(averages?8:0));
     store_word(&bytes[header_dimension], width - 2);
     store_word(&bytes[header_nodes], count);
     put_real(&bytes[header_gamma], gamma);
@@ -142,7 +142,7 @@ Packet header(Id count, unsigned width, double gamma, const std::string& hash, I
 Packet read_header(std::ifstream& in, Id count, unsigned width, double gamma, const std::string& hash, double& saved_dt, std::string& stabilization, bool scalar) {
     Packet bytes{};
     in.read(bytes.data(), header_size);
-    require(in && intact(bytes.data(),header_size) && bytes[7]>='1' && bytes[7]<='8',
+    require(in && intact(bytes.data(),header_size) && bytes[7]>='1' && bytes[7]<='1'+15,
             "incomplete or damaged header");
     require(!std::memcmp(bytes.data(),scalar ? "AEROSAV" : "AERORCV",7),
             "incompatible recovery equation set");
@@ -166,13 +166,26 @@ Packet read_header(std::ifstream& in, Id count, unsigned width, double gamma, co
     }
     in.seekg(0, std::ios::end);
     const auto records_end = offset(count, width, history, scalar, samples);
-    const std::streamoff tail = in.tellg() - records_end;
+    std::streamoff metadata_start = records_end;
+    std::streamoff metadata_end = in.tellg();
+    if (flags & 8) {
+        char footer[16];
+        require(metadata_end >= records_end + 16, "missing averaging footer");
+        metadata_end -= 16;
+        in.seekg(metadata_end);
+        in.read(footer, sizeof footer);
+        require(in && intact(footer, sizeof footer) && read_word(footer) <= static_cast<Id>(metadata_end),
+                "damaged averaging footer");
+        metadata_start = static_cast<std::streamoff>(read_word(footer));
+        require(metadata_start >= records_end && adaptive, "invalid averaging section");
+    }
+    const std::streamoff tail = metadata_end - metadata_start;
     stabilization.clear();
     if (adaptive) {
         // Секция защищена собственной CRC. Первые версии контрольных точек
         // заканчивались сразу за последним узлом и читаются как прежде.
         require(tail > 8 && tail <= INT_MAX, "invalid stabilization section size");
-        in.seekg(records_end);
+        in.seekg(metadata_start);
         stabilization.resize(static_cast<std::size_t>(tail - 8));
         in.read(&stabilization[0], tail - 8);
         char crc[8];
@@ -332,7 +345,7 @@ void Recovery::restore(std::vector<double>& state, std::vector<double>& initial,
                 const auto h = read_header(in, count_, width_, run_.gamma, hash_, saved_dt[s], adaptive[s], scalar!=nullptr);
                 steps[s] = read_word(&h[header_step]);
                 times[s] = read_real(&h[header_time]);
-                valid[s] = h[7]>='5'?2:1;
+                valid[s] = int(h[7]-'1') + 1;
             } catch (const std::exception& e) {
                 std::cerr << files[s] << ": " << e.what() << '\n';
             }
@@ -349,7 +362,7 @@ void Recovery::restore(std::vector<double>& state, std::vector<double>& initial,
             if (!world_.rank)
                 std::cout << "Reading recovery file " << files[s] << "..." << std::endl;
             const bool saved_history = saved_dt[s] > 0.;
-            const bool saved_samples = valid[s] == 2;
+            const bool saved_samples = ((valid[s]-1) & 4) != 0;
             // В новом расчёте газ записываем прямо в начальное поле. Старые средние,
             // исходное поле RANS и предыдущий слой BDF пропускаем без выделения памяти.
             auto& gas = new_run ? initial : state;
@@ -371,6 +384,39 @@ void Recovery::restore(std::vector<double>& state, std::vector<double>& initial,
             };
             indexed_io::transfer(world_, files[s], indexed_io::Access::Read, stride, nodes_, {records_start(saved_history)},
                                  decode);
+            averages.clear();
+            if ((valid[s]-1) & 8) {
+                world_.broadcast(adaptive[s], 0);
+                const auto end = adaptive[s].find('\n');
+                require(end != std::string::npos, "missing averaging table");
+                std::istringstream table(adaptive[s].substr(0,end));
+                std::string marker, key;
+                require((table >> marker) && marker == "averages", "invalid averaging table");
+                Id cursor = static_cast<Id>(offset(count_,width_,saved_history,scalar!=nullptr,saved_samples));
+                while (table >> key) {
+                    FieldAverage restored;
+                    require(key.size()==64 && (table >> restored.count >> restored.columns) && restored.count &&
+                            restored.columns && restored.columns <= diagnostic::ColumnCount, "invalid averaged zone");
+                    const unsigned bytes = 8 * (restored.columns + 1);
+                    require(count_ <= (std::numeric_limits<Id>::max()-cursor)/bytes, "averaging section too large");
+                    if (!new_run && average_rows) {
+                        world_.local([&] {
+                            const auto nodes = gas.size()/width_;
+                            require(nodes <= restored.sums.max_size()/restored.columns, "averaging zone too large");
+                            restored.sums.resize(nodes * restored.columns);
+                        });
+                        restored.last_sample = steps[s];
+                        indexed_io::transfer(world_, files[s], indexed_io::Access::Read, bytes, *average_rows, {cursor},
+                            [&](const OwnedNode& n, char* row, std::size_t) {
+                                require(intact(row,bytes), "damaged averaging record");
+                                for (unsigned k=0;k<restored.columns;++k)
+                                    restored.sums[n.slot*restored.columns+k]=read_real(row+8*k);
+                            });
+                        world_.local([&] { averages.emplace(key,std::move(restored)); });
+                    }
+                    cursor += count_*bytes;
+                }
+            }
             // Перед выдачей восстановленного состояния проверяем, что заголовок всё ещё указывает на выбранный завершённый шаг.
             world_.local([&] {
                 if (world_.rank)
@@ -378,7 +424,7 @@ void Recovery::restore(std::vector<double>& state, std::vector<double>& initial,
                 std::ifstream in(files[s], std::ios::binary);
                 double confirmed_dt = 0.;
                 const auto h = read_header(in, count_, width_, run_.gamma, hash_, confirmed_dt, adaptive[s], scalar!=nullptr);
-                require(confirmed_dt == saved_dt[s] && (h[7] >= '5') == saved_samples &&
+                require(confirmed_dt == saved_dt[s] && int(h[7]-'1') + 1 == valid[s] &&
                         read_word(&h[header_step]) == steps[s] && read_real(&h[header_time]) == times[s],
                         "checkpoint changed during read");
             });
@@ -395,6 +441,8 @@ void Recovery::restore(std::vector<double>& state, std::vector<double>& initial,
         }
         stabilization_state.swap(adaptive[s]);
         world_.broadcast(stabilization_state, 0);
+        if ((valid[s]-1) & 8)
+            stabilization_state.erase(0,stabilization_state.find('\n')+1);
         // Новые снимки хранят начальную норму в проверяемом контрольной суммой разделе.
         if (stabilization_state.compare(0, 6, "steady") == 0) {
             const auto end = stabilization_state.find('\n');
@@ -459,6 +507,25 @@ void Recovery::save(Id accepted, double t, const std::vector<double>& state,
                     has_history ? history.previous.data()+begin : nullptr, scalar.get(),has_samples?samples.data():nullptr);
     };
     indexed_io::transfer(world_, file, indexed_io::Access::Write, stride, nodes_, {records_start(has_history)}, encode);
+    Id metadata_offset = static_cast<Id>(offset(count_, width_, has_history, scalar!=nullptr,has_samples));
+    std::ostringstream average_table;
+    average_table << "averages";
+    for (const auto& entry : averages) {
+        const auto& mean = entry.second;
+        if (!mean.count) continue;
+        const unsigned bytes = (mean.columns+1)*8;
+        require(count_ <= (static_cast<Id>(std::numeric_limits<std::streamoff>::max())-metadata_offset)/bytes,
+                "averaging section too large");
+        indexed_io::transfer(world_, file, indexed_io::Access::Write, bytes, nodes_, {metadata_offset},
+            [&](const OwnedNode& n, char* row, std::size_t) {
+                for (unsigned k=0;k<mean.columns;++k)
+                    put_real(row+8*k,mean.sums.at(n.slot*mean.columns+k));
+                seal(row,bytes);
+            });
+        metadata_offset += count_*bytes;
+        average_table << ' ' << entry.first << ' ' << mean.count << ' ' << mean.columns;
+    }
+    const bool saved_averages = metadata_offset != static_cast<Id>(offset(count_,width_,has_history,scalar!=nullptr,has_samples));
     // MPI_File_sync уже сбросил параллельную запись. Перед фиксацией заголовка сбрасываем также обычный файловый поток.
     world_.local([&] {
         if (world_.rank)
@@ -473,7 +540,8 @@ void Recovery::save(Id accepted, double t, const std::vector<double>& state,
             line << "steady " << std::setprecision(17) << steady_reference << '\n';
             metadata.insert(0, line.str());
         }
-        const auto bytes = header(count_, width_, run_.gamma, hash_, accepted, t, has_history, !metadata.empty(), scalar!=nullptr,has_samples);
+        if (saved_averages) metadata.insert(0,average_table.str()+"\n");
+        const auto bytes = header(count_, width_, run_.gamma, hash_, accepted, t, has_history, !metadata.empty(), scalar!=nullptr,has_samples,saved_averages);
         out.write(bytes.data(), header_size);
         if (has_history) {
             char extra[16];
@@ -483,11 +551,17 @@ void Recovery::save(Id accepted, double t, const std::vector<double>& state,
         }
         if (!metadata.empty()) {
             require(metadata.size() < INT_MAX - 8u, "stabilization section too large");
-            out.seekp(offset(count_, width_, has_history, scalar!=nullptr,has_samples));
+            out.seekp(static_cast<std::streamoff>(metadata_offset));
             out.write(metadata.data(), static_cast<std::streamsize>(metadata.size()));
             char crc[8];
             store_word(crc, io::crc32(metadata.data(), metadata.size()));
             out.write(crc, 8);
+            if (saved_averages) {
+                char footer[16];
+                store_word(footer,metadata_offset);
+                seal(footer,sizeof footer);
+                out.write(footer,sizeof footer);
+            }
         }
         out.close();
         require(bool(out), "cannot commit " + file);

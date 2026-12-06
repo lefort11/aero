@@ -108,9 +108,11 @@ TimeStep choose_time_step(std::uint64_t next_number, double current_time, double
     // Все стадии шага используют один порядок. Попадаем точно в t_fo,
     // даже если CFL или расписание вывода допускают более длинный шаг.
     if (current_time < run.t_fo && run.reconstruction != "first_order") deadline = std::min(deadline, run.t_fo);
+    deadline = std::min(deadline, output.next_deadline(current_time));
     const double remaining = deadline - current_time;
-    const double candidate_dt = std::min(cfl_dt, remaining);
-    const double dt = output.limit_dt(current_time, candidate_dt);
+    const double dt = std::min(cfl_dt, remaining);
+    if (!(dt > 0. && std::isfinite(dt)))
+        throw std::runtime_error("Invalid time step");
 
     // На последнем шаге берём заданное конечное время напрямую, чтобы округление
     // при сложении не оставило ещё один шаг до конца расчёта.
@@ -128,7 +130,7 @@ TimeStep choose_time_step(std::uint64_t next_number, double current_time, double
 void write_step_results(const TimeStep& step, OutputSchedule& output, Recovery& recovery,
                         const std::vector<double>& initial, const StepOperations& operations,
                         SolverTimings& timing, bool use_cuda, bool final_step) {
-    const bool fields_due = final_step ? output.has_zones() : output.due(step.number, step.end);
+    const bool fields_due = output.due(step.number, step.end, final_step);
     const bool checkpoint_due = final_step || recovery.due(step.number);
 
     // Снимок полей и контрольная точка используют один и тот же буфер.
@@ -137,7 +139,8 @@ void write_step_results(const TimeStep& step, OutputSchedule& output, Recovery& 
     const bool error_due = operations.exact_error && (step.reporting || final_step);
     if (fields_due || checkpoint_due || error_due) {
         WallTimer timer(use_cuda ? timing.counter(SolverTimings::Readback) : nullptr);
-        state = &operations.output_state();
+        const bool compact=use_cuda && !checkpoint_due && !error_due && output.only_surface_gas_due(step.number,step.end);
+        state = &operations.output_state(compact);
     }
     if (error_due) operations.exact_error(step, *state);
     if (fields_due) {
@@ -165,7 +168,7 @@ void integrate_time(const RunSettings& run, const Processes& world, OutputSchedu
             std::cout << "Starting time integration" << std::endl;
     });
     // При продолжении расчёта пропускаем уже записанные снимки.
-    if (number)
+    if (number || run.directories.recover)
         world.local([&] { output.resume(number, time); });
 
     SolverTimings timing(world, run.mpi_timing, run.use_cuda, number);
@@ -186,6 +189,8 @@ void integrate_time(const RunSettings& run, const Processes& world, OutputSchedu
     // В обоих случаях итоговые файлы относятся к загруженному состоянию.
     if (!steady && time >= run.final_time)
         write_step_results({number,time,time,0.,false}, output,recovery,initial,operations,timing,run.use_cuda,true);
+    else if (!number && output.due(number,time))
+        write_step_results({number,time,time,0.,false}, output,recovery,initial,operations,timing,run.use_cuda,false);
     while (steady || time < run.final_time) {
         if (number == std::numeric_limits<std::uint64_t>::max()) {
             throw std::overflow_error("Step number overflow");
