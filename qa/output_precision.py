@@ -35,19 +35,70 @@ def history(path):
     return prefix, frames
 
 
+def write_history64(path, prefix, frames):
+    """Записывает кадры в несжатый эталонный файл с 64-битными значениями."""
+    with path.open("wb") as file:
+        file.write(prefix)
+        for stamp, values, marker in frames:
+            file.write(stamp + struct.pack(f"<{len(values)}d", *values) + marker)
+
+
 def reference(out,label):
     """Сверяет значения с однократным округлением и строит точный binary64-эталон для fwh."""
     original, frames64 = history(out/f"{label}_64.fields")
     narrow, frames32 = history(out/f"{label}_32.fields")
     assert narrow[:24] == original[:24] and narrow[32:] == original[32:] and narrow[24] == original[24]+8
     assert len(frames64) == len(frames32) >= 3
-    with (out/f"{label}_expected.fields").open("wb") as file:
-        file.write(original)
-        for (stamp, full, marker), (t, stored, end) in zip(frames64,frames32):
-            assert stamp == t and marker == end
-            fmt = "<"+str(len(full))+"f"
-            assert stored == struct.unpack(fmt,struct.pack(fmt,*full))
-            file.write(stamp + struct.pack("<"+str(len(stored))+"d",*stored) + marker)
+    for (stamp, full, marker), (t, stored, end) in zip(frames64,frames32):
+        assert stamp == t and marker == end
+        fmt = "<"+str(len(full))+"f"
+        assert stored == struct.unpack(fmt,struct.pack(fmt,*full))
+    write_history64(out/f"{label}_expected.fields", original, frames32)
+
+
+def check_overlap(out, command, backend):
+    """Сверяет перекрывающиеся ветви и вручную обрезанный эталон в независимых запусках FW-H."""
+    prefix, frames = history(out/"both_expected.fields")
+    samples = [(struct.unpack("<Qd", stamp)[1], values) for stamp, values, _ in frames]
+    assert len(samples) >= 6
+
+    def write_branch(name, rows):
+        """Нумерует шаги внутри одной ветви. Физическое время задают сами строки."""
+        write_history64(out/name, prefix, (
+            (struct.pack("<Qd", step, time), values, struct.pack("<Q", COMMIT ^ step))
+            for step, (time, values) in enumerate(rows)))
+
+    def solve(label, paths, success=True):
+        """Запускает один кусок, чтобы его допустимый интервал не ограничивался временем эталона."""
+        cfg = out/"overlap.txt"
+        cfg.write_text(f"[fwh]\nc0=1000\ndt=.0005\nterms=total,1/r,1/r2\nomp_ntr=2\n{backend}\n"
+                       f"[surface {label}]\nmesh=../case/side.mesh\nnormals=mesh\n"
+                       + "".join(f"history={path}\n" for path in paths)
+                       + "[microphones]\na=1.2 .3 .7\nb=.1 1.2 .3\n")
+        return run([*command, cfg], success=success)
+
+    # Одинаковые времена в разных ветвях имеют заведомо разное давление в микрофонах.
+    shifted = [(t, [v + i + 1 for v in values]) for i, (t, values) in enumerate(samples)]
+    write_branch("old.fields", shifted)
+    write_branch("restart.fields", shifted[2:])
+    # Имитируем обрыв записи в том хвосте, который новый запуск заменит целиком.
+    with (out/"restart.fields").open("ab") as file:
+        file.write(b"\x00")
+    write_branch("superseded.fields", shifted[4:])
+    # Последний откат начинается между кадрами, пересекает две ветви и заканчивается раньше исходной.
+    midway = (samples[2][0] + samples[3][0]) / 2
+    latest = [(midway, samples[2][1])] + samples[3:-1]
+    write_branch("latest.fields", latest)
+    write_branch("trimmed.fields", samples[:2] + shifted[2:3] + latest)
+    solve("trimmed", ["trimmed.fields"])
+    solve("overlap", ["old.fields", "both_zip.fields", "restart.fields", "superseded.fields", "latest.fields"])
+    for suffix in ("", "_1r", "_1r2"):
+        assert (out/f"overlap{suffix}.tsv").read_bytes() == (out/f"trimmed{suffix}.tsv").read_bytes()
+
+    # Повтор времени внутри файла по-прежнему является ошибкой. Откат возможен только на стыке.
+    write_branch("unordered.fields", samples[:3] + samples[2:3])
+    assert "must increase within a history file" in solve("unordered", ["unordered.fields"], success=False)
+    assert "unfinished history tail" in solve("unfinished", ["restart.fields"], success=False)
 
 
 def check(work,args):
@@ -115,10 +166,7 @@ def check(work,args):
     # На одинаковом наборе отсчётов смена ширины между сегментами должна дать
     # тот же интеграл, что одна непрерывная история с точно расширенным хвостом.
     prefix,head=history(split/"both_64.fields")
-    with (split/"reference.fields").open("wb") as file:
-        file.write(prefix)
-        for stamp,values,marker in head+tail:
-            file.write(stamp + struct.pack("<"+str(len(values))+"d",*values) + marker)
+    write_history64(split/"reference.fields", prefix, head+tail)
     mixed=split/"mixed.txt"
     mixed.write_text(f"[fwh]\nc0=1000\ndt=.0005\nterms=total,1/r,1/r2\nomp_ntr=2\n{backend}\n"
                      "[surface mixed]\nmesh=../case/side.mesh\nnormals=mesh\nhistory=both_64.fields\n"
@@ -128,6 +176,7 @@ def check(work,args):
     run([*mpi,args.fwh,mixed])
     for suffix in ("","_1r","_1r2"):
         assert (split/f"mixed{suffix}.tsv").read_bytes()==(split/f"reference{suffix}.tsv").read_bytes()
+    check_overlap(out, [*mpi,args.fwh], backend)
     cfg.write_text(text.replace("precision=float32","precision=float16"))
     assert "precision must be" in run([*cmd,f"--output={work/'bad'}","main:final_time=0"],success=False)
     print("OK field precision: snapshots, visualizations, histories, FW-H and recovery",flush=True)

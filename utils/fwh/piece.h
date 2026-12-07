@@ -21,7 +21,14 @@ public:
 private:
     // Открытый сегмент продолжения и карта нужных столбцов в его заголовке.
     struct Segment {
+        // Открывает историю, проверяет привязку к сетке и запоминает начало ветви расчёта.
+        Segment(const std::string& path,const FieldSnapshot& geometry);
+        // Добавляет кадры до первого времени следующей ветви и запоминает длину этого префикса.
+        void append_knots(std::vector<Knot>& knots,double cutoff);
+        std::string path;                         // Имя файла для диагностики ошибок в выбранной ветви.
         std::unique_ptr<FieldHistoryReader> file; // Поток с выборочным доступом к данным.
+        std::pair<std::uint64_t,double> first;    // Шаг и физическое время первого кадра.
+        size_t frames=0;                          // Сколько кадров с начала файла участвует в интеграле.
         std::vector<size_t> columns;              // Карта имён в порядке выбранного представления.
     };
     std::vector<Segment> segments_;       // Сегменты в порядке времени.

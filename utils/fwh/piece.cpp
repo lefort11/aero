@@ -103,28 +103,58 @@ std::vector<SurfaceElement> quadrature(MeshView mesh,const Surface& config,Field
 }
 }
 
+Piece::Segment::Segment(const std::string& filename,const FieldSnapshot& geometry):path(filename) {
+    FieldReadLimits limits;
+    // Выборочное чтение не выделяет полный кадр. Строковые ограничения заголовка сохраняются.
+    limits.max_payload_bytes=limits.max_decoded_bytes=std::numeric_limits<std::int64_t>::max();
+    file.reset(new FieldHistoryReader(path,limits));
+    const auto& metadata=file->metadata();
+    if (metadata.counts!=geometry.counts || metadata.dimension!=geometry.dimension || metadata.mesh_sha256!=geometry.mesh_sha256)
+        throw FieldError(path+": surface mesh SHA-256 or counts mismatch");
+    if (!file->frames()) throw FieldError(path+": no complete frames in history");
+    first=file->stamp(0);
+}
+
+void Piece::Segment::append_knots(std::vector<Knot>& knots,double cutoff) {
+    // Первый кадр сохранённого сегмента заведомо раньше cutoff. Его метка уже прочитана.
+    auto previous=first;
+    knots.push_back({first.second,0.,0.,0.});
+    for (frames=1;frames<file->frames();++frames) {
+        const auto stamp=file->stamp(frames);
+        if (stamp.second<=previous.second || stamp.first<=previous.first)
+            throw FieldError(path+": frame time and step must increase within a history file");
+        if (stamp.second>=cutoff) break;
+        knots.push_back({stamp.second,0.,0.,0.});
+        previous=stamp;
+    }
+    // После сбоя конец старого файла может быть оборван. Его безопасно пропустить,
+    // когда до него уже встретился полный кадр, замещённый следующим файлом.
+    if (frames==file->frames() && file->incomplete_tail())
+        throw FieldError(path+": unfinished history tail");
+}
+
 Piece::Piece(const Surface& config,const Processes& world,const Settings& settings) {
     const bool mapped=config.mesh.size()>=8 && config.mesh.substr(config.mesh.size()-8)==".submesh";
     Mesh mesh=mapped ? Submesh::read(config.mesh).mesh : Mesh::read(config.mesh);
     if (mesh.view().dimension!=2) throw FieldError(config.label+": FW-H requires a surface in three dimensions");
     const FieldSnapshot geometry(mesh);
-    FieldLocation location=FieldLocation::Cell;
-    std::uint64_t last_step=0;
-    bool compact=false;
+    // Каждый recover заменяет весь хвост с момента своего первого кадра. Если он
+    // начался раньше нескольких уже перечисленных продолжений, они выпадают целиком.
     for (const auto& path:config.history) {
-        Segment segment;
-        FieldReadLimits limits;
-        // Выборочное чтение не выделяет полный кадр. Строковые ограничения заголовка сохраняются.
-        limits.max_payload_bytes=limits.max_decoded_bytes=std::numeric_limits<std::int64_t>::max();
-        segment.file.reset(new FieldHistoryReader(path,limits));
+        Segment segment(path,geometry);
+        while (!segments_.empty() && segments_.back().first.second>=segment.first.second)
+            segments_.pop_back();
+        segments_.push_back(std::move(segment));
+    }
+    const auto location=segments_.front().file->metadata().fields.front().location;
+    bool compact=false;
+    for (size_t i=0;i<segments_.size();++i) {
+        auto& segment=segments_[i];
+        const auto& path=segment.path;
         const auto& metadata=segment.file->metadata();
-        if (metadata.counts!=geometry.counts || metadata.dimension!=geometry.dimension || metadata.mesh_sha256!=geometry.mesh_sha256)
-            throw FieldError(path+": surface mesh SHA-256 or counts mismatch");
-        if (!segment.file->frames() || segment.file->incomplete_tail()) throw FieldError(path+": empty or unfinished history");
         const auto& ref=segment.file->reference();
-        if (!segments_.empty() && (metadata.fields.front().location!=location || ref.rho!=reference().rho ||
-            ref.p!=reference().p || ref.perturbations!=reference().perturbations)) throw FieldError(path+": incompatible history segments");
-        location=metadata.fields.front().location;
+        if (metadata.fields.front().location!=location || ref.rho!=reference().rho ||
+            ref.p!=reference().p || ref.perturbations!=reference().perturbations) throw FieldError(path+": incompatible history segments");
         compact=compact || ref.kind!=HistoryKind::Primitive;
         if (ref.kind==HistoryKind::FixedNear &&
             (settings.terms.size()!=1 || settings.terms.front()!=Term::Near))
@@ -140,14 +170,8 @@ Piece::Piece(const Surface& config,const Processes& world,const Settings& settin
             if (it==metadata.fields.end()) throw FieldError(path+": missing field "+name);
             segment.columns.push_back(static_cast<size_t>(it-metadata.fields.begin()));
         }
-        for (size_t frame=0;frame<segment.file->frames();++frame) {
-            const auto stamp=segment.file->stamp(frame);
-            if (!knots_.empty() && (stamp.second<=knots_.back().time || stamp.first<=last_step))
-                throw FieldError(path+": overlapping or unordered history");
-            last_step=stamp.first;
-            knots_.push_back({stamp.second,0.,0.,0.});
-        }
-        segments_.push_back(std::move(segment));
+        const double cutoff=i+1<segments_.size() ? segments_[i+1].first.second : std::numeric_limits<double>::infinity();
+        segment.append_knots(knots_,cutoff);
     }
     if (knots_.size()<3) throw FieldError(config.label+": at least three history samples are required");
     for (size_t i=0;i+2<knots_.size();++i) {
@@ -175,7 +199,7 @@ std::vector<Source> Piece::read_sources(const Medium& medium,size_t offset,size_
     std::vector<Source> samples(product(count,knots_.size()));
     std::vector<double> raw(product(5,count));
     size_t index=0;
-    for (auto& segment:segments_) for (size_t j=0;j<segment.file->frames();++j,++index) {
+    for (auto& segment:segments_) for (size_t j=0;j<segment.frames;++j,++index) {
         const auto& ref=segment.file->reference();
         const auto width=segment.columns.size();
         for (size_t c=0;c<width;++c) segment.file->read_range(j,segment.columns[c],begin_+offset,count,raw.data()+c*count);
