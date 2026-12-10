@@ -13,7 +13,7 @@ from mpi_geometry import run
 def schema(path):
     """Читает реальный заголовок, включая скорость и число записанных столбцов."""
     with path.open("rb") as f:
-        assert f.read(8) in (b"AEROFH02", b"AEROFH03")
+        assert f.read(8) in (b"AEROFH02", b"AEROFH03", b"AEROFH04")
         _, _, mode = struct.unpack("<ddQ", f.read(24))
         wind = struct.unpack("<3d", f.read(24)) if (mode & 7) in (5,6,7) else None
         f.read(8+64+32+8)
@@ -56,8 +56,9 @@ def check(work,args,linear):
     geometries={key:"side.mesh" for key in groups}
     geometries.update(cut_prim="cut.submesh",cut_both="cut.submesh")
     all_groups=dict(groups,cut_prim="primary",cut_both="fwh_1r, fwh_1r2")
+    codecs = {"both": "lzma", "near": "zstd"}
     zones = "".join(f"[{key}_{loc}]\nsurface={geometries[key]}\nlocation={loc}\nvariables={variables}\n"
-                    f"file={key}_{loc}.fields\nevery_time=.002\nmulti=2\nzip={int(key in ('both','near'))}\n"
+                    f"file={key}_{loc}.fields\nevery_time=.002\nmulti=2\nzip={codecs.get(key, '0')}\n"
                     for loc in ("cell","node") for key,variables in all_groups.items())
     (case/"output.txt").write_text(zones)
     history = work/"out"

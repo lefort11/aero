@@ -66,6 +66,8 @@ unsigned hex_value(char c) {
 }
 // Проверяет поддержку выбранного формата записи полей.
 void check_format(FieldFormat format) {
+    if (format == FieldFormat::Zstd)
+        fail("Zstandard is supported only for surface histories");
     if (format != FieldFormat::Text && format != FieldFormat::Binary && format != FieldFormat::Lzma)
         fail("Unsupported field encoding");
 }

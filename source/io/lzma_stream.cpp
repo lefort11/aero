@@ -68,6 +68,10 @@ std::uint32_t crc32(const char* data, std::size_t size) {
     return c ^ 0xffffffffU;
 }
 
+void LzmaOutputBuffer::FreeEncoder::operator()(CLzmaEnc* encoder) const noexcept {
+    LzmaEnc_Destroy(encoder, &allocator, &allocator);
+}
+
 // Подготавливает блочное сжатие и записывает начало контейнера AEROLZMA.
 LzmaOutputBuffer::LzmaOutputBuffer(std::ostream& output, bool fast)
     : output_(output), raw_(fast ? block_size / 4 : block_size), finished_(false), fast_(fast) {
@@ -90,11 +94,21 @@ void LzmaOutputBuffer::flush_block() {
     options.level = fast_ ? 1 : 5;
     options.dictSize = fast_ ? static_cast<UInt32>(std::max<std::size_t>(4096, count)) : block_size;
     options.numThreads = 1;
-    const SRes result =
-        LzmaEncode(packed.data(), &packed_size, reinterpret_cast<const Byte*>(raw_.data()), count, &options,
-                   properties, &properties_size, 1, nullptr, &allocator, &allocator);
-    if (result != SZ_OK || properties_size != sizeof properties)
+    // У каждого блока FW-H свой LzmaOutputBuffer. Рабочие таблицы остаются у кодирующего
+    // потока, а MemEncode заново инициализирует модель для каждого независимого блока.
+    static thread_local Encoder fast_encoder;
+    auto& encoder = fast_ ? fast_encoder : encoder_;
+    if (!encoder)
+        encoder.reset(LzmaEnc_Create(&allocator));
+    if (!encoder || LzmaEnc_SetProps(encoder.get(), &options) != SZ_OK ||
+        LzmaEnc_WriteProperties(encoder.get(), properties, &properties_size) != SZ_OK ||
+        properties_size != sizeof properties ||
+        LzmaEnc_MemEncode(encoder.get(), packed.data(), &packed_size,
+                          reinterpret_cast<const Byte*>(raw_.data()), count, 1, nullptr,
+                          &allocator, &allocator) != SZ_OK) {
+        encoder.reset();
         throw CompressionError("LZMA encoding failed");
+    }
     write_u32(output_, static_cast<std::uint32_t>(count));
     write_u32(output_, static_cast<std::uint32_t>(packed_size));
     write_u32(output_, crc32(raw_.data(), count));
@@ -128,6 +142,7 @@ void LzmaOutputBuffer::finish() {
     if (finished_)
         return;
     flush_block();
+    encoder_.reset();
     write_u32(output_, 0);
     finished_ = true;
     setp(raw_.data(), raw_.data());

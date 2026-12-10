@@ -38,6 +38,7 @@ AERO_PROGRAM := $(BUILD)/$(AERO_VARIANT)$(EXE)
 # имя каждого файла. Отдельный каталог защищает от смешивания вариантов MPI.
 AERO_OBJECT_DIR := $(BUILD)/$(AERO_VARIANT)_objects
 AERO_OBJECTS := $(patsubst source/%.cpp,$(AERO_OBJECT_DIR)/%.o,$(AERO_SOURCES))
+$(AERO_OBJECT_DIR)/aero/mpi_fields.o: source/io/lzma_stream.h
 $(AERO_OBJECT_DIR)/aero/solver.o $(AERO_OBJECT_DIR)/aero/partition_operator.o: source/io/steady_report.h source/io/diagnostic_fields.h
 $(AERO_OBJECT_DIR)/aero/partition_operator.o: source/residual/step_execution.h
 $(AERO_OBJECT_DIR)/aero/partition_gpu.o: source/reconstruction/device_stencil.h

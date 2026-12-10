@@ -68,7 +68,9 @@ public:
     // Сообщает о незавершённой записи в конце файла.
     bool incomplete_tail() const { return incomplete_; }
     // Указывает, что столбцы хранятся независимыми блоками сжатой истории.
-    bool compressed() const { return compressed_; }
+    bool compressed() const { return format_ != FieldFormat::Binary; }
+    // Возвращает способ хранения, записанный в сигнатуре истории.
+    FieldFormat format() const { return format_; }
     // Описание сетки и столбцов без массивов значений.
     const FieldSnapshot& metadata() const { return metadata_; }
     // Опорное состояние, сохранённое солвером.
@@ -89,7 +91,7 @@ private:
     HistoryReference reference_{};  // Однородный акустический фон.
     std::uint64_t offset_=0, stride_=0, frames_=0; // Начало данных, байты на кадр и число кадров.
     bool incomplete_=false;         // Обнаружена оборванная запись.
-    bool compressed_=false;         // Сжатые столбцы и таблица концов блоков в каждом кадре AEROFH03.
+    FieldFormat format_=FieldFormat::Binary; // AEROFH02: напрямую, AEROFH03: LZMA, AEROFH04: Zstd.
     std::vector<std::uint64_t> frame_starts_; // Смещения завершённых кадров и конец последнего.
 };
 }

@@ -19,6 +19,7 @@ struct Element {
     int owners[8];
     unsigned count, neighbours[8]; // Битовая маска исходных рёбер для каждой вершины.
     Coordinate position[8];       // Координаты в базисе уравнений, с масштабом сетки.
+    unsigned pair_count() const { return count*(count-1)/2; }
     // Возвращает разность координат концов локального ребра элемента.
     bool edge(unsigned a, unsigned b) const { return (neighbours[a] & (1u<<b)) != 0; }
 };
@@ -216,6 +217,12 @@ struct MeanGradient {
 // Подготавливает геометрические коэффициенты вязких градиентов.
 class GradientBuilder {
 public:
+    using ShapeKey = std::array<double,32>;
+    static constexpr unsigned cache_limit = 4096;
+    static ShapeKey shape_key(const Element&, unsigned dimension);
+    // Записывает верхний треугольник одной формы в уже выделенный диапазон.
+    static void build_metrics(const Element&, unsigned dimension, double gamma, double prandtl,
+                              PairMetric* pairs, double* diffusion, MeanGradient* mean);
     // Вычисляет геометрические и транспортные коэффициенты градиента одного элемента.
     void prepare(const Element&, unsigned dimension, double gamma, double prandtl,
                  Cell&, std::vector<PairMetric>&, MeanGradient* mean = nullptr);
@@ -229,7 +236,7 @@ private:
     };
     // Точный ключ содержит относительные координаты и связность вершин. Размер
     // временного словаря ограничен также для полностью неструктурированной сетки.
-    std::map<std::array<double,32>, Shape> shapes_;
+    std::map<ShapeKey, Shape> shapes_;
 };
 }
 }

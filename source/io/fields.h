@@ -11,7 +11,7 @@
 
 namespace aero {
 class Mesh;
-enum class FieldFormat { Text, Binary, Lzma };
+enum class FieldFormat { Text, Binary, Lzma, Zstd };
 enum class FieldLocation : std::uint8_t { Node = 0, Edge = 1, Face = 2, Cell = 3 };
 
 // Ошибка структуры, чтения или записи файла полей.

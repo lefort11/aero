@@ -101,7 +101,7 @@ private:
     LocalFieldOutput local_;            // Метаданные сетки и нумерация локального вывода.
     // Разрушается первой, пока открытые истории, расписание и геометрия доступны писателю.
     std::unique_ptr<OutputQueue> queue_;
-    // Только zip=1 передаёт готовые поля фоновой записи.
+    // Опция zip передаёт готовые поля фоновой записи.
     OutputQueue* queue_for(const OutputZone& zone) const { return zone.zip ? queue_.get() : nullptr; }
 };
 }

@@ -3,6 +3,9 @@
 #include "number_codec.h"
 #include "lzma_stream.h"
 #include "../parallel/parallel_for.h"
+// Читаем параметры кадра через API статически собранной версии из third_party.
+#define ZSTD_STATIC_LINKING_ONLY
+#include "../../third_party/zstd/zstd.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -13,6 +16,7 @@ namespace {
 using number_codec::Word;
 const char magic[] = "AEROFH02";
 const char packed_magic[] = "AEROFH03";
+const char zstd_magic[] = "AEROFH04";
 const Word commit = 0x31444e454d524641ULL;
 constexpr Word source_mode_mask=7; // Вид источника и признак пульсаций занимают младшие три бита.
 constexpr Word float32_flag=8;     // Следующий бит задаёт ширину физических столбцов.
@@ -21,6 +25,14 @@ constexpr size_t block_rows = 32768;
 
 // Считает блоки одного столбца без округления потенциально большого размера вверх.
 Word blocks_per_column(Word entries) { return entries / block_rows + (entries % block_rows != 0); }
+
+bool history_format(const char* tag, FieldFormat& format) {
+    if (!std::memcmp(tag, magic, 8)) format = FieldFormat::Binary;
+    else if (!std::memcmp(tag, packed_magic, 8)) format = FieldFormat::Lzma;
+    else if (!std::memcmp(tag, zstd_magic, 8)) format = FieldFormat::Zstd;
+    else return false;
+    return true;
+}
 
 // Сжатому кадру нужен возврат к его длине. Обычная история по-прежнему открывается только на добавление.
 std::ios::openmode append_mode(bool compressed) {
@@ -34,11 +46,11 @@ Word get(std::istream& in) {
     return number_codec::read_word(bytes);
 }
 // Формирует каноническое описание серии, включая неизменяемые параметры среды.
-std::string header(const FieldSnapshot& s, const HistoryReference& reference, bool compressed) {
+std::string header(const FieldSnapshot& s, const HistoryReference& reference, FieldFormat format) {
     reference.validate();
     if (s.fields.empty()) throw FieldError("Empty field history");
     std::ostringstream out(std::ios::binary);
-    out.write(compressed ? packed_magic : magic,8);
+    out.write(format == FieldFormat::Zstd ? zstd_magic : format == FieldFormat::Lzma ? packed_magic : magic,8);
     put(out,number_codec::real_bits(reference.rho));
     put(out,number_codec::real_bits(reference.p));
     const auto precision=s.fields.front().precision;
@@ -70,9 +82,46 @@ void write_columns(std::ostream& out,const FieldSnapshot& s,FieldHistoryBuffer* 
     put(out,commit^s.step);
 }
 
-// Собирает одинаковые разряды соседних double рядом: у плавных полей часто совпадают старшие байты.
-// Точность выбирается на блок. Если LZMA увеличивает размер, оставляем исходный блок little-endian.
-template<FieldPrecision precision> std::string encode_block(const double* values, size_t count) {
+// Контекст закреплён за потоком, каждый блок получает самостоятельный кадр Zstd с контрольной суммой.
+class ZstdEncoder {
+public:
+    ZstdEncoder() : context_(ZSTD_createCCtx(), ZSTD_freeCCtx) {
+        if (!context_) throw FieldError("Cannot create Zstd encoder");
+        check(ZSTD_CCtx_setParameter(context_.get(), ZSTD_c_compressionLevel, 1));
+        check(ZSTD_CCtx_setParameter(context_.get(), ZSTD_c_checksumFlag, 1));
+    }
+
+    std::string encode(const std::string& planes) {
+        std::string bytes(ZSTD_compressBound(planes.size()), '\0');
+        const auto size = ZSTD_compress2(context_.get(), &bytes[0], bytes.size(), planes.data(), planes.size());
+        check(size);
+        bytes.resize(size);
+        return bytes;
+    }
+private:
+    std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> context_;
+    static void check(size_t status) {
+        if (ZSTD_isError(status)) throw FieldError(ZSTD_getErrorName(status));
+    }
+};
+
+std::string compress_planes(const std::string& planes, FieldFormat format) {
+    if (format == FieldFormat::Zstd) {
+        static thread_local ZstdEncoder encoder;
+        return encoder.encode(planes);
+    }
+    std::ostringstream stream(std::ios::binary);
+    io::LzmaOutputBuffer encoder(stream, true);
+    std::ostream packed(&encoder);
+    packed.exceptions(std::ios::badbit | std::ios::failbit);
+    packed.write(planes.data(), static_cast<std::streamsize>(planes.size()));
+    encoder.finish();
+    return stream.tellp() < static_cast<std::streamoff>(planes.size()) ? stream.str() : std::string();
+}
+
+// Собирает одинаковые разряды соседних значений рядом. Если сжатие увеличивает размер,
+// оставляем исходный блок little-endian, чтобы читатель узнал его по длине.
+template<FieldPrecision precision> std::string encode_block(const double* values, size_t count, FieldFormat format) {
     constexpr size_t width=field_bytes(precision);
     const size_t bytes = count * width;
     const char* raw = reinterpret_cast<const char*>(values);
@@ -86,21 +135,14 @@ template<FieldPrecision precision> std::string encode_block(const double* values
         std::string planes(bytes, '\0');
         for (size_t byte = 0; byte < width; ++byte)
             for (size_t i = 0; i < count; ++i) planes[byte*count+i] = raw[width*i+byte];
-        std::ostringstream stream(std::ios::binary);
-        io::LzmaOutputBuffer encoder(stream, true);
-        std::ostream packed(&encoder);
-        packed.exceptions(std::ios::badbit | std::ios::failbit);
-        packed.write(planes.data(), static_cast<std::streamsize>(bytes));
-        encoder.finish();
-        if (stream.tellp() < static_cast<std::streamoff>(bytes)) {
-            return stream.str();
-        }
+        auto packed = compress_planes(planes,format);
+        if (!packed.empty() && packed.size() < bytes) return packed;
     }
     return std::string(raw, bytes);
 }
 
 // Дописывает блоки прямо в файл. Нулевая длина обозначает незавершённый кадр до публикации каталога.
-void write_compressed(std::ostream& out, const FieldSnapshot& s, FieldHistoryBuffer* buffer) {
+void write_compressed(std::ostream& out, const FieldSnapshot& s, FieldHistoryBuffer* buffer, FieldFormat format) {
     const auto start = out.tellp();
     put(out, s.step);
     put(out, number_codec::real_bits(s.time));
@@ -119,8 +161,8 @@ void write_compressed(std::ostream& out, const FieldSnapshot& s, FieldHistoryBuf
             const size_t index = first + i, c = index / per_column, row = (index % per_column) * block_rows;
             const double* field = buffer ? buffer->column(c) : s.fields[c].values.data();
             const auto length=std::min(block_rows,rows-row);
-            packed[i]=s.fields[c].precision==FieldPrecision::Float32 ? encode_block<FieldPrecision::Float32>(field+row,length)
-                                                                     : encode_block<FieldPrecision::Float64>(field+row,length);
+            packed[i]=s.fields[c].precision==FieldPrecision::Float32 ? encode_block<FieldPrecision::Float32>(field+row,length,format)
+                                                                     : encode_block<FieldPrecision::Float64>(field+row,length,format);
         }, rows >= 1024 ? 2 : batch+1);
         for (size_t i = 0; i < n; ++i) {
             out.write(packed[i].data(), static_cast<std::streamsize>(packed[i].size()));
@@ -138,21 +180,41 @@ void write_compressed(std::ostream& out, const FieldSnapshot& s, FieldHistoryBuf
     out.seekp(end);
 }
 
+// До распаковки проверяем размер данных, окно и границы единственного кадра Zstd.
+std::string decode_zstd(const std::string& bytes, size_t expected) {
+    ZSTD_FrameHeader frame;
+    if (ZSTD_getFrameHeader(&frame, bytes.data(), bytes.size()) != 0 ||
+        frame.frameType != ZSTD_frame || !frame.checksumFlag || frame.frameContentSize != expected ||
+        frame.windowSize > block_rows*sizeof(double) ||
+        ZSTD_findFrameCompressedSize(bytes.data(), bytes.size()) != bytes.size())
+        throw FieldError("Invalid Zstd surface block header or length");
+    std::string result(expected, '\0');
+    if (ZSTD_decompress(&result[0], result.size(), bytes.data(), bytes.size()) != expected)
+        throw FieldError("Invalid Zstd surface block or checksum");
+    return result;
+}
+
+std::string decode_lzma(std::string bytes, size_t expected) {
+    std::istringstream input(std::move(bytes), std::ios::binary);
+    char tag[8];
+    if (!input.read(tag, 8) || std::memcmp(tag, "AEROLZMA", 8)) throw FieldError("Invalid surface block");
+    io::LzmaInputBuffer decoder(input, expected);
+    std::istream raw(&decoder);
+    raw.exceptions(std::ios::badbit);
+    bytes.resize(expected);
+    if (!raw.read(&bytes[0], static_cast<std::streamsize>(bytes.size())) || raw.peek() != std::char_traits<char>::eof())
+        throw FieldError("Invalid decoded surface block size");
+    return bytes;
+}
+
 // Распаковывает только нужный пространственный блок и передаёт вызывающему его выбранные строки.
-template<FieldPrecision precision> void read_block(std::istream& in, size_t stored, size_t rows, size_t first, size_t count, double* output) {
+template<FieldPrecision precision> void read_block(std::istream& in, size_t stored, size_t rows, size_t first,
+                                                   size_t count, double* output, FieldFormat format) {
     constexpr size_t width=field_bytes(precision);
     std::string bytes(stored, '\0');
     if (!in.read(&bytes[0], static_cast<std::streamsize>(stored))) throw FieldError("Truncated surface block");
     if (stored != rows * width) {
-        std::istringstream input(std::move(bytes), std::ios::binary);
-        char tag[8];
-        if (!input.read(tag, 8) || std::memcmp(tag, "AEROLZMA", 8)) throw FieldError("Invalid surface block");
-        io::LzmaInputBuffer decoder(input, rows * width);
-        std::istream raw(&decoder);
-        raw.exceptions(std::ios::badbit);
-        bytes.resize(rows * width);
-        if (!raw.read(&bytes[0], static_cast<std::streamsize>(bytes.size())) || raw.peek() != std::char_traits<char>::eof())
-            throw FieldError("Invalid decoded surface block size");
+        bytes = format == FieldFormat::Zstd ? decode_zstd(bytes,rows*width) : decode_lzma(std::move(bytes),rows*width);
         // Восстанавливаем только запрошенный диапазон панелей. Индекс байта относится к little-endian.
         for (size_t i = 0; i < count; ++i) {
             char word[width];
@@ -223,11 +285,11 @@ void FieldHistoryWriter::append(const std::string& path,const FieldSnapshot& s,c
                                 FieldHistoryBuffer* buffer, FieldFormat format) {
     if (buffer) { s.validate_layout(); buffer->check_shape(s); }
     else s.validate();
-    const bool compressed = format == FieldFormat::Lzma;
-    const auto schema=header(s,reference,compressed);
+    const bool compressed = format == FieldFormat::Lzma || format == FieldFormat::Zstd;
+    const auto schema=header(s,reference,format);
     // Граница видимости кадра и проверка ошибок общие для обеих раскладок памяти.
     const auto write_frame = [&](std::ostream& out) {
-        if (compressed) write_compressed(out, s, buffer);
+        if (compressed) write_compressed(out, s, buffer, format);
         else if (buffer) buffer->write(out, s);
         else write_columns(out,s,nullptr);
         out.flush();
@@ -256,7 +318,8 @@ void FieldHistoryWriter::append(const std::string& path,const FieldSnapshot& s,c
 bool FieldHistoryReader::matches(const std::string& path) {
     std::ifstream in(path,std::ios::binary);
     char tag[8];
-    return in.read(tag,8) && (!std::memcmp(tag,magic,8) || !std::memcmp(tag,packed_magic,8));
+    FieldFormat format;
+    return in.read(tag,8) && history_format(tag,format);
 }
 
 bool FieldHistoryWriter::resume(const std::string& path,const FieldSnapshot& next,const HistoryReference& reference,
@@ -269,8 +332,8 @@ bool FieldHistoryWriter::resume(const std::string& path,const FieldSnapshot& nex
     FieldHistoryReader file(path,limits);
     if (!file.frames() || file.incomplete_tail()) return false;
     const auto last=file.stamp(file.frames()-1);
-    const auto schema=header(next,reference,format == FieldFormat::Lzma);
-    if (last.first!=step || last.second!=time || header(file.metadata(),file.reference(),file.compressed())!=schema) return false;
+    const auto schema=header(next,reference,format);
+    if (last.first!=step || last.second!=time || header(file.metadata(),file.reference(),file.format())!=schema) return false;
     out_.open(path,append_mode(file.compressed()));
     if (!out_) throw FieldError("Cannot resume field history: "+path);
     header_=schema;
@@ -282,9 +345,7 @@ bool FieldHistoryWriter::resume(const std::string& path,const FieldSnapshot& nex
 FieldHistoryReader::FieldHistoryReader(const std::string& path,const FieldReadLimits& limits)
     : in_(path,std::ios::binary) {
     char tag[8],hash[64];
-    if (!in_.read(tag,8)) throw FieldError("Invalid field history: "+path);
-    compressed_ = !std::memcmp(tag,packed_magic,8);
-    if (!compressed_ && std::memcmp(tag,magic,8)) throw FieldError("Invalid field history: "+path);
+    if (!in_.read(tag,8) || !history_format(tag,format_)) throw FieldError("Invalid field history: "+path);
     reference_.rho=number_codec::real_from_bits(get(in_));
     reference_.p=number_codec::real_from_bits(get(in_));
     const auto mode=get(in_);
@@ -330,7 +391,7 @@ FieldHistoryReader::FieldHistoryReader(const std::string& path,const FieldReadLi
     in_.seekg(0,std::ios::end);
     const auto end=in_.tellg();
     if (end<0 || static_cast<Word>(end)<offset_) throw FieldError("Invalid history size");
-    if (compressed_) {
+    if (compressed()) {
         index_compressed(static_cast<Word>(end));
         return;
     }
@@ -375,7 +436,7 @@ void FieldHistoryReader::index_compressed(Word file_end) {
 
 Word FieldHistoryReader::frame_offset(Word index) const {
     if (index>=frames_) throw FieldError("Field history frame outside complete range");
-    return compressed_ ? frame_starts_[index] : offset_+index*stride_;
+    return compressed() ? frame_starts_[index] : offset_+index*stride_;
 }
 
 std::pair<Word,double> FieldHistoryReader::stamp(Word index) {
@@ -385,7 +446,7 @@ std::pair<Word,double> FieldHistoryReader::stamp(Word index) {
     const auto step=get(in_);
     const double time=number_codec::real_from_bits(get(in_));
     if (!std::isfinite(time)) throw FieldError("Nonfinite history time");
-    const Word end = compressed_ ? frame_starts_[index+1] : start+stride_;
+    const Word end = compressed() ? frame_starts_[index+1] : start+stride_;
     in_.seekg(static_cast<std::streamoff>(end-8));
     if (get(in_)!=(commit^step)) throw FieldError("Uncommitted field history frame");
     return {step,time};
@@ -398,7 +459,7 @@ void FieldHistoryReader::read_range(Word frame,size_t column,Word begin,size_t c
     if (begin>entries || count>entries-begin) throw FieldError("Field history range outside column");
     const auto frame_start=frame_offset(frame);
     in_.clear();
-    if (compressed_) {
+    if (compressed()) {
         const Word blocks = blocks_per_column(entries);
         const Word table = frame_starts_[frame+1] - 8 - blocks * metadata_.fields.size() * 8;
         while (count) {
@@ -413,8 +474,8 @@ void FieldHistoryReader::read_range(Word frame,size_t column,Word begin,size_t c
                 throw FieldError("Invalid compressed surface block offsets");
             in_.seekg(static_cast<std::streamoff>(frame_start+lo));
             if (field.precision==FieldPrecision::Float32)
-                read_block<FieldPrecision::Float32>(in_,static_cast<size_t>(hi-lo),rows,first,take,output);
-            else read_block<FieldPrecision::Float64>(in_,static_cast<size_t>(hi-lo),rows,first,take,output);
+                read_block<FieldPrecision::Float32>(in_,static_cast<size_t>(hi-lo),rows,first,take,output,format_);
+            else read_block<FieldPrecision::Float64>(in_,static_cast<size_t>(hi-lo),rows,first,take,output,format_);
             begin += take;
             output += take;
             count -= take;

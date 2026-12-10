@@ -6,11 +6,13 @@ NATIVE_FORMAT := source/io/native_format.h $(NUMBER_CODEC)
 LABEL_HEADER := source/io/utf8_label.h
 IO_HEADERS := $(LABEL_HEADER) $(NATIVE_FORMAT) source/io/lzma_stream.h $(wildcard $(LZMA_SOURCE)/*.h)
 LZMA_OBJECTS := $(addprefix $(BUILD)/lzma_,LzmaDec.o LzmaEnc.o LzFind.o CpuArch.o)
+ZSTD_OBJECT := $(BUILD)/zstd.o
 IO_LIBRARY := $(BUILD)/libaero_io.a
 IO_DIR := source/io
 FIELD_HEADERS := $(LABEL_HEADER) $(NATIVE_FORMAT) $(IO_DIR)/fields.h $(IO_DIR)/field_precision.h $(IO_DIR)/sha256.h
 FIELD_SOURCES := $(IO_DIR)/fields.cpp $(IO_DIR)/fields_mesh.cpp $(IO_DIR)/sha256.cpp
 $(BUILD)/io_field_history.o: $(IO_DIR)/field_history.h $(IO_DIR)/fwh/sources.h $(IO_DIR)/scheduled_output.h $(IO_DIR)/lzma_stream.h source/parallel/parallel_for.h
+$(BUILD)/io_field_history.o: third_party/zstd/zstd.h third_party/zstd/zstd_errors.h
 FIELD_OBJECTS := $(patsubst $(IO_DIR)/%.cpp,$(BUILD)/io_%.o,$(FIELD_SOURCES))
 FIELD_OBJECTS += $(BUILD)/io_field_history.o
 VIS_DIR := $(IO_DIR)/visualization
@@ -66,6 +68,10 @@ $(BUILD)/lzma_%.o: $(LZMA_SOURCE)/%.c $(IO_HEADERS) | $(BUILD)
 	$(compiling)
 	$(CXX) $(CPPFLAGS) -x c -DZ7_ST $(build_optimization) -c $< -o $@
 
+$(ZSTD_OBJECT): third_party/zstd/zstd.c | $(BUILD)
+	$(compiling)
+	$(CXX) $(CPPFLAGS) -x c $(build_optimization) -c $< -o $@
+
 $(BUILD)/lzma_stream.o: source/io/lzma_stream.cpp $(IO_HEADERS) | $(BUILD)
 	$(compiling)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
@@ -81,7 +87,7 @@ $(BUILD)/io_%.o: $(IO_DIR)/%.cpp $(FIELD_HEADERS) | $(BUILD)
 $(BUILD)/io_fields.o $(BUILD)/io_fields_tests.o: $(IO_DIR)/lzma_stream.h
 $(BUILD)/io_fields_mesh.o $(BUILD)/io_fields_tests.o: $(MESH_HEADERS)
 
-$(IO_LIBRARY): source/io/io.mk $(BUILD)/lzma_stream.o $(BUILD)/expression.o $(FIELD_OBJECTS) $(SETTINGS_OBJECTS) $(REPORT_OBJECTS) $(VIS_OBJECTS) $(LZMA_OBJECTS)
+$(IO_LIBRARY): source/io/io.mk $(BUILD)/lzma_stream.o $(BUILD)/expression.o $(FIELD_OBJECTS) $(SETTINGS_OBJECTS) $(REPORT_OBJECTS) $(VIS_OBJECTS) $(LZMA_OBJECTS) $(ZSTD_OBJECT)
 	$(archiving)
 	# Создаём архив заново: ar сохраняет старые объектные файлы после переименования.
 	$(RM) "$@.tmp"

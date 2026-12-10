@@ -111,9 +111,10 @@ def check(work,args):
     sources={"prim":"rho,ux,uy,uz,p","both":"fwh_1r,fwh_1r2","near":"fwh_1r2"}
     zones=[]
     for label,fields in sources.items():
-        for name,choice in (("64",""),("32","precision=float32"),("zip","precision=float32\nzip=1")):
+        for name,choice in (("64",""),("32","precision=float32"),("zip","precision=float32\nzip=1"),
+                            ("zstd","precision=float32\nzip=zstd")):
             zones.append(f"[{label}_{name}]\nsurface=side.mesh\nlocation=cell\nmulti=2\nvariables={fields}\n"
-                         f"file={label}_{name}.fields\nevery_time=.002\n{choice}\n")
+                         f"every_time=.002\n{choice}\nfile={label}_{name}.fields\n")
     for name in ("global","wall"):
         for packed in (0,1):
             extra="wall_label=ymin\nvariables=Cp" if name=="wall" else "variables=rho,p"
@@ -148,18 +149,22 @@ def check(work,args):
         terms="1/r2" if label=="near" else "total,1/r,1/r2"
         settings.write_text(f"[fwh]\nc0=1000\ndt=.0005\nterms={terms}\nomp_ntr=2\n{backend}\n"
                             +"".join(f"[surface s{k}]\nmesh=../case/side.mesh\nhistory={label}_{k}.fields\nnormals=mesh\n"
-                                     for k in ("32","zip","expected"))+"[microphones]\na=1.2 .3 .7\nb=.1 1.2 .3\n")
+                                     for k in ("32","zip","zstd","expected"))+"[microphones]\na=1.2 .3 .7\nb=.1 1.2 .3\n")
         run([*mpi,args.fwh,settings])
         for suffix in (["_1r2"] if label=="near" else ["","_1r","_1r2"]):
             expected=(out/f"sexpected{suffix}.tsv").read_bytes()
-            for kind in ("32","zip"):
+            for kind in ("32","zip","zstd"):
                 assert (out/f"s{kind}{suffix}.tsv").read_bytes()==expected
-    # Точность входит в схему продолжения; изменение только этой настройки создаёт новый сегмент.
+    # Меняем точность одной зоны и кодек другой. Для каждой нужен отдельный сегмент.
     split=work/"split"
     run([*cmd,f"--output={split}","main:final_time=.006"])
-    cfg.write_text(text.replace("file=both_64.fields","precision=float32\nfile=both_64.fields"))
+    cfg.write_text(text.replace("file=both_64.fields","precision=float32\nfile=both_64.fields")
+                       .replace("zip=zstd\nfile=both_zstd.fields","zip=lzma\nfile=both_zstd.fields"))
     run([*cmd,f"--output={split}","main:final_time=.012","--recover"])
     next_file,=split.glob("resumed-*/both_64.fields")
+    next_codec,=split.glob("resumed-*/both_zstd.fields")
+    assert (split/"both_zstd.fields").read_bytes()[:8] == b"AEROFH04"
+    assert next_codec.read_bytes()[:8] == b"AEROFH03"
     header32,tail=history(next_file)
     assert header32[24] & 8
     assert (out/"both_zip.fields").read_bytes()==(split/"both_zip.fields").read_bytes()
@@ -171,11 +176,15 @@ def check(work,args):
     mixed.write_text(f"[fwh]\nc0=1000\ndt=.0005\nterms=total,1/r,1/r2\nomp_ntr=2\n{backend}\n"
                      "[surface mixed]\nmesh=../case/side.mesh\nnormals=mesh\nhistory=both_64.fields\n"
                      f"history={next_file.relative_to(split).as_posix()}\n"
+                     "[surface switched]\nmesh=../case/side.mesh\nnormals=mesh\nhistory=both_zstd.fields\n"
+                     f"history={next_codec.relative_to(split).as_posix()}\n"
+                     "[surface continuous]\nmesh=../case/side.mesh\nnormals=mesh\nhistory=both_zip.fields\n"
                      "[surface reference]\nmesh=../case/side.mesh\nnormals=mesh\nhistory=reference.fields\n"
                      "[microphones]\na=1.2 .3 .7\nb=.1 1.2 .3\n")
     run([*mpi,args.fwh,mixed])
     for suffix in ("","_1r","_1r2"):
         assert (split/f"mixed{suffix}.tsv").read_bytes()==(split/f"reference{suffix}.tsv").read_bytes()
+        assert (split/f"switched{suffix}.tsv").read_bytes()==(split/f"continuous{suffix}.tsv").read_bytes()
     check_overlap(out, [*mpi,args.fwh], backend)
     cfg.write_text(text.replace("precision=float32","precision=float16"))
     assert "precision must be" in run([*cmd,f"--output={work/'bad'}","main:final_time=0"],success=False)

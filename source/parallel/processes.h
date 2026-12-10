@@ -86,6 +86,8 @@ public:
     double reduce_double(double value, bool maximum) const;
     // Выбирает первый доступный глобальный идентификатор среди процессов.
     std::uint64_t first_id(std::uint64_t value) const;
+    // Определяет число раундов, достаточное для самого большого локального раздела.
+    std::uint64_t maximum_count(std::uint64_t count) const;
     // Суммирует переданное значение по всем процессам.
     std::uint64_t sum(std::uint64_t value) const;
     // Передаёт данные корневого процесса всем участникам коммуникатора.

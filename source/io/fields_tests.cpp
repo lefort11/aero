@@ -383,6 +383,9 @@ void register_validation() {
             require(out.str().empty(), "No write before validation");
         }
         rejects([] { FieldSnapshot().validate(); });
+        std::ostringstream stream;
+        rejects([&] { sample().write(stream, FieldFormat::Zstd); }, "surface histories");
+        require(stream.str().empty(), "Unsupported snapshot encoding writes no bytes");
     });
     add("text rejects malformed metadata and values", [] {
         const std::string good = encode(sample(), FieldFormat::Text);

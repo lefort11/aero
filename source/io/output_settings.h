@@ -54,8 +54,11 @@ struct OutputZone {
     FieldFormat format = FieldFormat::Binary;
     FieldPrecision precision = FieldPrecision::Float64; // Точность физических полей при записи этой зоны.
     bool zip = false; // Потоковое сжатие основного .fields этой зоны без потерь.
-    // Учитывает также прежнее явное написание format = lzma.
-    bool compressed() const { return zip || format == FieldFormat::Lzma; }
+    // Явный формат сжатия работает и при синхронной записи.
+    bool compressed() const { return zip || format == FieldFormat::Lzma || format == FieldFormat::Zstd; }
+    FieldFormat history_format() const {
+        return format == FieldFormat::Binary && zip ? FieldFormat::Lzma : format;
+    }
 };
 
 // Отсутствие output.txt отключает запись по расписанию и позволяет читать старые постановки.

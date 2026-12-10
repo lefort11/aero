@@ -3,9 +3,12 @@
 
 #include <cstdint>
 #include <iosfwd>
+#include <memory>
 #include <stdexcept>
 #include <streambuf>
 #include <vector>
+
+struct CLzmaEnc;
 
 namespace aero {
 namespace io {
@@ -36,6 +39,11 @@ protected:
     int sync() override;
 
 private:
+    struct FreeEncoder {
+        void operator()(CLzmaEnc* encoder) const noexcept;
+    };
+    using Encoder = std::unique_ptr<CLzmaEnc, FreeEncoder>;
+    Encoder encoder_; // Для обычного сжатия рабочая память принадлежит выходному потоку.
     // Сжимает заполненную часть буфера и записывает её размеры, контрольную сумму, свойства и данные.
     void flush_block();
     // Поток назначения должен существовать до завершения записи последнего блока.

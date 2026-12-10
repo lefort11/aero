@@ -164,6 +164,7 @@ void show_settings(const RunSettings& r) {
                   << "  format = "
                   << (z.format == FieldFormat::Text     ? "text"
                       : z.format == FieldFormat::Binary ? "binary"
+                      : z.format == FieldFormat::Zstd   ? "zstd"
                                                         : "lzma")
                   << "  zip = " << z.zip << "  precision = float" << field_bytes(z.precision)*8 << "  variables =";
         for (const auto& v : z.variables)

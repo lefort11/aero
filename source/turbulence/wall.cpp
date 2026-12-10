@@ -75,10 +75,10 @@ struct WallTree {
         return i;
     }
     // Вычисляет нижнюю оценку квадрата расстояния до ограничивающего объёма.
-    double lower(size_t i, Coordinate p) const {
+    static double lower(const Coordinate& lo, const Coordinate& hi, Coordinate p) {
         double d = 0.;
         for (unsigned k = 0; k < 3; ++k) {
-            const double x = std::max(0., std::max(boxes[i].lo[k] - p[k], p[k] - boxes[i].hi[k]));
+            const double x = std::max(0., std::max(lo[k] - p[k], p[k] - hi[k]));
             d += x * x;
         }
         return d;
@@ -91,7 +91,8 @@ struct WallTree {
                 best = std::min(best, squared_distance(p, faces[j]));
         } else {
             size_t a = b.left, c = b.right;
-            double near_a = lower(a,p), near_c = lower(c,p);
+            double near_a = lower(boxes[a].lo, boxes[a].hi, p);
+            double near_c = lower(boxes[c].lo, boxes[c].hi, p);
             if (near_c < near_a) {
                 std::swap(a,c);
                 std::swap(near_a,near_c);
@@ -102,6 +103,167 @@ struct WallTree {
         return best;
     }
 };
+
+// Проверяет все образы узла по местному дереву. Возвращает квадрат расстояния.
+double local_distance(const WallTree& tree, Coordinate point, const std::vector<Coordinate>& shifts) {
+    double best = std::numeric_limits<double>::infinity();
+    if (!tree.faces.empty())
+        for (auto s : shifts)
+            best = tree.nearest(0, point + s, best);
+    return best;
+}
+
+// Запрос уже содержит периодический сдвиг, номер образа получателю не нужен.
+struct Query {
+    Coordinate point; // Координаты образа узла.
+    double best; // Верхняя оценка квадрата расстояния.
+};
+
+// Считывает запись из байтового пакета без предположений о выравнивании.
+template<class T> T read_record(const std::string& packet, size_t index) {
+    T value;
+    std::memcpy(&value, packet.data() + index * sizeof(T), sizeof(T));
+    return value;
+}
+
+// Объединяет запросы по получателю. Индексы узлов остаются только у отправителя.
+struct Queries {
+    Processes::Messages packets; // Запросы к каждому владельцу дерева.
+    std::vector<std::vector<size_t>> indices; // Индексы узлов в порядке ожидаемых ответов.
+
+    // Выделяет по одному буферу на ранг.
+    void prepare(int ranks) {
+        packets.resize(ranks);
+        indices.resize(ranks);
+    }
+
+    // Запоминает координаты запроса и место для последующего уточнения минимума.
+    void add(int rank, size_t node, const Query& query) {
+        packets[rank].append(reinterpret_cast<const char*>(&query), sizeof(query));
+        indices[rank].push_back(node);
+    }
+
+    // Возвращает по одному числу на запрос, в исходном порядке.
+    void execute(const WallTree& tree, const Processes& world, std::vector<double>& best) {
+        const bool sent = std::any_of(packets.begin(), packets.end(),
+                                     [](const std::string& packet) { return !packet.empty(); });
+        if (!world.sum(sent)) return;
+        {
+            const auto incoming = world.exchange(packets);
+            world.local([&] {
+                for (size_t r = 0; r < incoming.size(); ++r) {
+                    const size_t count = incoming[r].size() / sizeof(Query);
+                    packets[r].resize(count * sizeof(double));
+                    char* answers = count ? &packets[r][0] : nullptr;
+                    parallel_for(count, [&](size_t j) {
+                        const auto query = read_record<Query>(incoming[r], j);
+                        const double d = tree.nearest(0, query.point, query.best);
+                        std::memcpy(answers + j * sizeof(double), &d, sizeof(double));
+                    });
+                }
+            });
+        }
+        const auto replies = world.exchange(packets);
+        for (size_t r = 0; r < indices.size(); ++r)
+            for (size_t j = 0; j < indices[r].size(); ++j) {
+                auto& d = best[indices[r][j]];
+                d = std::min(d, read_record<double>(replies[r], j));
+            }
+    }
+};
+
+// Корни непустых деревьев, доступные всем процессам.
+struct RankBox {
+    int rank; // Ранг владельца стеночных граней.
+    Coordinate lo, hi; // Нижний и верхний углы ограничивающего параллелепипеда.
+
+    // Нижняя оценка расстояния совпадает с оценкой при обходе местного дерева.
+    double lower(Coordinate p) const { return WallTree::lower(lo, hi, p); }
+};
+
+// Собирает шесть координат каждого корня. Пустой диапазон отмечает ранг без стенок.
+std::vector<RankBox> rank_boxes(const WallTree& tree, const Processes& world) {
+    double local[6] = {1., 0., 0., 0., 0., 0.};
+    if (!tree.boxes.empty()) {
+        const auto& root = tree.boxes.front();
+        std::copy(root.lo.begin(), root.lo.end(), local);
+        std::copy(root.hi.begin(), root.hi.end(), local + 3);
+    }
+    std::vector<double> packed;
+    std::vector<RankBox> boxes;
+    world.local([&] {
+        packed.resize(static_cast<size_t>(world.size) * 6);
+        boxes.reserve(world.size);
+    });
+    world.allgather(local, 6, packed.data());
+    for (int r = 0; r < world.size; ++r) {
+        const double* p = packed.data() + static_cast<size_t>(r) * 6;
+        if (p[0] <= p[3])
+            boxes.push_back({r, {{p[0], p[1], p[2]}}, {{p[3], p[4], p[5]}}});
+    }
+    return boxes;
+}
+
+// Уточняет минимумы на чужих рангах. Ранги без узлов продолжают обслуживать запросы.
+void distributed_distances(const MeshView& mesh, const WallTree& tree, const Processes& world,
+                           const std::vector<RankBox>& boxes,
+                           const std::vector<Coordinate>& shifts, const std::vector<unsigned char>& wall,
+                           std::vector<double>& best) {
+    // Ограничиваем буферы даже при перекрытии корней всех процессов.
+    const size_t batch = std::max<size_t>(1, 65536 / static_cast<size_t>(world.size) / shifts.size());
+    // Даже ранг с пустой сеткой обслуживает запросы вплоть до общего последнего раунда.
+    const std::uint64_t local_rounds = mesh.node_count / batch + (mesh.node_count % batch != 0);
+    const auto rounds = world.maximum_count(local_rounds);
+    const bool need_seed = world.sum(tree.faces.empty() && mesh.node_count ? 1 : 0) != 0;
+    for (size_t round = 0; round < rounds; ++round) {
+        const size_t first = round < local_rounds ? round * batch : mesh.node_count;
+        const size_t count = first < mesh.node_count ? std::min<size_t>(batch, mesh.node_count - first) : 0;
+        world.local([&] {
+            parallel_for(count, [&](size_t j) {
+                const auto i = first + j;
+                best[i] = wall[i] ? 0. : local_distance(tree, mesh.coordinate(i), shifts);
+            });
+        });
+        // Без местных стенок запрашиваем один непустой ранг, ближайший по оценке корня.
+        // Его точный ответ ограничивает второй поиск сразу для всех образов узла.
+        std::vector<int> seed;
+        if (need_seed) {
+            Queries queries;
+            world.local([&] {
+                queries.prepare(world.size);
+                if (!tree.faces.empty()) return;
+                seed.resize(count);
+                for (size_t j = 0; j < count; ++j) {
+                    const auto i = first + j;
+                    if (best[i] == 0.) continue;
+                    const auto p = mesh.coordinate(i);
+                    const auto owner = std::min_element(boxes.begin(), boxes.end(),
+                        [&](const RankBox& a, const RankBox& b) { return a.lower(p) < b.lower(p); });
+                    seed[j] = owner->rank;
+                    for (auto s : shifts) queries.add(owner->rank, i, {p + s, best[i]});
+                }
+            });
+            queries.execute(tree, world, best);
+        }
+        Queries queries;
+        world.local([&] {
+            queries.prepare(world.size);
+            for (const auto& box : boxes) {
+                if (box.rank == world.rank) continue;
+                for (size_t j = 0; j < count; ++j) {
+                    const auto i = first + j;
+                    if (best[i] == 0. || (!seed.empty() && seed[j] == box.rank)) continue;
+                    const auto p = mesh.coordinate(i);
+                    for (auto s : shifts) {
+                        const auto image = p + s;
+                        if (box.lower(image) < best[i]) queries.add(box.rank, i, {image, best[i]});
+                    }
+                }
+            }
+        });
+        queries.execute(tree, world, best);
+    }
+}
 }
 // Вычисляет минимальное расстояние от каждого узла до стенки с прилипанием.
 std::vector<double> wall_distances(const MeshPartition &part, const PeriodicPartition *seam,
@@ -109,9 +271,11 @@ std::vector<double> wall_distances(const MeshPartition &part, const PeriodicPart
                                    const Processes &world, MeshIndex nodes) {
     const auto mesh = part.mesh.view();
     WallTree tree;
-    std::vector<unsigned char> wall(mesh.node_count, 0);
-    std::string packet;
+    std::vector<unsigned char> wall;
+    std::vector<Coordinate> shifts;
+    std::vector<double> result, periodic_distance;
     world.local([&] {
+        wall.resize(mesh.node_count);
         for (MeshIndex j = 0; j < mesh.boundary_face_count; ++j) {
             const auto patch = mesh.boundary_patch[j];
             if (patch >= part.physical_patches || bc.by_patch[patch].type() != BoundaryType::Wall)
@@ -123,8 +287,7 @@ std::vector<double> wall_distances(const MeshPartition &part, const PeriodicPart
                 continue;
             // Добавляет очередную геометрическую сущность или связь в собираемый список.
             auto emit = [&](Coordinate a, Coordinate b, Coordinate c) {
-                Face f{a, b, c};
-                packet.append(reinterpret_cast<const char *>(&f), sizeof(f));
+                tree.faces.push_back({a, b, c});
             };
             if (v.size <= 3)
                 emit(mesh.coordinate(v[0]), mesh.coordinate(v[v.size / 2]), mesh.coordinate(v[v.size - 1]));
@@ -137,33 +300,14 @@ std::vector<double> wall_distances(const MeshPartition &part, const PeriodicPart
                     emit(center, mesh.coordinate(v[k]), mesh.coordinate(v[(k + 1) % v.size]));
             }
         }
+        if (!tree.faces.empty()) tree.build(0, tree.faces.size());
+        result.resize(nodes);
     });
-    // Координаты содержат нулевые байты. Передаём длину и содержимое как двоичные
-    // сообщения; обмен выполняется один раз, до построения дерева стенок.
-    if (world.size > 1) {
-        Processes::Messages outgoing;
-        world.local([&] {
-            outgoing.resize(world.size);
-            outgoing[0].swap(packet);
-        });
-        const auto packets = world.exchange(outgoing);
-        world.local([&] {
-            if (!world.rank)
-                for (const auto &p : packets)
-                    packet += p;
-        });
-        world.broadcast(packet, 0);
-    }
-    std::vector<double> result(nodes, 0.);
+    const auto boxes = world.size > 1 ? rank_boxes(tree, world) : std::vector<RankBox>();
+    if (boxes.empty() && tree.faces.empty()) return result;
     world.local([&] {
-        if (packet.empty())
-            return; // У полностью периодической задачи нет пристенной деструкции.
-        if (packet.size() % sizeof(Face))
-            throw MeshError("SA: incomplete wall geometry");
-        tree.faces.resize(packet.size() / sizeof(Face));
-        std::memcpy(tree.faces.data(), packet.data(), packet.size());
-        tree.build(0, tree.faces.size());
-        std::vector<Coordinate> shifts(1);
+        if (seam) periodic_distance.resize(mesh.node_count);
+        shifts.resize(1);
         std::vector<Coordinate> directions;
         for (const auto &pair : pairs) {
             bool seen = false;
@@ -181,17 +325,17 @@ std::vector<double> wall_distances(const MeshPartition &part, const PeriodicPart
                 shifts.push_back(s - pair.translation);
             }
         }
-        // Без периодической склейки узел записывает расстояние сразу на своё место.
-        std::vector<double> periodic_distance(seam ? mesh.node_count : 0);
-        auto& inv = seam ? periodic_distance : result;
+    });
+    auto& inv = seam ? periodic_distance : result;
+    if (world.size > 1)
+        distributed_distances(mesh, tree, world, boxes, shifts, wall, inv);
+    world.local([&] {
         parallel_for(mesh.node_count, [&](MeshIndex i) {
             if (wall[i]) {
                 inv[i] = -1.;
                 return;
             }
-            double best = std::numeric_limits<double>::infinity();
-            for (auto s : shifts)
-                best = tree.nearest(0, mesh.coordinate(i) + s, best);
+            const double best = world.size == 1 ? local_distance(tree, mesh.coordinate(i), shifts) : inv[i];
             inv[i] = best == 0. ? -1. : 1. / std::sqrt(best);
         });
         if (!seam) return;

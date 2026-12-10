@@ -45,6 +45,9 @@
     <ClCompile Include="..\third_party\lzma\LzFind.c" />
     <ClCompile Include="..\third_party\lzma\LzmaDec.c" />
     <ClCompile Include="..\third_party\lzma\LzmaEnc.c" />
+    <ClCompile Include="..\third_party\zstd\zstd.c" />
+    <ClInclude Include="..\third_party\zstd\zstd.h" />
+    <ClInclude Include="..\third_party\zstd\zstd_errors.h" />
     <ClInclude Include="..\source\io\diagnostic_fields.h" />
     <ClInclude Include="..\source\io\flow_values.h" />
     <ClInclude Include="..\source\io\freestream.h" />

@@ -27,6 +27,13 @@ std::uint64_t Processes::first_id(std::uint64_t value) const {
 #endif
     return value;
 }
+// Возвращает максимальное целое число элементов или пакетов без перевода в double.
+std::uint64_t Processes::maximum_count(std::uint64_t count) const {
+#ifdef AERO_WITH_MPI
+    MPI_Allreduce(MPI_IN_PLACE, &count, 1, MPI_UINT64_T, MPI_MAX, MPI_COMM_WORLD);
+#endif
+    return count;
+}
 // Суммирует переданное значение по всем процессам.
 std::uint64_t Processes::sum(std::uint64_t value) const {
 #ifdef AERO_WITH_MPI

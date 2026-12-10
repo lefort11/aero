@@ -209,6 +209,9 @@ void output_zones(const CaseFiles& files) {
     const std::string numbered_path = "[other]\nfile=p_000003.fields\nsurface=wall.mesh\nmulti=2\nevery_steps=1\nvariables=p\n";
     for (const auto& invalid : std::vector<std::string>{
              panel + "multi=2", panel + "surface=wall.mesh\nmulti=3", latest + "zip=2", latest + "zip=yes",
+             panel + "zip=zstd", panel + "submesh=cut.submesh\nmulti=1\nformat=zstd",
+             history_zone + "format=lzma\nzip=zstd", history_zone + "zip=lzma\nformat=zstd",
+             history_zone + "zip=zstd\nformat=text", history_zone + "format=zstd\nvisualization=vtk",
              history_zone + "format=text", history_zone + "visualization=vtk",
              history_zone + same_path, same_path + history_zone, series + numbered_path, numbered_path + series,
              latest + "zone=avg", latest + "zone=bad", latest + "int=1", latest + "every_steps=3", latest + "multi=2", latest + latest,
@@ -233,6 +236,20 @@ void output_zones(const CaseFiles& files) {
     files.write("output.txt", latest + "zip=1\n" + history_zone + "zip=0\n");
     const auto zipped = read_output_zones(path);
     require(zipped[0].zip && !zipped[1].zip, "per-zone zip");
+    const auto check_history = [&](const std::string& options, FieldFormat format, bool queued) {
+        files.write("output.txt", history_zone + options);
+        const auto zone = read_output_zones(path).at(0);
+        require(zone.history_format() == format && zone.zip == queued, "history encoding: " + options);
+    };
+    check_history("zip=0", FieldFormat::Binary, false);
+    check_history("zip=1", FieldFormat::Lzma, true);
+    check_history("zip=LZMA", FieldFormat::Lzma, true);
+    check_history("format=lzma\nzip=0", FieldFormat::Lzma, false);
+    check_history("zip=zstd\nformat=binary", FieldFormat::Zstd, true);
+    check_history("format=zstd", FieldFormat::Zstd, false);
+    check_history("format=zstd\nzip=0", FieldFormat::Zstd, false);
+    check_history("format=zstd\nzip=1", FieldFormat::Zstd, true);
+    check_history("format=Zstd\nzip=ZSTD", FieldFormat::Zstd, true);
     files.write("output.txt", latest + "visualization=tecplot, vtk\n" + series + "every_steps=2\n");
     const auto zones = files.load().output_zones;
     require(!zones[0].zip && !zones[1].zip, "zip defaults to zero");

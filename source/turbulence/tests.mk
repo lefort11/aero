@@ -16,3 +16,19 @@ turbulence-qa: aero meshdec sa-convection-qa
 	$(running_test)
 	"$(PYTHON)" qa/turbulence.py $(sa_qa_args)
 test: turbulence-test turbulence-qa
+
+.PHONY: mpi-wall-test
+ifeq ($(WITH_MPI),1)
+SA_WALL_TEST := $(BUILD)/mpi_wall_tests_$(EBR_TAG)$(EXE)
+$(AERO_OBJECT_DIR)/turbulence/tests/mpi_wall_tests.o: tests/mesh_fixture.h source/turbulence/storage.h
+$(SA_WALL_TEST): $(AERO_OBJECT_DIR)/turbulence/tests/mpi_wall_tests.o $(AERO_OBJECT_DIR)/turbulence/wall.o $(AERO_OBJECT_DIR)/parallel/processes.o $(BUILD)/mesh.o $(IO_LIBRARY)
+	$(call action,Linking,$@)
+	$(MPI_HOST_CXX) $(CXXFLAGS) $(LDFLAGS) $^ $(MPI_LIBS) $(LDLIBS) -o $@
+mpi-wall-test: $(SA_WALL_TEST)
+	"$(SA_WALL_TEST)" "$(SA_WALL_TEST).ref"
+	"$(MPIEXEC)" -n 4 "$(SA_WALL_TEST)" "$(SA_WALL_TEST).ref"
+test: mpi-wall-test
+else
+mpi-wall-test:
+	$(MAKE) WITH_MPI=1 $@
+endif

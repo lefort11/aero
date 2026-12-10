@@ -123,7 +123,8 @@ public:
     bool uses_compact_geometry() const { return compact_geometry_; }
     // Невязка и якобиан одного процесса по очереди занимают один буфер градиентов.
     bool has_gradient_tiles() const { return !gradient_tiles_.empty(); }
-    // Завершает подготовку и размещение геометрии вязкого оператора на устройстве.
+    // Завершает подготовку выбранной GPU-геометрии. Для компактной раскладки
+    // полные метрики остаются только у оператора с рабочими полями CPU.
     void finish_device_geometry();
     // Освобождает исходные CPU-данные после подготовки геометрии устройства.
     void release_device_geometry_input() {
@@ -249,8 +250,6 @@ private:
     }
     // Подготавливает геометрические коэффициенты на целой сетке без фильтра LES.
     void prepare_local_cells(const MeshPartition&, const PeriodicPartition*, const ResidualFrame&, const Locate&);
-    // Превращает локальные номера пар из каждого блока в номера общей таблицы.
-    void merge_cell_metrics(std::vector<std::vector<PairMetric>>&);
     // Собирает список вязких вкладов каждого узла в исходном порядке элементов.
     void index_local_vertices();
     // Исходные координаты и средние градиенты аффинного элемента.

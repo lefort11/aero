@@ -68,24 +68,55 @@ void Aes::prepare_local_cells(const MeshPartition& part, const PeriodicPartition
         slots[n] = locate(global,0);
     }
     const MeshIndex blocks = std::min<MeshIndex>(64, (mesh.cell_count + 511) / 512);
-    std::vector<std::vector<PairMetric>> pairs(blocks);
+    // Каждой форме нужен один верхний треугольник. Сначала находим повторы
+    // внутри блока и точную длину его диапазона в общей таблице.
+    std::vector<MeshIndex> source_cell(mesh.cell_count), offsets(blocks+1);
+    parallel_for(blocks, [&](MeshIndex b) {
+        std::map<GradientBuilder::ShapeKey,MeshIndex> cache;
+        MeshIndex count = 0;
+        for (MeshIndex c = mesh.cell_count*b/blocks; c < mesh.cell_count*(b+1)/blocks; ++c) {
+            const Element e = describe(part,seam,frame,c);
+            const auto key = GradientBuilder::shape_key(e,mesh.dimension);
+            const auto found = cache.find(key);
+            if (found != cache.end()) {
+                source_cell[c] = found->second;
+                continue;
+            }
+            if (cache.size() >= GradientBuilder::cache_limit) cache.clear();
+            cache.emplace(key,c);
+            source_cell[c] = c;
+            count += e.pair_count();
+        }
+        offsets[b+1] = count;
+    }, 2);
+    std::partial_sum(offsets.begin(),offsets.end(),offsets.begin());
+    metrics_.resize(offsets.back());
     cells_.resize(mesh.cell_count);
     if (keep_affine_input_) affine_input_.resize(mesh.cell_count);
     parallel_for(blocks, [&](MeshIndex b) {
-        // Каждый блок имеет собственный кэш повторяющихся форм. Поэтому сборка
-        // интегралов по элементам не блокирует остальные потоки.
-        GradientBuilder cache;
+        MeshIndex next_pair = offsets[b];
         for (MeshIndex c = mesh.cell_count*b/blocks; c < mesh.cell_count*(b+1)/blocks; ++c) {
             const Element e = describe(part,seam,frame,c);
             auto& cell = cells_[c];
             MeanGradient mean{};
-            cell=prepare_cell(cache,e,mesh.dimension,op_.law.gamma,op_.law.prandtl,pairs[b],keep_affine_input_ ? &mean : nullptr);
+            if (source_cell[c] == c) {
+                cell.count = e.count;
+                cell.inverse_count = 1. / e.count;
+                cell.first_pair = next_pair;
+                GradientBuilder::build_metrics(e,mesh.dimension,op_.law.gamma,op_.law.prandtl,
+                                               metrics_.data()+next_pair,cell.diffusion,keep_affine_input_ ? &mean : nullptr);
+                next_pair += e.pair_count();
+            } else {
+                // Первая ячейка формы уже обработана тем же потоком. Номера
+                // узлов каждой копии ниже заполняются по исходной сетке.
+                cell = cells_[source_cell[c]];
+                if (keep_affine_input_) mean = affine_input_[source_cell[c]].mean;
+            }
             if (keep_affine_input_) remember_affine_input(c,e,mean);
             const auto nodes = mesh.cell_nodes(c);
             for (unsigned i = 0; i < cell.count; ++i) cell.node[i] = slots[nodes[i]];
         }
     }, 2);
-    merge_cell_metrics(pairs);
 }
 
 // Сохраняет исходную аффинную геометрию для последующего фильтра LES/DDES.
@@ -161,6 +192,14 @@ void Aes::finish_device_geometry() {
             std::copy_n(affine_input_[e].position,8,element.position);
             affine_[e]=make_affine_hex(element,cells_[e],affine_input_[e].mean,metrics_);
         });
+    }
+    // После выбора компактной раскладки тензоры напряжений на GPU задаются
+    // аффинными коэффициентами или координатами. Полная таблица нужна только
+    // при наличии рабочих полей CPU, где невязка всё ещё вычисляется по парам.
+    if (compact_geometry_ && gas_.empty()) {
+        op_.stencil.pairs=nullptr;
+        op_.stencil.pair_heat=pair_heat_.data();
+        std::vector<PairMetric>().swap(metrics_);
     }
     release_device_geometry_input();
 }
@@ -356,20 +395,6 @@ void Aes::prepare_gradient_tiles(MeshIndex capacity) {
         }
         gradient_slices_.resize(offset);
     }
-}
-
-// Превращает локальные номера пар из каждого блока в номера общей таблицы.
-void Aes::merge_cell_metrics(std::vector<std::vector<PairMetric>>& pairs) {
-    const MeshIndex blocks = pairs.size();
-    // Сумма длин предыдущих блоков даёт адрес первой пары данного блока.
-    std::vector<MeshIndex> base(blocks + 1);
-    for (MeshIndex b = 0; b < blocks; ++b) base[b+1] = base[b] + pairs[b].size();
-    metrics_.resize(base.back());
-    parallel_for(blocks, [&](MeshIndex b) {
-        std::copy(pairs[b].begin(), pairs[b].end(), metrics_.begin() + base[b]);
-        for (MeshIndex c = cells_.size()*b/blocks; c < cells_.size()*(b+1)/blocks; ++c)
-            cells_[c].first_pair += base[b];
-    }, 2);
 }
 
 // Собирает список вязких вкладов каждого узла в исходном порядке элементов.

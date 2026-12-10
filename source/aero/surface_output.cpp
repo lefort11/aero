@@ -310,7 +310,7 @@ void PartitionOutput::write_slice(const OutputZone& zone,const std::vector<unsig
         else interpolate_columns<0>(slice.donors_per_point,frame,copy);
         if (append) {
             auto& history=histories_[zone.name];
-            const auto format = zone.compressed() ? FieldFormat::Lzma : FieldFormat::Binary;
+            const auto format = zone.history_format();
             const auto write = [this,&history,&zone,format,reference](const FieldSnapshot& frame_info, FieldHistoryBuffer& data) {
                 if (!history.open() && !previous_directory_.empty())
                     history.resume(previous_directory_+"/"+zone.file,frame_info,reference,recovered_step_,recovered_time_,format);

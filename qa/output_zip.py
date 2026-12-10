@@ -102,16 +102,18 @@ def compare_fwh(directory, case, args):
             devices = f"devices={args.devices}\n" if gpu and distributed else ""
             settings.write_text(f"[fwh]\nc0=1500\nmach=0\ndt=.0002\nbackend={backend}\nomp_ntr=2\n{devices}"
                                 + "".join(f"[surface {label}]\nmesh={case/'side.mesh'}\nhistory={label}.fields\nnormals=mesh\n"
-                                          for label in ("raw", "packed"))
+                                          for label in ("raw", "packed", "zstd"))
                                 + "[microphones]\nm1=1.6 .7 .8\nm2=.2 1.4 .3\n")
             run((["mpiexec", "-n", "2"] if distributed else []) + [program.resolve(), settings])
             result = (directory/"raw.tsv").read_bytes()
-            assert len(result.splitlines()) > 10 and result == (directory/"packed.tsv").read_bytes()
+            assert len(result.splitlines()) > 10
+            for label in ("packed", "zstd"):
+                assert result == (directory/f"{label}.tsv").read_bytes()
             assert any(float(row.split()[1]) != 0 for row in result.splitlines()[1:])
 
 
 def check(work, args):
-    """Пишет две копии одних данных в одном расчёте и сверяет поля, визуализацию и таблицы FW-H."""
+    """Сверяет значения, кадры после рестарта и таблицы FW-H для одного расчёта."""
     case = work/"case"
     shutil.copytree(ROOT/"qa/cases/wave_3d", case)
     # В каждом столбце больше одного блока. Диапазон второго ранга пересекает границу блоков.
@@ -124,12 +126,13 @@ def check(work, args):
         opt = "zip=1\n" if packed else ""
         zones.append(f"[wall_{label}]\nwall_label=ymin\nlayout=global\nfile=wall_{label}.fields\n"
                      f"variables=Cp\nevery_steps=1000\n{opt}")
-        zones.append(f"[{label}]\nsurface=side.mesh\nlocation=cell\nmulti=2\nfile={label}.fields\n"
-                     f"variables=rho,ux,uy,uz,p\nevery_time=.001\n{opt}")
         for kind, options in (("volume", "layout=global\nmulti=1\nvisualization=vtk,tecplot"),
                               ("local", "format=text"), ("slice", "surface=side.mesh\nlocation=cell")):
             zones.append(f"[{kind}_{label}]\nfile={kind}_{label}.fields\nvariables=rho,p\nevery_steps=1000\n"
                          f"{options}\n{opt}")
+    for label, codec in (("raw", "0"), ("packed", "lzma"), ("zstd", "zstd")):
+        zones.append(f"[{label}]\nsurface=side.mesh\nlocation=cell\nmulti=2\nfile={label}.fields\n"
+                     f"variables=rho,ux,uy,uz,p\nevery_time=.001\nzip={codec}\n")
     (case/"output.txt").write_text("".join(zones))
     out = work/"out"
     cmd = [args.aero.resolve(), f"--input={case}", "main:reconstruction=first_order", "main:omp_threads=2"]
@@ -142,7 +145,10 @@ def check(work, args):
     log = run([*cmd, f"--output={out}", "main:final_time=.006"])
     if args.gpu:
         assert "Active backend = CUDA" in log or "Active backend = HIP" in log, log
-    assert (out/"packed.fields").stat().st_size < (out/"raw.fields").stat().st_size
+    for label, tag in (("packed", b"AEROFH03"), ("zstd", b"AEROFH04")):
+        with (out/f"{label}.fields").open("rb") as f:
+            assert f.read(8) == tag
+        assert (out/f"{label}.fields").stat().st_size < (out/"raw.fields").stat().st_size
     compare_histories(out, 183**2)
     for ext in ("fields", "vtk", "plt"):
         raw, = out.glob(f"volume_raw_*.{ext}")
@@ -156,16 +162,21 @@ def check(work, args):
         assert raw.read_bytes() == unpack_snapshot(raw.with_name("local_packed.fields"))
     compare_fwh(out, case, args)
     vis = args.aero.resolve().with_name("visfield" + args.aero.suffix)
-    for label in ("raw", "packed"):
-        run([vis, case/"side.mesh", out/f"{label}.fields", out/f"{label}.vtk", "--frame", 3])
-    assert (out/"raw.vtk").read_bytes() == (out/"packed.vtk").read_bytes()
+    # VTK сохраняет двоичные значения, шаг и время. Сверяем каждый кадр и неполные блоки.
+    for frame in range(7):
+        for label in ("raw", "packed", "zstd"):
+            run([vis, case/"side.mesh", out/f"{label}.fields", out/f"{label}.vtk", "--frame", frame])
+        reference = (out/"raw.vtk").read_bytes()
+        for label in ("packed", "zstd"):
+            assert reference == (out/f"{label}.vtk").read_bytes()
 
     split = work/"split"
     run([*cmd, f"--output={split}", "main:final_time=.003"])
     torn = work/"torn"
     shutil.copytree(split, torn)
     run([*cmd, f"--output={split}", "main:final_time=.006", "--recover"])
-    assert (split/"packed.fields").read_bytes() == (out/"packed.fields").read_bytes()
+    for label in ("packed", "zstd"):
+        assert (split/f"{label}.fields").read_bytes() == (out/f"{label}.fields").read_bytes()
     # Обрыв внутри последнего кадра оставляет доступными все предыдущие.
     original = (torn/"packed.fields").read_bytes()[:-15]
     (torn/"packed.fields").write_bytes(original)

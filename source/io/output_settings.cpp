@@ -28,7 +28,9 @@ void read_visualization(OutputZone& zone, const std::string& value, const std::s
     }
 }
 // Заполняет один параметр текущей зоны. Совместимость всех параметров проверяется после чтения.
-void entry(OutputZone& z, const std::string& key, const std::string& value, const std::string& where, std::vector<std::string>* warnings) {
+void entry(OutputZone& z, const std::string& key, std::string value, const std::string& where,
+           std::string& zip_codec, std::vector<std::string>* warnings) {
+    if (key == "zip" || key == "format") value = lower_value(std::move(value));
     if (key == "file")
         z.file = label(value, where);
     else if (key == "zone") {
@@ -61,8 +63,10 @@ void entry(OutputZone& z, const std::string& key, const std::string& value, cons
         else if (value == "float64") z.precision = FieldPrecision::Float64;
         else throw std::invalid_argument(where + ": precision must be float32 or float64");
     } else if (key == "zip") {
-        if (value != "0" && value != "1") throw std::invalid_argument(where + ": zip must be 0 or 1");
-        z.zip = value == "1";
+        if (value != "0" && value != "1" && value != "lzma" && value != "zstd")
+            throw std::invalid_argument(where + ": zip must be 0, 1, lzma or zstd");
+        z.zip = value != "0";
+        if (value == "lzma" || value == "zstd") zip_codec = value;
     } else if (key == "append") {
         throw std::invalid_argument(where + ": remove append; use multi = 2 for a surface history");
     } else if (key == "multi") {
@@ -78,6 +82,8 @@ void entry(OutputZone& z, const std::string& key, const std::string& value, cons
         z.format = FieldFormat::Binary;
     else if (key == "format" && value == "lzma")
         z.format = FieldFormat::Lzma;
+    else if (key == "format" && value == "zstd")
+        z.format = FieldFormat::Zstd;
     else if (key == "visualization")
         read_visualization(z, value, where);
     else if (key == "variables") {
@@ -185,8 +191,10 @@ void validate_output_zones(const std::vector<OutputZone>& zones) {
             throw std::invalid_argument(prefix + "expected 0 <= tmin <= tmax");
         if (z.location == FieldLocation::Cell && z.submesh.empty())
             throw std::invalid_argument(prefix + "location = cell needs a surface");
+        if (z.format == FieldFormat::Zstd && !z.appends_history())
+            throw std::invalid_argument(prefix + "zstd requires a surface history with multi = 2");
         if (z.appends_history() && (z.submesh.empty() || z.format == FieldFormat::Text || z.visualize()))
-            throw std::invalid_argument(prefix + "multi = 2 requires a surface, format=binary or lzma, and no visualization");
+            throw std::invalid_argument(prefix + "multi = 2 requires a surface, format=binary, lzma or zstd, and no visualization");
         std::set<std::string> used;
         for (const auto& var : z.variables)
             if (!supported.count(var) || !used.insert(var).second)
@@ -239,11 +247,15 @@ std::vector<OutputZone> read_output_zones(const std::string& path, std::vector<s
     }
     std::vector<OutputZone> zones;
     std::set<std::string> keys;
-    std::string line, where;
+    std::string line, where, zip_codec;
     std::size_t row = 0;
     const auto finish_zone = [&] {
         if (zones.empty()) return;
         auto& zone=zones.back();
+        if ((zip_codec == "zstd" && zone.format != FieldFormat::Binary && zone.format != FieldFormat::Zstd) ||
+            (zip_codec == "lzma" && zone.format == FieldFormat::Zstd))
+            throw std::invalid_argument(path + ": [" + zone.name + "] incompatible format and zip = " + zip_codec);
+        if (zip_codec == "zstd") zone.format = FieldFormat::Zstd;
         if (zone.every_time) zone.every_steps = 0;
         if (keys.count("location") && zone.submesh.empty())
             throw std::invalid_argument(path+": ["+zone.name+"] location needs a surface");
@@ -257,6 +269,7 @@ std::vector<OutputZone> read_output_zones(const std::string& path, std::vector<s
                 settings_detail::label(settings_detail::trim(line.substr(1, line.size() - 2)), where);
             // Имена параметров должны быть уникальны внутри каждой отдельной секции.
             keys.clear();
+            zip_codec.clear();
             continue;
         }
         const auto eq = line.find('=');
@@ -265,7 +278,7 @@ std::vector<OutputZone> read_output_zones(const std::string& path, std::vector<s
         const auto key = settings_detail::trim(line.substr(0, eq));
         if (!keys.insert(key).second)
             throw std::invalid_argument(where + ": duplicate " + key);
-        entry(zones.back(), key, settings_detail::trim(line.substr(eq + 1)), where, warnings);
+        entry(zones.back(), key, settings_detail::trim(line.substr(eq + 1)), where, zip_codec, warnings);
         // Нумерация .submesh общая для всех процессов, включая точки на стыке разделов.
         if (!zones.back().submesh.empty() && keys.count("layout") && !zones.back().global)
             throw std::invalid_argument(where + ": submesh requires layout = global (or omit layout)");
