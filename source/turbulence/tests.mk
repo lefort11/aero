@@ -1,9 +1,15 @@
 # Модель можно полностью удалить вместе с её тестовыми целями.
 SA_TEST := $(BUILD)/sa_tests$(EXE)
+$(SA_TEST): source/turbulence/tests/sa_gradient_test.h
+ifeq ($(kokkos_gpu),1)
+sa_test_gpu_flags := -DAERO_WITH_KOKKOS_GPU
+$(SA_TEST): $(KOKKOS_DEVICE_LIBRARY) tests/device_cases.h tests/device_test_buffer.h
+endif
 $(SA_TEST): source/timestep/correction_filter.h source/turbulence/diffusion_geometry.h source/viscosity/grad.h source/reconstruction/mp5.h source/reconstruction/mp6_hybrid.h
+$(SA_TEST): source/viscosity/transport.h source/turbulence/subgrid/node_scale.h source/turbulence/face_geometry.h
 $(SA_TEST): source/turbulence/tests/sa_tests.cpp tests/test_checks.h source/turbulence/convection.h source/turbulence/transport.h source/turbulence/sa.h source/turbulence/sigma.h source/turbulence/ddes.h source/turbulence/hex_filter.h source/turbulence/model_math.h | $(BUILD)
 	$(call action,Compiling and linking,$@)
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) "$<" -o "$@"
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(sa_test_gpu_flags) "$<" $(LDFLAGS) $(LDLIBS) -o "$@"
 .PHONY: turbulence-test turbulence-qa sa-convection-qa
 turbulence-test: $(SA_TEST)
 	$(running_test)

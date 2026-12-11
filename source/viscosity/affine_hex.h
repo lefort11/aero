@@ -48,7 +48,7 @@ struct AffineHex {
     }
 };
 // Выделяет из штатной геометрии AES часть оператора для отклонений от линейного поля.
-AffineHex make_affine_hex(const Element &, const Cell &, const MeanGradient &, const std::vector<PairMetric> &);
+AffineHex make_affine_hex(const Element &, const Cell &, const MeanGradient &, const PairMetric*);
 
 }
 }

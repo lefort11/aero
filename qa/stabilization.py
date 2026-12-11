@@ -60,6 +60,30 @@ def check_boundary_retry(args, case, mesh, archive):
         print(f"OK steady auto retries after boundary rejection, MPI={parallel}", flush=True)
 
 
+# Два отказа на первом шаге должны вернуть все компоненты U_n. Сравниваем
+# двоичный файл после ещё 15 шагов с независимым стартом с уже уменьшенным CFL.
+def check_ssprk_snapshot(args, case, mesh):
+    """Проверяет один и тот же снимок для смешивания SSPRK3 и для отката."""
+    for backend in ("cpu", "cuda") if args.devices else ("cpu",):
+        opts = [f"main:backend={backend}", "main:omp_threads=3"]
+        if backend == "cuda":
+            opts += [f"cuda:devices={args.devices.split(',')[0]}"]
+        common = [args.aero, f"--input={case}", f"main:mesh={mesh}", *opts,
+                  "main:time_scheme=ssprk3", "main:final_time=.04"]
+        direct = case / f"ssprk-{backend}-direct"
+        run([*common, f"--output={direct}", "main:stabilization=off", "main:cfl=1"])
+        expected = (direct / "final.fields").read_bytes()
+        for report in (0, 2):
+            output = case / f"ssprk-{backend}-retry-{report}"
+            log = run([*common, f"--output={output}", f"main:report_every={report}",
+                       "main:stabilization=cfl", "cfl:cfl_init=4", "cfl:cfl_max=4",
+                       "cfl:cfl_min=.01", "cfl:cfl_num_steps=100"])
+            assert re.findall(r"^RETRY step (\d+) \| CFL (\S+) -> (\S+)", log, re.M) == [
+                ("1", "4", "2"), ("1", "2", "1")], log
+            assert (output / "final.fields").read_bytes() == expected, (backend, report)
+        print(f"OK SSPRK3 bitwise recovery on {backend}", flush=True)
+
+
 # Проверяет откат неудачного шага, изменение CFL и метки первого порядка.
 def check(args, case):
     source = ROOT / "qa/cases/sod_1d"
@@ -72,6 +96,7 @@ def check(args, case):
     (case / "cuda.txt").write_text("devices=0\n")
     archive = case / "sod.mdec"
     mesh = source / "grid.mesh"
+    check_ssprk_snapshot(args, case, mesh)
     run([args.meshdec, mesh, archive, "--target-ranks=2", "--compress"])
     # Уменьшаем долю сетки master: узлы у разрыва обслуживает второй процесс.
     common = [f"--input={case}", "main:time_scheme=euler", "main:final_time=.04", "main:cfl=4",

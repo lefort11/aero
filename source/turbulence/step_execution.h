@@ -8,16 +8,24 @@ namespace turbulence {
 namespace execution {
 using row_loop::for_indices;
 using residual_detail::Index;
-// Собирает локальные невязки уравнения SA по строкам раздела.
-template<bool same_gas,class Space>
-void sa_residual(const Space& exec,const turbulence::Step& step) {
+// Запускает общий для CPU и GPU обход строк с выбранным источником частоты SA.
+template<bool same_gas,bool from_node_filter,class Space>
+void assemble_sa_rows(const Space& exec,const turbulence::Step& step) {
     // На первом обходе неявного газа сохраняем ротор. Во внутренних итерациях
     // меняется только nu_tilde, поэтому берём уже сохранённый ротор.
     const bool save_rotation=!same_gas && step.keep_gas;
     const auto& transport=step.transport;
-    for_indices(exec,"Aero: SA residual",transport.count,KOKKOS_LAMBDA(Index i) {
-        transport.residual<same_gas,std::is_same<Space,Kokkos::DefaultHostExecutionSpace>::value>(i,save_rotation);
+    for_indices(exec,"Aero: SA residual",transport.count,KOKKOS_LAMBDA(Index n) {
+        transport.template residual<same_gas,std::is_same<Space,Kokkos::DefaultHostExecutionSpace>::value,
+                                    from_node_filter>(n,save_rotation);
     });
+}
+// На явной стадии готовая частота заменяет только сборку градиента скорости.
+// Массовый поток и диагональ зависят от стадии и вычисляются обычным путём.
+template<bool same_gas,class Space>
+void sa_residual(const Space& exec,const turbulence::Step& step) {
+    if (!same_gas && step.transport.node_frequency) assemble_sa_rows<false,true>(exec,step);
+    else assemble_sa_rows<same_gas,false>(exec,step);
 }
 // Каждое ребро восстанавливает рабочую вязкость по строкам газового шаблона.
 template<class Space>

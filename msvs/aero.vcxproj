@@ -129,6 +129,7 @@
     <ClInclude Include="..\source\viscosity\affine_hex.h" />
     <ClInclude Include="..\source\viscosity\grad.h" />
     <ClInclude Include="..\source\viscosity\jacobian_pattern.h" />
+    <ClInclude Include="..\source\viscosity\pair_metric_storage.h" />
     <ClInclude Include="..\source\viscosity\jacobian.h" />
     <ClInclude Include="..\source\viscosity\mean_area.h" />
     <ClInclude Include="..\source\viscosity\settings.h" />

@@ -28,10 +28,11 @@ KOKKOS_FORCEINLINE_FUNCTION void project_normal_waves(unsigned d, const double* 
 }
 
 // Проецирует вектор на волны, используя заранее проверенные базис Роу и единичную нормаль.
+template<unsigned fixed_dimension = 0>
 KOKKOS_FORCEINLINE_FUNCTION EulerStatus project_characteristic(const EulerRoeBasis& basis, const double* n,
                                                            double gamma, double kinetic, const double* u,
                                                            double* w, double inverse_sound = 0) {
-    const unsigned d = basis.dimension;
+    const unsigned d = fixed_dimension ? fixed_dimension : basis.dimension;
     double momentum[3] = {}, result[5] = {};
     project_normal_waves(d, basis.velocity, n, gamma, kinetic, basis.sound_speed, inverse_sound, u, momentum, result);
     for (unsigned t = 0; t + 1 < d; ++t)
@@ -47,8 +48,10 @@ KOKKOS_FORCEINLINE_FUNCTION EulerStatus project_characteristic(const EulerRoeBas
 
 // Восстанавливает U = R·W. В расчёте рёбер build_roe_basis уже проверил матрицу.
 // Если вызывающий код передал неконечный элемент, он попадёт в результат и будет обнаружен до записи.
-KOKKOS_FORCEINLINE_FUNCTION EulerStatus expand_characteristic(unsigned count, const EulerRoeBasis& basis,
+template<unsigned fixed_dimension = 0>
+KOKKOS_FORCEINLINE_FUNCTION EulerStatus expand_characteristic(unsigned components, const EulerRoeBasis& basis,
                                                            const double* waves, double* state) {
+    const unsigned count = fixed_dimension ? fixed_dimension + 2 : components;
     double result[5] = {};
     for (unsigned r = 0; r < count; ++r) {
         // Элементы одной строки R лежат подряд. Порядок сложения волн тот же для CPU и GPU.

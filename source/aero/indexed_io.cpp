@@ -1,5 +1,4 @@
 #include "indexed_io.h"
-#include "../io/number_codec.h"
 #include <cstring>
 #include <exception>
 #include <fstream>
@@ -7,10 +6,6 @@
 
 namespace aero {
 namespace indexed_io {
-// Записывает двоичное представление вещественного числа без потери точности.
-void put_real(char* dst, double value) {
-    number_codec::store_real(dst, value);
-}
 namespace {
 #ifdef AERO_WITH_MPI
 // Преобразует код ошибки MPI-IO в исключение с названием операции.

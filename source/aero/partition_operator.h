@@ -207,7 +207,7 @@ public:
                                         SolverTimings& timing, const std::function<bool()>& validate);
     // Обновляет собственные узлы на одной стадии интегратора.
     void update_owned(explicit_detail::Stage stage, std::vector<double>& start, double dt,
-                      std::vector<double>& state, bool save_original);
+                      std::vector<double>& state, bool save_original, const std::vector<double>* backup);
 
     std::vector<MeshIndex> owned; // Локальные номера узлов, которые обновляет этот процесс.
 private:

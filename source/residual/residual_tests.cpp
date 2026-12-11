@@ -25,6 +25,8 @@
 #endif
 #ifdef AERO_WITH_KOKKOS_GPU
 #include "../../tests/device_test_buffer.h"
+#include "../../tests/device_cases.h"
+#include "../parallel/device_scope.h"
 #include "../parallel/device_arrays.h"
 #include "../parallel/device_memory.h"
 #endif
@@ -592,6 +594,26 @@ void basis_test() {
         right[d + 1] = b[4];
         EulerRoeBasis basis;
         require(euler_roe_basis(d, left, right, dir, gamma_gas, &basis) == EulerStatus::Success, "basis");
+        // Скачок на грани задаём отличным от узлового скачка. Готовый базис
+        // и отдельное осреднение этих же узлов должны дать побитно одинаковый поток.
+        residual_detail::Geometry grid{};
+        grid.dim = d;
+        grid.options = residual_options("characteristic","roe",gamma_gas);
+        const residual_detail::Surface face{0,1,0,{dir[0],dir[1],dir[2]},1.,0};
+        euler_detail::InterfaceGas nodal_gas;
+        require(residual_detail::edge_gas(grid,0,face,left,right,nodal_gas),"nodal Roe state");
+        residual_detail::EdgeTraces traces{};
+        std::copy_n(left,d+2,traces.left);
+        std::copy_n(right,d+2,traces.right);
+        traces.left[0] += .05;
+        traces.right[1] -= .02;
+        auto cached_traces=traces;
+        EulerFluxResult reference{},cached{};
+        require(residual_detail::finish_edge_flux(grid,face,left,right,nodal_gas,traces,nullptr,reference),"uncached Roe flux");
+        require(residual_detail::finish_edge_flux(grid,face,left,right,nodal_gas,cached_traces,nullptr,cached,&basis),"cached Roe flux");
+        for (unsigned k=0;k<d+2;++k)
+            require(double_bits(reference.flux[k])==double_bits(cached.flux[k]),"cached Roe flux bits");
+        require(double_bits(reference.max_wave_speed)==double_bits(cached.max_wave_speed),"cached Roe speed bits");
         for (unsigned c = 0; c < d + 2; ++c) {
             double u[5], w[5];
             for (unsigned k = 0; k < d + 2; ++k)
@@ -603,6 +625,49 @@ void basis_test() {
         }
     }
 }
+
+#ifdef AERO_WITH_KOKKOS_GPU
+// Разные направления, плотности и следы обнаруживают изменение округления FMA на GPU.
+void frozen_roe_flux_bits(int device) {
+    gpu::DeviceScope scope(device);
+    gpu::checked(scope.status);
+    constexpr unsigned count=384;
+    std::vector<device_tests::Case> cases(count);
+    for(unsigned i=0;i<count;++i) {
+        auto& c=cases[i];
+        unsigned seed=7879*i+3u;
+        // Целочисленная последовательность точно воспроизводит все тестовые состояния.
+        const auto number=[&]() { seed=1664525u*seed+1013904223u; return double(seed)*2.3283064365386962890625e-10; };
+        const unsigned d=c.dimension=1+i%3;
+        c.gamma=1.4;
+        c.direction[0]=.5+number(); c.direction[1]=number()-.5; c.direction[2]=number()-.5;
+        c.left[0]=.5+number(); c.right[0]=.5+number(); c.aux_left[0]=.5+number(); c.aux_right[0]=.5+number();
+        for(unsigned k=1;k<=d;++k) {
+            c.left[k]=number()-.5; c.right[k]=number()-.5; c.aux_left[k]=number()-.5; c.aux_right[k]=number()-.5;
+        }
+        c.left[d+1]=3.+number(); c.right[d+1]=3.+number(); c.aux_left[d+1]=3.+number(); c.aux_right[d+1]=3.+number();
+    }
+    aero_test::DeviceBuffer<device_tests::Case> input(count);
+    aero_test::DeviceBuffer<EulerFluxResult> output(count);
+    input.upload(cases.data(),count);
+    // Получаем результаты отдельных запусков в одном и том же порядке граней.
+    const auto run=[&](bool reuse) {
+        const char* error=device_tests::frozen_roe_batch(input.data,output.data,count,reuse);
+        if (error) throw std::runtime_error(error);
+        std::vector<EulerFluxResult> rows(count);
+        output.download(rows.data(),count);
+        return rows;
+    };
+    const auto reference=run(false),cached=run(true);
+    for(unsigned i=0;i<count;++i) {
+        const unsigned width=cases[i].dimension+2;
+        require(reference[i].components==width && cached[i].components==width,"GPU frozen Roe valid trace");
+        for(unsigned k=0;k<width;++k)
+            require(double_bits(reference[i].flux[k])==double_bits(cached[i].flux[k]),"GPU frozen Roe flux bits");
+        require(double_bits(reference[i].max_wave_speed)==double_bits(cached[i].max_wave_speed),"GPU frozen Roe speed bits");
+    }
+}
+#endif
 
 // Независимый эталон для малых 1D-тестов разносит потоки по узлам. Для каждого ребра
 // преобразуются полные поля на всех узлах его шаблона.
@@ -1497,6 +1562,9 @@ int main(int argc, char** argv) {
         if (argc > 1 && aero_test::require_gpu_argument(argv[1]))
             require(devices > 0, "GPU device required");
         for (int dev = -1; dev < devices; ++dev) {
+#ifdef AERO_WITH_KOKKOS_GPU
+            if (dev>=0) frozen_roe_flux_bits(dev);
+#endif
             partition_cfl_result(dev);
 #ifndef AERO_RESIDUAL_NO_TIME_TEST
             sod_step(dev);

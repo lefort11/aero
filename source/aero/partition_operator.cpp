@@ -870,11 +870,46 @@ std::vector<double> PartitionOperator::output_pressure_rate(const std::vector<do
     return result;
 }
 
+namespace {
+// Один заказанный столбец градиента. При локальной записи приёмник и есть
+// итоговый массив. Для MPI исходные значения лежат в строках общего обмена.
+class GradientOutputColumn {
+public:
+    // Готовит место для одного скаляра в узле. Отсутствующий заказ не выделяет память.
+    GradientOutputColumn(std::vector<double>* output, Id nodes, std::vector<double>& exchange,
+                         unsigned stride, unsigned offset)
+        : output_(output), stride_(stride) {
+        if (!output_) return;
+        output_->resize(nodes);
+        values_ = exchange.empty() ? output_->data() : exchange.data() + offset;
+    }
+
+    // Записывает скаляр своего узла в итоговый столбец или в строку обмена.
+    void store(Id node, double value) const { values_[node * stride_] = value; }
+
+    // Переносит скаляр из полученной строки MPI в столбец, доступный писателю.
+    void unpack(Id node) const {
+        if (output_) (*output_)[node] = values_[node * stride_];
+    }
+
+private:
+    std::vector<double>* output_; // Итоговые значения на CPU или nullptr для отсутствующего столбца.
+    unsigned stride_;            // Одна позиция у столбца, ширина записи газового поля у буфера MPI.
+    double* values_ = nullptr;   // Адрес первого значения в выбранном хранилище.
+};
+}
+
 // Снимок уже находится на CPU. На физической границе берём значение самого узла,
 // поэтому разность между значениями на граничной площадке и в узле равна нулю.
 void PartitionOperator::output_gradients(const std::vector<double>& state, std::vector<double>* rotation,
                                          std::vector<double>* schlieren) {
-    std::vector<double> buffer(state.size(),0.);
+    const bool exchange = world_.size > 1;
+    // На одном ранге узлы сразу адресуют итоговые столбцы. Для MPI ширину
+    // строки задаёт уже подготовленный обмен состояния с соседними рангами.
+    std::vector<double> buffer(exchange ? state.size() : 0);
+    const unsigned stride = exchange ? width_ : 1;
+    const GradientOutputColumn curl_column(rotation, grid_.nodes, buffer, stride, 0);
+    const GradientOutputColumn density_column(schlieren, grid_.nodes, buffer, stride, 1);
     // Извлекает компоненты скорости из текущего газового поля.
     const auto velocity=[&](Id i,unsigned axis) {
         const double* u=state.data()+i*width_;
@@ -902,16 +937,15 @@ void PartitionOperator::output_gradients(const std::vector<double>& state, std::
                 curl.add(face.area,jump,factor);
             }
         }
-        if (rotation) buffer[i*width_]=curl.magnitude(1./volumes_[i]);
-        if (schlieren) buffer[i*width_+1]=std::sqrt(euler_detail::dot(grid_.dim,gradient,gradient))/volumes_[i];
+        if (rotation) curl_column.store(i,curl.magnitude(1./volumes_[i]));
+        if (schlieren) density_column.store(i,std::sqrt(euler_detail::dot(grid_.dim,gradient,gradient))/volumes_[i]);
     });
-    if (world_.size>1) halo_host(buffer);
-    if (rotation) rotation->resize(grid_.nodes);
-    if (schlieren) schlieren->resize(grid_.nodes);
-    for (Id i=0;i<grid_.nodes;++i) {
-        if (rotation) (*rotation)[i]=buffer[i*width_];
-        if (schlieren) (*schlieren)[i]=buffer[i*width_+1];
-    }
+    if (!exchange) return;
+    halo_host(buffer);
+    parallel_for(grid_.nodes,[&](Id i) {
+        curl_column.unpack(i);
+        density_column.unpack(i);
+    });
 }
 
 // Заполняет узлы соседей в памяти CPU при подготовке и восстановлении расчёта.
@@ -1658,7 +1692,7 @@ implicit::NewtonResult PartitionOperator::advance_bdf(std::vector<double>& state
 
 // Обновляет собственные узлы на одной стадии интегратора.
 void PartitionOperator::update_owned(explicit_detail::Stage stage, std::vector<double>& start, double dt,
-                                     std::vector<double>& state, bool save_original) {
+                                     std::vector<double>& state, bool save_original, const std::vector<double>* backup) {
 #ifdef AERO_WITH_KOKKOS_GPU
     if (gpu_) {
 #ifdef AERO_HAS_TURBULENCE
@@ -1667,7 +1701,7 @@ void PartitionOperator::update_owned(explicit_detail::Stage stage, std::vector<d
             sa_apply(step,turbulence::Operation::Explicit);
         }
 #endif
-        gpu_->update(stage, dt, save_original);
+        gpu_->update(stage, dt, save_original, backup != nullptr);
         return;
     }
 #endif
@@ -1695,7 +1729,8 @@ void PartitionOperator::update_owned(explicit_detail::Stage stage, std::vector<d
     g.original=start.data();
     g.bad=&bad;
     host_parallel::ensure_runtime();
-    partition_detail::advance_rows<false>(host_parallel::Execution(),g,stage,dt,save_original,transport,sa);
+    const auto save = partition_detail::stage_save(save_original, g.original, backup ? backup->data() : nullptr);
+    partition_detail::advance_rows<false>(host_parallel::Execution(),g,stage,dt,save,transport,sa);
     if (bad!=~partition_detail::Index(0))
         throw std::domain_error("Invalid Euler stage state at global node " + std::to_string(ids_[bad]));
     gas_current_ = world_.size == 1;

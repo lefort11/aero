@@ -2,14 +2,67 @@
 // Очередь передаёт вызывающий тест, чтобы сохранить порядок внутри стадии.
 #define AERO_BUILD_DEVICE_WORK
 #include "device_cases.h"
+#include "../source/parallel/modules.h"
+#ifdef AERO_HAS_TURBULENCE
+#include "../source/turbulence/tests/sa_gradient_test.h"
+#endif
 #include "../source/implicit/roe_edge_jacobian.h"
 #include "../source/implicit/lf_edge_jacobian.h"
 #include "../source/parallel/device_execution.h"
 #include "../source/eulersolver/lax_friedrichs.h"
 #include "../source/eulersolver/roe.h"
 #include "../source/eulersolver/characteristic.h"
+#include "../source/residual/residual_detail.h"
 namespace aero {
 namespace device_tests {
+// Два отдельных ядра исключают объединение проверяемых выражений компилятором.
+template<bool reuse>
+struct FrozenRoeCase {
+    const Case* input;               // Узлы, реконструированные следы и нормаль каждой грани.
+    EulerFluxResult* output;         // По одному потоку и оценке скорости на тестовую грань.
+    residual_detail::Geometry grid;  // Значения параметров по умолчанию для одного чтения узлов.
+    // Устанавливает размерность теста и передаёт одинаковые следы штатному оператору.
+    KOKKOS_INLINE_FUNCTION void operator()(MeshIndex i) const {
+        using namespace residual_detail;
+        const auto& c=input[i];
+        auto g=grid;
+        g.dim=c.dimension;
+        g.options.gamma=c.gamma;
+        Surface face{0,1,0,{c.direction[0],c.direction[1],c.direction[2]},.8,0};
+        EdgeTraces traces{};
+        for(unsigned k=0;k<g.components();++k) {
+            traces.left[k]=c.aux_left[k];
+            traces.right[k]=c.aux_right[k];
+        }
+        euler_detail::InterfaceGas nodal;
+        EulerRoeBasis basis;
+        const bool ok=edge_gas(g,0,face,c.left,c.right,nodal) &&
+            (!reuse || euler_detail::build_roe_basis(g.dim,nodal.left,nodal.right,face.area,nodal.normal,c.gamma,&basis)==EulerStatus::Success) &&
+            finish_edge_flux(g,face,c.left,c.right,nodal,traces,nullptr,output[i],reuse ? &basis : nullptr);
+        if (!ok) output[i].components=0;
+    }
+};
+
+// Каждый вызов делает ровно один проход. Геометрия и настройки общие для обеих проверок.
+const char* frozen_roe_batch(const Case* input,EulerFluxResult* flux,MeshIndex count,bool reuse) {
+    residual_detail::Geometry grid{};
+    grid.options=ResidualOptions(ResidualVariables::Characteristic,ResidualSolver::Roe);
+    grid.options.upw_coeff=.8;
+    return device_work::on_device(nullptr,[&](const device_work::Execution& exec) {
+        if (reuse) device_work::for_indices(exec,"Aero test: cached Roe mean",count,FrozenRoeCase<true>{input,flux,grid});
+        else device_work::for_indices(exec,"Aero test: fresh Roe mean",count,FrozenRoeCase<false>{input,flux,grid});
+    });
+}
+#ifdef AERO_HAS_TURBULENCE
+// Каждый вариант вычисления читает собственные исходные данные в отдельном ядре.
+const char* sa_gradient_rows(unsigned mode,unsigned dimension,unsigned count,turbulence::test::GradientSample* output) {
+    return device_work::on_device(nullptr,[&](const device_work::Execution& exec) {
+        device_work::for_indices(exec,"Aero test: SA gradient",count,KOKKOS_LAMBDA(MeshIndex k) {
+            output[k]=turbulence::test::evaluate_gradient(mode,dimension,static_cast<unsigned>(k));
+        });
+    });
+}
+#endif
 // Входим через ту же функцию, которую будет вызывать сборщик матрицы на GPU.
 const char* edge_blocks(Case input, double area, double upwind, implicit::EdgeFluxJacobian* output, bool simplified, bool roe) {
     return device_work::on_device(nullptr, [&](const device_work::Execution& exec) {

@@ -4,6 +4,7 @@
 #include <sstream>
 #include <locale>
 #include "startup.h"
+#include "../io/field_precision.h"
 #include "../io/number_codec.h"
 #include "../io/lzma_stream.h"
 #include "../io/sha256.h"
@@ -96,21 +97,22 @@ void decode_node(const OwnedNode& n, const char* row, unsigned width, unsigned s
             samples[n.slot].set(j,read_real(row+component_offset(first+j)));
     }
     const auto begin = n.slot * width;
-    for (unsigned k = 0; k < width; ++k) {
-        state[begin + k] = read_real(row + component_offset(k));
-        if (initial) (*initial)[begin + k] = read_real(row + component_offset(width + k));
-        if (history.dt>0.) history.previous[begin+k] = read_real(row+component_offset(2*width+k));
-    }
+    // Компоненты каждого слоя лежат подряд. Тот же декодер обслуживает поля и restart на CPU и GPU.
+    field_codec::unpack(row + component_offset(0), state.data() + begin, width, FieldPrecision::Float64);
+    if (initial)
+        field_codec::unpack(row + component_offset(width), initial->data() + begin, width, FieldPrecision::Float64);
+    if (history.dt > 0.)
+        field_codec::unpack(row + component_offset(2*width), history.previous.data() + begin, width, FieldPrecision::Float64);
 }
 // Упаковывает состояние узла, историю и дополнительные поля.
 void encode_node(const OwnedNode& n, char* row, unsigned width, const double* state, const double* initial, const double* previous, const ScalarHistory* scalar, const diagnostic::Moments* samples) {
     store_word(row, n.id);
     store_word(row + id_bytes, n.representative);
-    for (unsigned k = 0; k < width; ++k) {
-        put_real(row + component_offset(k), state[k]);
-        put_real(row + component_offset(width + k), initial[k]);
-        if (previous) put_real(row + component_offset(2*width+k),previous[k]);
-    }
+    // Переносим слой узла в уже выделенную строку. Кодек учитывает порядок байтов машины.
+    field_codec::pack(row + component_offset(0), state, width, FieldPrecision::Float64);
+    field_codec::pack(row + component_offset(width), initial, width, FieldPrecision::Float64);
+    if (previous)
+        field_codec::pack(row + component_offset(2*width), previous, width, FieldPrecision::Float64);
     if(scalar) {
         const unsigned first=(previous?3u:2u)*width;
         put_real(row+component_offset(first),scalar->current[n.slot]);

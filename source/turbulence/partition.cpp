@@ -54,6 +54,7 @@ turbulence::Step PartitionOperator::sa_step() const {
     }
 #endif
     t.sa = aes.sa;
+    t.node_frequency = aes.explicit_ddes_frequency();
     t.filter = aes.nodal_filter();
     t.gas_nodes = aes.gas;
     t.cells = aes.cells;

@@ -10,6 +10,18 @@ namespace viscosity { struct Operator; }
 namespace turbulence { struct View; }
 namespace partition_detail {
 using residual_detail::Index;
+// Какие поля первая стадия SSPRK должна сохранить перед обновлением узла.
+enum class StageSave : unsigned char {
+    None,      // Эйлер или поздняя стадия SSPRK.
+    GasAndSa,  // Начала шага газа и SA записываются при обновлении строки.
+    SaOnly     // Полный снимок газа уже подготовлен для отката этой попытки.
+};
+// Один выбор на запуск CPU/GPU. Совпадение непустых адресов гарантирует, что
+// следующие стадии прочитают тот же U_n, который восстановит откат.
+inline StageSave stage_save(bool save_start, const double* original, const double* backup) {
+    if (!save_start) return StageSave::None;
+    return backup && original == backup ? StageSave::SaOnly : StageSave::GasAndSa;
+}
 // Указатели этого представления действительны на устройстве, выбранном данным MPI-процессом.
 struct Grid {
     // Связность и метрики для обхода контрольных объёмов.
@@ -127,16 +139,16 @@ AERO_HOST_DEVICE inline bool update_node(const residual_detail::Geometry& geomet
 template<bool fused_sa = false>
 KOKKOS_FORCEINLINE_FUNCTION bool advance_owned_node(const residual_detail::Geometry& geometry,
         const EulerFluxResult* flux, const double* volumes, const MeshIndex* owned, double* state,
-        double* original, Index k, explicit_detail::Stage stage, double dt, bool save,
+        double* original, Index k, explicit_detail::Stage stage, double dt, StageSave save,
         const viscosity::Operator* material, const turbulence::View* sa) {
 #ifdef AERO_HAS_TURBULENCE
     if (fused_sa) sa = material ? &material->sa : nullptr;
     if (sa && (!fused_sa || sa->active))
-        sa->advance_explicit(fused_sa || !owned ? k : owned[k],stage,dt,save);
+        sa->advance_explicit(fused_sa || !owned ? k : owned[k],stage,dt,save != StageSave::None);
 #else
     (void)sa;
 #endif
-    if (!update_node(geometry,flux,volumes,owned,state,original,k,stage,dt,save)) return false;
+    if (!update_node(geometry,flux,volumes,owned,state,original,k,stage,dt,save == StageSave::GasAndSa)) return false;
 #ifdef AERO_HAS_VISCOSITY
     if (material) material->prepare_gas(k,state,geometry.packed.gas);
 #else
@@ -172,7 +184,7 @@ struct RecordField {
 // Запускает обновление только собственных степеней свободы MPI-процесса.
 void check_newton_nodes(Grid grid);
 // Запускает GPU-обновление собственных узлов выбранной явной стадией.
-void update(Grid grid, explicit_detail::Stage stage, double dt, bool save_original);
+void update(Grid grid, explicit_detail::Stage stage, double dt, StageSave save);
 // Переносит выбранные узловые записи между полем и файлом по заданным смещениям.
 void transfer(RecordField field, const MeshIndex* ids, Index count, const double* input, double* output);
 }

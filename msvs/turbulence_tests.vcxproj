@@ -12,6 +12,7 @@
   <Import Project="kokkos_make.props" />
   <ItemGroup>
     <ClCompile Include="..\source\turbulence\tests\sa_tests.cpp" />
+    <ClInclude Include="..\source\turbulence\tests\sa_gradient_test.h" />
     <None Include="..\source\turbulence\tests.mk" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

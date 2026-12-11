@@ -66,7 +66,7 @@ AERO_DEVICE_ENTRY const char* aero_device_stage(explicit_detail::FieldStageUpdat
 AERO_DEVICE_ENTRY const char* aero_device_failed_nodes(const partition_detail::Grid&);
 // Обновляет собственные узлы подобласти одной явной стадией на GPU.
 AERO_DEVICE_ENTRY const char* aero_device_owned_stage(const partition_detail::Grid&, explicit_detail::Stage,
-                                                     double dt, bool save_original);
+                                                     double dt, partition_detail::StageSave save);
 // Упаковывает или распаковывает выбранные узловые записи на GPU.
 AERO_DEVICE_ENTRY const char* aero_device_records(const partition_detail::RecordField&, const MeshIndex* ids,
                                                  Index count, const double* input, double* output);

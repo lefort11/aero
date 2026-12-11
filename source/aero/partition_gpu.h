@@ -178,7 +178,7 @@ public:
 #endif
     void check_fluxes() { check_kernel("flux", true); }
     // Выполняет явную стадию собственных узлов и проверяет допустимость результата.
-    void update(explicit_detail::Stage stage, double dt, bool save_original);
+    void update(explicit_detail::Stage stage, double dt, bool save_original, bool backup_ready);
     // Собирает только собственные узлы раздела для отчёта или многостадийного шага.
     void download_owned(std::vector<double>& compact) const;
     // Копирует текущее поле с GPU в CPU-вектор.

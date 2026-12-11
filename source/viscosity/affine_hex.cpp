@@ -51,7 +51,7 @@ void prepare_interpolation(const Element &e, AffineHex &g) {
     }
 }
 // Штатный оператор хранит коэффициенты пар. Блок самого узла получается из нулевой суммы строки.
-PairMetric block(const Cell &c, const std::vector<PairMetric> &table, unsigned i, unsigned j) {
+PairMetric block(const Cell &c, const PairMetric* table, unsigned i, unsigned j) {
     PairMetric result{};
     for (unsigned k = 0; k < c.count; ++k)
         if (k != i && (i == j || k == j)) {
@@ -67,7 +67,7 @@ PairMetric block(const Cell &c, const std::vector<PairMetric> &table, unsigned i
 }
 // Выделяет из штатной геометрии AES часть оператора для отклонений от линейного поля.
 AffineHex make_affine_hex(const Element &e, const Cell &c, const MeanGradient &mean,
-                          const std::vector<PairMetric> &table) {
+                          const PairMetric* table) {
     AffineHex g{};
     choose_nodes(e, g);
     prepare_interpolation(e, g);

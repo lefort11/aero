@@ -6,8 +6,12 @@
 #include "../source/explicit/explicit_test_problem.h"
 #include "../source/cv/cv.h"
 namespace aero {
+namespace turbulence { namespace test { struct GradientSample; } }
 namespace implicit { struct EdgeFluxJacobian; }
 namespace device_tests {
+// Вычисляет контрольные узловые характеристики DDES и SA на выбранной карте.
+AERO_DEVICE_ENTRY const char* sa_gradient_rows(unsigned mode,unsigned dimension,unsigned count,
+                                               turbulence::test::GradientSample* output);
 // Запускает проверку сборки строк периодического оператора на GPU.
 AERO_DEVICE_ENTRY const char* periodic_rows(void* stream, ReconstructionStencilView stencil, const PeriodicEdge* edges, const double* field, double* output);
 // Вычисляет поток тестового газодинамического интерфейса.
@@ -36,6 +40,8 @@ struct Output {
 AERO_DEVICE_ENTRY const char* edge_blocks(Case input, double area, double upwind, implicit::EdgeFluxJacobian* output, bool simplified, bool roe);
 // Вычисляет один газодинамический интерфейс на GPU.
 AERO_DEVICE_ENTRY const char* one_interface(void* stream, const Case* input, Output* output);
+// Считает независимый пакет потоков Роу с исходным или готовым средним для побитовой проверки.
+AERO_DEVICE_ENTRY const char* frozen_roe_batch(const Case* input, EulerFluxResult* flux, MeshIndex count, bool reuse);
 // Вычисляет выбранный набор газодинамических тестов на GPU.
 AERO_DEVICE_ENTRY const char* evaluate(void* stream, TestProblem problem, double time, aero::ExplicitField field, double* residual);
 // Запускает пакетное тестовое ядро реконструкции.

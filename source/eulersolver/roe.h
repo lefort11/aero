@@ -6,6 +6,7 @@ namespace aero {
 namespace roe_detail {
 // Поток Роу равен полусумме физических потоков минус половина волновой диссипации.
 struct RoeFlux {
+    // Самостоятельный вызов решателя строит средний газ из переданного состояния грани.
     KOKKOS_FORCEINLINE_FUNCTION static EulerStatus combine(const euler_detail::FaceStates& face,
                                                 const euler_detail::InterfaceGas& gas, const double* fl,
                                                 const double* fr, double speed, EulerFluxResult* result, double entropy_fix=0.) {
@@ -13,6 +14,15 @@ struct RoeFlux {
         euler_detail::RoeAverage average;
         const auto status = euler_detail::average_roe_state(dimension, gas.left, gas.right, gas.normal, face.gamma, average);
         if (status != EulerStatus::Success) return status;
+        return combine_waves(face, gas.normal, average, fl, fr, speed, result, entropy_fix);
+    }
+
+    // Прикладывает диссипацию к скачку следов. Средний газ можно взять из уже
+    // проверенного узлового базиса. Акустические колонки вычисляются здесь в обоих случаях.
+    KOKKOS_FORCEINLINE_FUNCTION static EulerStatus combine_waves(const euler_detail::FaceStates& face,
+            const double* normal, const euler_detail::RoeAverage& average, const double* fl, const double* fr,
+            double speed, EulerFluxResult* result, double entropy_fix) {
+        const unsigned dimension = face.dimension;
         const unsigned count = dimension + 2;
         double jump[5] = {}, strength[5] = {};
         for (unsigned k = 0; k < count; ++k) {
@@ -24,16 +34,17 @@ struct RoeFlux {
         // Для диссипации нужны только две звуковые поправки. Полную матрицу на этом пути не храним.
         double momentum[3] = {};
         const double inverse_sound = inverse_value(average.sound_speed);
-        euler_detail::project_normal_waves(dimension, average.velocity, gas.normal, face.gamma, average.kinetic,
+        euler_detail::project_normal_waves(dimension, average.velocity, normal, face.gamma, average.kinetic,
                                            average.sound_speed, inverse_sound, jump, momentum, strength);
         if (!euler_detail::finite(strength[1]))
             return EulerStatus::NonFinite;
         EulerFluxResult output = {};
         output.components = count;
         const unsigned plus = count - 1;
-        const double transport = euler_detail::absolute(average.normal_speed);
-        const double left_speed = euler_detail::acoustic_modulus(average.normal_speed - average.sound_speed,entropy_fix*average.sound_speed);
-        const double right_speed = euler_detail::acoustic_modulus(average.normal_speed + average.sound_speed,entropy_fix*average.sound_speed);
+        const double normal_speed = average.normal_speed;
+        const double transport = euler_detail::absolute(normal_speed);
+        const double left_speed = euler_detail::acoustic_modulus(normal_speed - average.sound_speed,entropy_fix*average.sound_speed);
+        const double right_speed = euler_detail::acoustic_modulus(normal_speed + average.sound_speed,entropy_fix*average.sound_speed);
         // u·n лежит между u·n−c и u·n+c. Для CFL достаточно сравнить модули этих двух
         // звуковых скоростей с оценкой по левому и правому состояниям.
         output.max_wave_speed = left_speed > speed ? left_speed : speed;
@@ -47,7 +58,7 @@ struct RoeFlux {
         const double right_correction = (right_speed - transport) * strength[plus];
         for (unsigned r = 0; r < count; ++r) {
             double minus, plus_wave;
-            average.acoustic_row(r, dimension, gas.normal, minus, plus_wave);
+            average.acoustic_row(r, dimension, normal, minus, plus_wave);
             const double dissipation = transport * jump[r] +
                                        minus * left_correction + plus_wave * right_correction;
             output.flux[r] = 0.5 * fl[r] + 0.5 * fr[r] - (0.5 * face.upw_coeff) * dissipation;

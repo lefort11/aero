@@ -45,12 +45,17 @@ Element describe(const MeshPartition& part, const PeriodicPartition* seam, const
 
 // Подготавливает геометрию и коэффициенты одного элемента AES.
 Cell prepare_cell(GradientBuilder& gradients, const Element& e, unsigned dim, double gamma, double prandtl,
-                  std::vector<PairMetric>& metrics, MeanGradient* mean = nullptr) {
+                  PairMetricStorage& metrics, MeanGradient* mean = nullptr) {
     Cell cell{};
     cell.count = e.count;
     cell.inverse_count = 1. / e.count;
     gradients.prepare(e, dim, gamma, prandtl, cell, metrics, mean);
     return cell;
+}
+
+// Столько независимых диапазонов ячеек обрабатываем при сборке и упаковке метрик.
+MeshIndex metric_blocks(MeshIndex cells) {
+    return std::min<MeshIndex>(64,(cells+511)/512);
 }
 
 }
@@ -67,7 +72,7 @@ void Aes::prepare_local_cells(const MeshPartition& part, const PeriodicPartition
         const MeshIndex global = seam ? seam->ids[seam->node_dof[n]] : part.nodes[n];
         slots[n] = locate(global,0);
     }
-    const MeshIndex blocks = std::min<MeshIndex>(64, (mesh.cell_count + 511) / 512);
+    const MeshIndex blocks = metric_blocks(mesh.cell_count);
     // Каждой форме нужен один верхний треугольник. Сначала находим повторы
     // внутри блока и точную длину его диапазона в общей таблице.
     std::vector<MeshIndex> source_cell(mesh.cell_count), offsets(blocks+1);
@@ -173,33 +178,65 @@ void Aes::prepare_affine_filter_coordinates() {
 }
 #endif
 
+// Тепловой коэффициент извлекается до возврата страницы с исходной парой.
+void Aes::copy_pair_heat(MeshIndex end,bool release_metrics) {
+    // У координатной раскладки весь хвост может освободиться сразу. Копируем
+    // его частями, чтобы исходная таблица и весь массив тепла не жили одновременно.
+    while (pair_heat_.size()<end) {
+        const MeshIndex first=pair_heat_.size();
+        const MeshIndex count=std::min<MeshIndex>(end-first,1u<<20);
+        pair_heat_.resize(first+count);
+        parallel_for(count,[&](MeshIndex i) { pair_heat_[first+i]=metrics_[first+i].heat; });
+        if (release_metrics) metrics_.release_before(first+count);
+    }
+}
+
 // Коэффициенты тепла нужны газу и SA при обоих способах хранения геометрии.
 void Aes::prepare_compact_geometry() {
     compact_geometry_=true;
-    pair_heat_.resize(metrics_.size());
-    // Скаляр SA читает те же double, сохраняя прежний порядок суммирования.
-    parallel_for(metrics_.size(),[&](MeshIndex p) { pair_heat_[p]=metrics_[p].heat; });
+    // GPU-плану достаточно числа пар. Копируем их после выбора раскладки,
+    // когда очередная часть плотного массива уже может вернуться системе.
+    if (!gas_.empty()) {
+        pair_heat_.reserve(metrics_.size());
+        copy_pair_heat(metrics_.size(),false);
+    }
     prepare_gradient_tiles();
 }
 
 // Завершает подготовку и размещение геометрии вязкого оператора на устройстве.
 void Aes::finish_device_geometry() {
     const MeshIndex count=compact_geometry_ && !coordinate_geometry_ ? cells_.size() : affine_prefix_;
+    const bool release_metrics=compact_geometry_ && gas_.empty();
+    if (compact_geometry_) pair_heat_.reserve(metrics_.size());
     if (count) {
-        affine_.resize(count);
-        parallel_for(count,[&](MeshIndex e) {
-            Element element{};
-            std::copy_n(affine_input_[e].position,8,element.position);
-            affine_[e]=make_affine_hex(element,cells_[e],affine_input_[e].mean,metrics_);
-        });
+        const MeshIndex blocks=release_metrics ? metric_blocks(cells_.size()) : 1;
+        const auto boundary=[&](MeshIndex b) { return std::min<MeshIndex>(count,cells_.size()*b/blocks); };
+        // Одна форма может использоваться ячейками из разных диапазонов.
+        // Для каждого оставшегося суффикса запоминаем первую ещё нужную пару.
+        std::vector<MeshIndex> needed(blocks+1,metrics_.size());
+        for (MeshIndex b=blocks;b>1;--b) {
+            needed[b-1]=needed[b];
+            for (MeshIndex e=boundary(b-1);e<boundary(b);++e)
+                needed[b-1]=std::min(needed[b-1],cells_[e].first_pair);
+        }
+        affine_.reserve(count);
+        for (MeshIndex b=0;b<blocks && affine_.size()<count;++b) {
+            const auto first=boundary(b),end=boundary(b+1);
+            affine_.resize(end);
+            parallel_for(end-first,[&](MeshIndex i) {
+                const auto e=first+i;
+                Element element{};
+                std::copy_n(affine_input_[e].position,8,element.position);
+                affine_[e]=make_affine_hex(element,cells_[e],affine_input_[e].mean,metrics_.data());
+            });
+            if (release_metrics) copy_pair_heat(needed[b+1],true);
+        }
     }
-    // После выбора компактной раскладки тензоры напряжений на GPU задаются
-    // аффинными коэффициентами или координатами. Полная таблица нужна только
-    // при наличии рабочих полей CPU, где невязка всё ещё вычисляется по парам.
-    if (compact_geometry_ && gas_.empty()) {
+    if (compact_geometry_) copy_pair_heat(metrics_.size(),release_metrics);
+    if (release_metrics) {
         op_.stencil.pairs=nullptr;
         op_.stencil.pair_heat=pair_heat_.data();
-        std::vector<PairMetric>().swap(metrics_);
+        metrics_.clear_and_release();
     }
     release_device_geometry_input();
 }

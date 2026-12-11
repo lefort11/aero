@@ -214,6 +214,7 @@ struct MeanGradient {
     // Объём элемента для нормировки среднего градиента.
     double volume;
 };
+class PairMetricStorage;
 // Подготавливает геометрические коэффициенты вязких градиентов.
 class GradientBuilder {
 public:
@@ -226,7 +227,10 @@ public:
     // Вычисляет геометрические и транспортные коэффициенты градиента одного элемента.
     void prepare(const Element&, unsigned dimension, double gamma, double prandtl,
                  Cell&, std::vector<PairMetric>&, MeanGradient* mean = nullptr);
+    void prepare(const Element&, unsigned dimension, double gamma, double prandtl,
+                 Cell&, PairMetricStorage&, MeanGradient* mean = nullptr);
 private:
+    template<class Pairs> void prepare_cached(const Element&, unsigned, double, double, Cell&, Pairs&, MeanGradient*);
     // Общие градиенты и парные коэффициенты элементов одной геометрической формы.
     struct Shape {
         // Метрики среднего градиента данной формы.

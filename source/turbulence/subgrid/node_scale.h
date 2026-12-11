@@ -196,7 +196,8 @@ struct NodeScale {
     // Узловой градиент скорости по теореме Гаусса. На внутренней площадке
     // берём полусумму скоростей концов, на граничной — значение самого узла.
     template<class Gas>
-    AERO_HOST_DEVICE double gradient(MeshIndex n,unsigned dim,const Gas* gas,VelocityGradient& grad) const {
+    AERO_HOST_DEVICE double gradient(MeshIndex n,unsigned dim,const Gas* gas,VelocityGradient& grad,
+                                     double* stage_frequency=nullptr) const {
         const auto row=graph.row(n);
         double speed=0.,area=0.;
         for (auto k=row.first;k<row.end;++k) {
@@ -213,8 +214,12 @@ struct NodeScale {
         }
         // Девять производных в 3D используют один объём. Прямое деление
         // сохраняет диапазон для ячеек, у которых обратный объём переполняется.
-        if (volume[n]>=DBL_MIN) {
-            const double inverse=reciprocal(volume[n]);
+        const bool scale_by_inverse=volume[n]>=DBL_MIN;
+        const double inverse=(scale_by_inverse || stage_frequency) ? reciprocal(volume[n]) : 0.;
+        // Частота SA строится из интегралов производных. Записываем её до
+        // масштабирования тензора точно с тем же множителем, что и в строке переноса.
+        if (stage_frequency) stage_frequency[n]=production_frequency(dim,grad,inverse);
+        if (scale_by_inverse) {
             for (unsigned i=0;i<dim;++i) for(unsigned j=0;j<dim;++j) grad(i,j)*=inverse;
         } else {
             for (unsigned i=0;i<dim;++i) for(unsigned j=0;j<dim;++j) grad(i,j)/=volume[n];

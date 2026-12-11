@@ -1,11 +1,91 @@
 #include "grad.h"
+#include "pair_metric_storage.h"
 #include "volume_simplices.h"
 #include "../mesh/mesh.h"
 #include <algorithm>
 #include <cmath>
+#include <system_error>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__linux__)
+#include <cerrno>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace aero {
 namespace viscosity {
+namespace metric_pages {
+bool use_mapping(std::size_t bytes) {
+#if defined(_WIN32) || defined(__linux__)
+    return bytes >= 1024*1024;
+#else
+    (void)bytes;
+    return false;
+#endif
+}
+
+void* map(std::size_t bytes) {
+#ifdef _WIN32
+    if (void* p=VirtualAlloc(nullptr,bytes,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE)) return p;
+#elif defined(__linux__)
+    void* p=mmap(nullptr,bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if (p!=MAP_FAILED) return p;
+#else
+    (void)bytes;
+#endif
+    throw std::bad_alloc();
+}
+
+void unmap(void* ptr,std::size_t bytes) noexcept {
+#ifdef _WIN32
+    (void)bytes;
+    VirtualFree(ptr,0,MEM_RELEASE);
+#elif defined(__linux__)
+    munmap(ptr,bytes);
+#else
+    (void)ptr;
+    (void)bytes;
+#endif
+}
+
+// first_byte — конец ранее освобождённых страниц. Округляем только конец
+// нового префикса, чтобы соседняя ячейка могла дочитать всю свою метрику.
+std::size_t discard(void* ptr,std::size_t first_byte,std::size_t end_byte) {
+#if defined(_WIN32) || defined(__linux__)
+    static const std::size_t page=[]() -> std::size_t {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        return info.dwPageSize;
+#else
+        const long size=sysconf(_SC_PAGESIZE);
+        if (size<=0) throw std::runtime_error("AES: cannot determine page size");
+        return static_cast<std::size_t>(size);
+#endif
+    }();
+    const auto end=end_byte/page*page;
+    if (first_byte<end) {
+        auto* start=static_cast<unsigned char*>(ptr)+first_byte;
+#ifdef _WIN32
+        if (!VirtualFree(start,end-first_byte,MEM_DECOMMIT))
+            throw std::system_error(static_cast<int>(GetLastError()),std::system_category(),"AES: VirtualFree");
+#else
+        if (madvise(start,end-first_byte,MADV_DONTNEED)!=0)
+            throw std::system_error(errno,std::generic_category(),"AES: madvise");
+#endif
+    }
+    return end;
+#else
+    (void)ptr;
+    (void)first_byte;
+    return end_byte;
+#endif
+}
+}
 namespace {
 // Сохраняем только 28 различных пар восьми вершин. Для каждой пары подряд лежат 9 производных.
 using PairProducts = FixedTensor<double,28,3,3>;
@@ -144,8 +224,9 @@ void GradientBuilder::build_metrics(const Element& element, unsigned dim, double
 }
 
 // Вычисляет геометрические и транспортные коэффициенты градиента одного элемента.
-void GradientBuilder::prepare(const Element& element, unsigned dim, double gamma, double prandtl,
-                             Cell& cell, std::vector<PairMetric>& pairs, MeanGradient* mean) {
+template<class Pairs>
+void GradientBuilder::prepare_cached(const Element& element, unsigned dim, double gamma, double prandtl,
+                                     Cell& cell, Pairs& pairs, MeanGradient* mean) {
     const auto key = shape_key(element,dim);
     auto found = shapes_.find(key);
     if (found != shapes_.end() && mean && !found->second.mean.volume) {
@@ -164,6 +245,15 @@ void GradientBuilder::prepare(const Element& element, unsigned dim, double gamma
     if (mean) *mean = found->second.mean;
     cell.first_pair = found->second.first_pair;
     std::copy_n(found->second.diffusion.begin(),cell.count,cell.diffusion);
+}
+
+void GradientBuilder::prepare(const Element& element,unsigned dim,double gamma,double prandtl,
+                              Cell& cell,std::vector<PairMetric>& pairs,MeanGradient* mean) {
+    prepare_cached(element,dim,gamma,prandtl,cell,pairs,mean);
+}
+void GradientBuilder::prepare(const Element& element,unsigned dim,double gamma,double prandtl,
+                              Cell& cell,PairMetricStorage& pairs,MeanGradient* mean) {
+    prepare_cached(element,dim,gamma,prandtl,cell,pairs.values_,mean);
 }
 }
 }

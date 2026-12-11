@@ -12,10 +12,10 @@ void check_newton_nodes(Grid g) {
     device_work::check(device_work::aero_device_failed_nodes(g));
 }
 // Запускает GPU-обновление собственных узлов выбранной явной стадией.
-void update(Grid g, explicit_detail::Stage stage, double dt, bool save_original) {
+void update(Grid g, explicit_detail::Stage stage, double dt, StageSave save) {
     if (!g.owned_count)
         return;
-    device_work::check(device_work::aero_device_owned_stage(g, stage, dt, save_original));
+    device_work::check(device_work::aero_device_owned_stage(g, stage, dt, save));
 }
 // Список индексов определяет порядок значений в сообщении соседнему процессу.
 void transfer(RecordField field, const MeshIndex* ids, Index count, const double* input, double* output) {

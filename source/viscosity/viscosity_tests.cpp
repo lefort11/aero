@@ -113,12 +113,9 @@ void check_coordinate_pairs(const viscosity::Aes& aes,MeshIndex nodes,bool share
     }
 }
 
-// В короткой сетке из 12 узлов свободных строк невязки не хватает на тензоры
-// даже одной ячейки. Четыре копии дают 48 реальных узлов и место для одной
-// ячейки в плитке. В каждой копии сохраняются общие грани разных типов.
-Mesh tiled_mixed_mesh(const Mesh& seed, unsigned copies = 4) {
+// Разносит копии сетки по x, сохраняя порядок узлов, граней и ячеек внутри каждой копии.
+MeshData tiled_mesh_data(const MeshData& data, unsigned copies) {
     MeshData mesh;
-    const auto& data=seed.data();
     mesh.dimension=data.dimension;
     mesh.patch_names=data.patch_names;
     // Дополняет тестовую структуру вязкого оператора строками связности.
@@ -139,7 +136,7 @@ Mesh tiled_mixed_mesh(const Mesh& seed, unsigned copies = 4) {
         for (auto i:data.boundary_faces) mesh.boundary_faces.push_back(faces+i);
         mesh.boundary_patch.insert(mesh.boundary_patch.end(),data.boundary_patch.begin(),data.boundary_patch.end());
     }
-    return Mesh(std::move(mesh));
+    return mesh;
 }
 
 // Сверяем размеры строк и сами коэффициенты нескольких блоков с последовательной
@@ -150,7 +147,7 @@ void check_parallel_metrics(const Processes& world) {
     const auto seed = local_partition(Mesh(std::move(data)));
     // При 8204 ячейках границы блоков проходят через разные типы элементов.
     // Использование локального смещения вместо общего тогда меняет коэффициенты.
-    const auto repeated = local_partition(tiled_mixed_mesh(seed.mesh,2051));
+    const auto repeated = local_partition(Mesh(tiled_mesh_data(seed.mesh.data(),2051)));
     const auto prepare = [&](viscosity::Aes& aes, const MeshPartition& part) {
         ViscositySettings settings;
         settings.law = "normal";
@@ -183,7 +180,8 @@ void check_parallel_metrics(const Processes& world) {
 // Пирамида идёт первой, поэтому у следующих ячеек смещение уже отлично от 8*e.
 void check_mixed_coordinates(const Processes& world,bool implicit,bool renumbered=false,bool tiled=false) {
     auto mesh=Mesh::read("qa/cases/mixed_3d/grid.mesh");
-    const auto part=local_partition(tiled ? tiled_mixed_mesh(mesh) : std::move(mesh));
+    // Четыре копии дают 48 узлов и место для одной ячейки в рабочей плитке.
+    const auto part=local_partition(tiled ? Mesh(tiled_mesh_data(mesh.data(),4)) : std::move(mesh));
     const auto nodes=part.mesh.view().node_count;
     ViscositySettings settings;
     settings.law="normal";
@@ -335,7 +333,7 @@ void check_affine_hex(double thickness) {
     std::vector<PairMetric> pairs;
     GradientBuilder builder;
     builder.prepare(e,3,gas_gamma,prandtl,cell,pairs,&mean);
-    const auto reduced=make_affine_hex(e,cell,mean,pairs);
+    const auto reduced=make_affine_hex(e,cell,mean,pairs.data());
     for(unsigned i=0;i<8;++i) for(unsigned j=0;j<8;++j) if(i!=j) {
         const auto& full=pairs[cell.pair_index(i,j)];
         const auto compact=reduced.metric(i,j,full.heat);
@@ -344,31 +342,73 @@ void check_affine_hex(double thickness) {
     }
 }
 
-// Загрузка на GPU использует полную таблицу либо аффинную геометрию с теми же тепловыми коэффициентами.
-void check_device_metric_storage(const Processes& world,const MeshPartition& hex) {
+// Каждая пятая ячейка повторяет форму и снова читает старую строку пар.
+// Остальные формы различны, чтобы аффинное представление было выгодно на этой сетке.
+MeshPartition deformed_hex_copies(const MeshPartition& hex) {
+    const unsigned copies=8201;
+    auto seed=hex.mesh.data();
+    for (double& x:seed.x) x=std::round(x*64.)/64.;
+    auto data=tiled_mesh_data(seed,copies);
+    for (unsigned c=0;c<copies;++c) {
+        if (c%5) data.z[c*8+7]+=static_cast<double>(c)/32768.;
+    }
+    return local_partition(Mesh(std::move(data)));
+}
+
+// Сверяет загруженные коэффициенты с полной таблицей CPU на одной ячейке и на нескольких блоках.
+void check_device_metric_storage(const Processes& world,const MeshPartition& part) {
+    const auto nodes=part.nodes.size();
     ViscositySettings settings;
     settings.law="normal";
     settings.reynolds=9.;
     settings.prandtl=.72;
-    const auto nodes=hex.mesh.view().node_count;
-    for (bool compact : {false,true}) {
+    const auto prepare=[&](viscosity::Aes& aes) {
+        aes.prepare(part,nullptr,{},world,settings,1.4,.75,nodes,[](MeshIndex n,int){return n;});
+    };
+    viscosity::Aes reference;
+    prepare(reference);
+    const auto& cpu=reference.view();
+    if (cpu.cell_count>5)
+        aero_test::require(cpu.cells[5].first_pair==cpu.cells[0].first_pair &&
+                           cpu.cells[5].first_pair<cpu.cells[4].first_pair,"reused AES pair range");
+    const auto check=[&](bool compact,bool keep_host) {
         viscosity::Aes aes;
         aes.prepare_device_geometry();
-        aes.prepare(hex,nullptr,{},world,settings,1.4,.75,nodes,[](MeshIndex n,int){return n;});
-        const auto& host=aes.view();
-        const auto expected=host.stencil.metric(host.cells[0],0,1);
-        if (compact) aero_test::require(aes.use_affine_geometry(),"compact AES on a single hexahedron");
+        prepare(aes);
+        if (keep_host) aes.allocate_host(nodes);
+        if (compact) aero_test::require(aes.use_affine_geometry(),"compact AES on deformed hexahedra");
         aes.finish_device_geometry();
-        aero_test::require((host.stencil.pairs==nullptr)==compact,"dense AES metrics retained only for dense upload");
-        near(host.stencil.heat(host.cells[0],0,1),expected.heat,"host pair heat after GPU geometry preparation");
+        const auto& host=aes.view();
+        aero_test::require((host.stencil.pairs!=nullptr)==(!compact || keep_host),"host AES metric storage");
         GeometryProbe probe;
         const auto uploaded=aes.upload(probe,nodes);
-        const double heat=uploaded.stencil.heat(uploaded.cells[0],0,1);
-        const auto pair=compact ? uploaded.affine[0].metric(0,1,heat) : uploaded.stencil.metric(uploaded.cells[0],0,1);
-        near(heat,expected.heat,"uploaded pair heat");
-        for (unsigned m=0;m<3;++m) for (unsigned n=0;n<3;++n)
-            near(pair.stress(m,n),expected.stress(m,n),"uploaded pair stress");
-    }
+        aero_test::require(uploaded.cell_count==cpu.cell_count && (uploaded.affine!=nullptr)==compact,"uploaded AES layout");
+        for (MeshIndex c=0;c<cpu.cell_count;++c) {
+            const auto src=cpu.cells[c], dst=uploaded.cells[c];
+            for (unsigned i=0;i<8;++i) {
+                aero_test::require(dst.node[i]==src.node[i],"uploaded AES vertex");
+                for (unsigned j=i+1;j<8;++j) {
+                    const auto& expected=cpu.stencil.metric(src,i,j);
+                    if (host.stencil.pairs)
+                        aero_test::require(!std::memcmp(&host.stencil.metric(host.cells[c],i,j),&expected,sizeof(expected)),
+                                           "retained host AES metric");
+                    const double heat=uploaded.stencil.heat(dst,i,j);
+                    aero_test::require(heat==expected.heat && host.stencil.heat(host.cells[c],i,j)==heat,"AES pair heat");
+                    if (compact) {
+                        const auto pair=uploaded.affine[c].metric(i,j,heat);
+                        for (unsigned m=0;m<3;++m) for (unsigned n=0;n<3;++n)
+                            near(pair.stress(m,n),expected.stress(m,n),"compact AES stress");
+                    } else {
+                        aero_test::require(!std::memcmp(&uploaded.stencil.metric(dst,i,j),&expected,sizeof(expected)),
+                                           "dense AES upload");
+                    }
+                }
+            }
+        }
+    };
+    check(false,false);
+    check(true,false);
+    check(true,true);
 }
 
 // При x = X + s*Y на квадрате вклад противоположной вершины в лапласиан равен s
@@ -624,6 +664,7 @@ int main(int argc, char** argv) {
             {{3,2,1,0},{4,5,6,7},{0,1,5,4},{1,2,6,5},{2,3,7,6},{3,0,4,7}});
         check_element(world,hex,1.);
         check_device_metric_storage(world,hex);
+        check_device_metric_storage(world,deformed_hex_copies(hex));
         std::cout << "AES fluxes, LF+AES Jacobian columns and conservation passed on all seven element types.\n";
         return 0;
     } catch (const std::exception& error) {

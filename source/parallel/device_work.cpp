@@ -83,7 +83,7 @@ const char* aero_device_failed_nodes(const partition_detail::Grid& input) {
 }
 // Обновляет собственные узлы подобласти одной явной стадией на GPU.
 const char* aero_device_owned_stage(const partition_detail::Grid& input, explicit_detail::Stage stage,
-                                    double dt, bool save) {
+                                    double dt, partition_detail::StageSave save) {
     const auto g = input;
     return on_device(nullptr, [&](const Execution& exec) {
         const viscosity::Operator* material = nullptr;

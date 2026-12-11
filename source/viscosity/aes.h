@@ -1,5 +1,6 @@
 #pragma once
 #include "transport.h"
+#include "pair_metric_storage.h"
 #include "settings.h"
 #include "../aero/mpi_periodic.h"
 #include "../residual/residual.h"
@@ -81,7 +82,10 @@ public:
     }
 #endif
     // Для резервного размещения сохраняем геометрию на хосте до проверки свободной памяти.
-    void prepare_device_geometry() { keep_affine_input_=true; }
+    void prepare_device_geometry() {
+        keep_affine_input_=true;
+        metrics_.enable_page_release();
+    }
     // Переключает вычисление на компактное представление аффинных гексаэдров.
     bool use_affine_geometry();
     // Исходная нумерация вершин повторяется на многих элементах. Только список из
@@ -174,8 +178,11 @@ public:
             g.tetra.volume_factors=storage.template allocate<double>(24*g.tetra.cached_cells);
 #endif
         }
-        g.stencil.pairs=compact_geometry_ ? nullptr : storage.upload(metrics_);
-        g.stencil.pair_heat=storage.upload(pair_heat_);
+        g.stencil.pairs=compact_geometry_ ? nullptr : storage.allocate(metrics_.size(),metrics_.data());
+        // При подборе раскладки известна длина таблицы. Сами коэффициенты
+        // заполняются при окончательной сборке компактной геометрии.
+        const auto heat_count=pair_heat_.empty() ? metrics_.size() : pair_heat_.size();
+        g.stencil.pair_heat=compact_geometry_ ? storage.template allocate<double>(heat_count,pair_heat_.data()) : nullptr;
         g.offsets = upload_indices(storage,offsets_.size(),offsets_.data());
         g.incidence = upload_indices(storage,incidence_.size(),incidence_.data());
         g.gas = scratch ? scratch->gas : storage.template allocate<Gas>(state_nodes);
@@ -268,6 +275,8 @@ private:
     bool compact_geometry_=false; // Выбирает раскладку до выделения таблицы на CPU.
     // Коэффициенты тепла нужны газу и SA при обоих способах хранения геометрии.
     void prepare_compact_geometry();
+    // Дописывает тепловые коэффициенты до end и при необходимости возвращает страницы полных метрик.
+    void copy_pair_heat(MeshIndex end,bool release_metrics);
     // Используется координатная геометрия и выполнено ли условие однородной гексаэдральной сетки.
     bool coordinate_geometry_=false, coordinate_all_hex_=false;
     bool implicit_coordinates_=false; // При BDF рабочее место приоритетно отдаём якобиану и предобуславливателю.
@@ -347,7 +356,7 @@ private:
 #endif
     // Метрики и связность ячеек на CPU.
     std::vector<Cell> cells_;
-    std::vector<PairMetric> metrics_; // Различающиеся геометрические коэффициенты.
+    PairMetricStorage metrics_; // Различающиеся геометрические коэффициенты.
     std::vector<MeshIndex> offsets_, incidence_; // Строка узла содержит номера элементов и местные номера вершин.
     // Узловые примитивные величины для вязкого оператора.
     std::vector<Gas> gas_;

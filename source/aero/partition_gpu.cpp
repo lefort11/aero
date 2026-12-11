@@ -361,9 +361,10 @@ void PartitionGpu::viscous_fluxes(viscosity::Evaluation phase,bool collect_cfl) 
 }
 #endif
 // Выполняет явную стадию собственных узлов и проверяет допустимость результата.
-void PartitionGpu::update(explicit_detail::Stage stage, double dt, bool save_original) {
+void PartitionGpu::update(explicit_detail::Stage stage, double dt, bool save_original, bool backup_ready) {
     if (grid_.failed_count) reset_failed_count();
-    partition_detail::update(grid_, stage, dt, save_original);
+    const auto save = partition_detail::stage_save(save_original, grid_.original, backup_ready ? accepted_state_ : nullptr);
+    partition_detail::update(grid_, stage, dt, save);
     check_kernel("invalid stage state");
     gas_current_ = !grid_.owned;
 }

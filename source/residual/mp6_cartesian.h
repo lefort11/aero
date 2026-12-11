@@ -47,7 +47,7 @@ struct FaceMomentumAxes {
 // left и right на входе содержат обычные декартовы приращения MP5 или MPWENO5.
 // Рассчитываем добавку к ним в осях грани. Для состояния общий вес относится
 // к плотности, нормальному импульсу и энергии. Для потока — к потокам этих величин.
-template<bool weno>
+template<bool weno,unsigned fixed_dimension=0>
 AERO_HOST_DEVICE inline void correct_cartesian_pair(const FaceMomentumAxes& axes, const FixedMatrix<double,5,5>& slopes,
                                                    Mp5Settings settings, double h, double* left, double* right) {
     FixedMatrix<double,5,5> local_slopes;
@@ -57,7 +57,7 @@ AERO_HOST_DEVICE inline void correct_cartesian_pair(const FaceMomentumAxes& axes
     axes.to_local(left, local_left);
     axes.to_local(right, local_right);
     // На входе у ограничителя базовые приращения в осях грани, на выходе — только добавка.
-    mp6::reconstruct<weno, true>(local_slopes, axes.dimension+2, settings, h, local_left, local_right);
+    mp6::reconstruct<weno,true,5,5,fixed_dimension>(local_slopes, axes.dimension+2, settings, h, local_left, local_right);
     axes.add_local_correction(local_left, left);
     axes.add_local_correction(local_right, right);
 }

@@ -129,9 +129,15 @@ public:
                                      owned_volumes.data(), run.background));
     }
 
-    // На GPU многостадийная схема хранит промежуточные поля на карте. На CPU нужен рабочий буфер.
+    // В прямой нумерации собственная строка k совпадает со строкой k полного
+    // снимка. На разделённой сетке полный снимок включает ещё и соседние узлы.
+    bool host_stages_use_backup() const {
+        return run_.stabilization.active() && world_.size == 1 && op_.owned.size() == op_.state_nodes();
+    }
+
+    // Выделяет компактный буфер отчёта или стадий, которым нужен отдельный U_n.
     void prepare_storage(bool use_cuda, unsigned width) {
-        if ((!use_cuda && stages_.count > 1) || report_) {
+        if ((!use_cuda && stages_.count > 1 && !host_stages_use_backup()) || report_) {
             auto values=op_.owned.size()*width;
 #ifdef AERO_WITH_KOKKOS_GPU
             if (device_steady_report()) values=SteadyReport::partial_size(values);
@@ -623,7 +629,11 @@ private:
         // Для выходного состояния следующая сборка понадобится один раз.
         accepted_fluxes_ = false;
         WallTimer timer(timing.counter(SolverTimings::Update));
-        op_.update_owned(stage.formula, owned_state_, step.dt, fields_.current, stage.save_start_for_later());
+        // copy_backup завершён перед входом в интегратор. Полный снимок читается
+        // все три стадии; отчёт по-прежнему использует только свой рабочий вектор.
+        auto& start = host_stages_use_backup() ? backup_ : owned_state_;
+        op_.update_owned(stage.formula, start, step.dt, fields_.current, stage.save_start_for_later(),
+                         run_.stabilization.active() ? &backup_ : nullptr);
     }
 
     PartitionOperator& op_;              // Потоки, обновление узлов и обмен с соседями.

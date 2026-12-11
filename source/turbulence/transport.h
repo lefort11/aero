@@ -12,6 +12,7 @@ namespace turbulence {
 // Все индексы и указатели относятся к одной подобласти и одному исполнителю.
 struct Transport {
     bool collect_cfl=true; // Внутренней явной стадии нужен только остаток при известном dt.
+    const double* node_frequency=nullptr; // Частота из узлового фильтра текущей явной стадии DDES.
     // Узловая оценка масштаба турбулентности.
     NodalFilter filter;
     GasFaces gas_faces; // При компактном размещении SA не хранит вторую таблицу тех же граней.
@@ -184,7 +185,7 @@ struct Transport {
     }
     // Схема первого порядка по потоку массы сохраняет постоянное nu_tilde и при
     // переменной плотности. На втекании используем набегающий поток, на вытекании — значение узла.
-    template <bool reuse_gas, bool host, bool axial,bool shared=false>
+    template <bool reuse_gas, bool host, bool axial,bool shared=false,bool from_node_filter=false>
     AERO_HOST_DEVICE void assemble_sa_row(MeshIndex k, bool save_rotation) const {
         const auto i = node(k);
         // Первый обход на новом газе собирает длину DDES в том же узле, где
@@ -239,7 +240,7 @@ struct Transport {
                     diagonal += outward / w;
             }
             double jump_u[3]{};
-            if (!reuse_gas && edge)
+            if (!reuse_gas && !from_node_filter && edge)
                 for (unsigned n=0;n<dim;++n) jump_u[n]=gas_nodes[j].velocity[n]-gas.velocity[n];
             // На осевой площадке ненулевая только одна колонка градиента.
             const unsigned first=axial ? compact.side_axis%4 : 0;
@@ -247,7 +248,7 @@ struct Transport {
             for (unsigned m=first;m<end;++m) {
                 const double area=axial ? compact.area : face->area[m];
                 dw[m]+=area*jump;
-                if (!reuse_gas && edge)
+                if (!reuse_gas && !from_node_filter && edge)
                     for (unsigned n=0;n<dim;++n) velocity_gradient(n,m)+=area*jump_u[n];
             }
         }
@@ -264,7 +265,7 @@ struct Transport {
         diffusion*=inverse_density;
         diagonal+=diffusion_diagonal*inverse_density;
         // Пока Ньютон уточняет только рабочую вязкость, поле скорости неизменно.
-        const double frequency=reuse_gas ? sa.frequency[i] :
+        const double frequency=reuse_gas ? sa.frequency[i] : from_node_filter ? node_frequency[i] :
             production_frequency(dim,velocity_gradient,inv_volume);
         if (!reuse_gas && save_rotation)
             sa.frequency[i] = frequency;
@@ -282,11 +283,11 @@ struct Transport {
     }
     // Геометрия площадок едина для всей подобласти. У осевой площадки
     // нужна одна компонента площади, у произвольной — все компоненты.
-    template<bool reuse_gas,bool host=false>
+    template<bool reuse_gas,bool host=false,bool from_node_filter=false>
     AERO_HOST_DEVICE void residual(MeshIndex k,bool save_rotation) const {
-        if (!host && !sa.face_rows) assemble_sa_row<reuse_gas,host,false,true>(k,save_rotation);
-        else if (sa.axis_faces) assemble_sa_row<reuse_gas,host,true>(k,save_rotation);
-        else assemble_sa_row<reuse_gas,host,false>(k,save_rotation);
+        if (!host && !sa.face_rows) assemble_sa_row<reuse_gas,host,false,true,from_node_filter>(k,save_rotation);
+        else if (sa.axis_faces) assemble_sa_row<reuse_gas,host,true,false,false>(k,save_rotation);
+        else assemble_sa_row<reuse_gas,host,false,false,from_node_filter>(k,save_rotation);
     }
 };
 enum class Operation {

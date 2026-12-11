@@ -146,6 +146,16 @@ struct Operator {
     AERO_HOST_DEVICE bool uses_node_vtm() const {
         return les.scale==turbulence::Scale::Sla && les.switch_on_vtm;
     }
+    // Возвращает свободный слой явной схемы для частоты производства SA.
+    // Узловой фильтр и полная строка SA используют одну геометрию, скорости и объём.
+    // Осевые строки пропускают нулевые компоненты. В MPI потребителями
+    // являются только владельцы узлов, у них обе сборки обходят всю строку.
+    // Отдельная frequency означает, что предыдущий слой принадлежит неявному шагу.
+    AERO_HOST_DEVICE double* explicit_ddes_frequency() const {
+        if (!sa.active || !(c_des>0.) || !node_scale.active || skip_ddes_filter
+            || sa.axis_faces || sa.frequency) return nullptr;
+        return sa.previous;
+    }
     // Предвычисленные метрики элементов для фильтра.
     const turbulence::FilterCell* filters;
     const turbulence::FilterExtent* filter_extents; // Для упакованного GPU-фильтра нужны только размеры и координаты.
@@ -409,7 +419,7 @@ struct Operator {
         }
         if (!(node_scale.volume[n]>0.)) return;
         turbulence::VelocityGradient grad{};
-        const double floor=node_scale.gradient(n,dim,gas,grad);
+        const double floor=node_scale.gradient(n,dim,gas,grad,ddes ? explicit_ddes_frequency() : nullptr);
         const double magnitude=turbulence::normalize_gradient(grad);
         const turbulence::NodeScale::Extent extent{node_scale,n,dim};
         const auto sample=turbulence::filter_scale(grad,extent,0,les,magnitude>0. ? floor/magnitude : 0.);

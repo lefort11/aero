@@ -46,6 +46,8 @@ struct EulerRoeBasis {
     // Проверяет или возвращает коэффициент диссипативной части потока.
     AERO_HOST_DEVICE double coefficient(unsigned row, unsigned wave) const { return right[5 * row + wave]; }
     double eigenvalues[5]; // Скорости волн в порядке: звук−, энтропия, сдвиговые волны, звук+.
+    // Собственное значение энтропийной волны равно проекции средней скорости на нормаль.
+    AERO_HOST_DEVICE double transport_speed() const { return eigenvalues[1]; }
 };
 
 namespace euler_detail {
@@ -331,6 +333,17 @@ struct RoeAverage {
     double kinetic;       // Кинетическая энергия единицы массы.
     double normal_speed;  // Скорость переноса u·n по нормали ребра.
 
+    // Берёт средние параметры, уже вычисленные на том же ребре. Акустические
+    // колонки поток собирает сам, сохраняя исходные округления при FMA на GPU.
+    AERO_HOST_DEVICE static RoeAverage from_basis(const EulerRoeBasis& basis) {
+        RoeAverage gas{};
+        for (unsigned k=0;k<basis.dimension;++k) gas.velocity[k]=basis.velocity[k];
+        gas.enthalpy=basis.enthalpy;
+        gas.sound_speed=basis.sound_speed;
+        gas.kinetic=basis.kinetic_energy();
+        gas.normal_speed=basis.transport_speed();
+        return gas;
+    }
     // Компоненты энтропийной волны в порядке: масса, импульс, энергия.
     AERO_HOST_DEVICE double entropy_row(unsigned row, unsigned dimension) const {
         return row == 0 ? 1 : (row == dimension + 1 ? kinetic : velocity[row - 1]);

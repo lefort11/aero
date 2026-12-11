@@ -1,9 +1,69 @@
 #include "../transport.h"
 #include "../convection.h"
+#include "sa_gradient_test.h"
+#ifdef AERO_WITH_KOKKOS_GPU
+#include "../../../tests/device_cases.h"
+#include "../../../tests/device_test_buffer.h"
+#endif
 #include "../../../tests/test_checks.h"
+#include <cstring>
 #include <iostream>
 #include <vector>
 using namespace aero::turbulence;
+// На каждом исполнителе отдельными запусками считаем прежнюю и обновлённую строки.
+// Сравниваем и знак нуля. Поля физического состояния меняются с номером примера.
+void test_node_production_frequency(bool device) {
+    using namespace aero::turbulence::test;
+    constexpr unsigned samples=257;
+    bool correct=true;
+    const double GradientSample::*columns[]={&GradientSample::frequency,&GradientSample::grid_length,
+        &GradientSample::gradient_norm,&GradientSample::rate,&GradientSample::diagonal};
+    const char* names[]={"frequency","grid_length","gradient_norm","rate","diagonal"};
+    for (unsigned dimension=1;dimension<=3;++dimension) {
+        std::vector<GradientSample> previous(samples),current(samples);
+        for (unsigned mode=0;mode<2;++mode) {
+#ifdef AERO_WITH_KOKKOS_GPU
+            if (device) {
+                aero_test::DeviceBuffer<GradientSample> rows(samples);
+                const char* error=aero::device_tests::sa_gradient_rows(mode,dimension,samples,rows.data);
+                if (error) throw std::runtime_error(error);
+                rows.download(current.data(),samples);
+            } else
+#else
+            (void)device;
+#endif
+            for (unsigned k=0;k<samples;++k) current[k]=evaluate_gradient(mode,dimension,k);
+            if (mode==0) {
+                previous=current;
+                if (dimension>1) aero_test::require(current.front().frequency!=0.,"DDES nonzero test frequency");
+            } else for (unsigned column=0;column<5;++column) {
+                unsigned different=0;
+                for (unsigned k=0;k<samples;++k)
+                    if (aero::double_bits(previous[k].*columns[column])!=aero::double_bits(current[k].*columns[column]))
+                        ++different;
+                if (different) {
+                    correct=false;
+                    std::cerr << "SA gradient bits, GPU=" << device << ", dimension=" << dimension
+                              << ", mode=" << mode << ", " << names[column] << " differs in " << different << " rows\n";
+                }
+            }
+        }
+    }
+    aero_test::require(correct,"DDES/SA gradient mismatch");
+    // У неявной схемы предыдущий слой нужен BDF. При пропуске фильтра готовой частоты нет.
+    aero::viscosity::Operator filter{};
+    double previous=0.,reference=0.;
+    DdesPoint point{};
+    filter.c_des=1.;
+    filter.sa.active=filter.node_scale.active=true;
+    filter.sa.ddes=&point;
+    filter.sa.previous=&previous;
+    filter.sa.frequency=&reference;
+    aero_test::require(!filter.explicit_ddes_frequency(),"DDES BDF history");
+    filter.sa.frequency=nullptr;
+    filter.skip_ddes_filter=true;
+    aero_test::require(!filter.explicit_ddes_frequency(),"DDES skipped filter");
+}
 // Вершины 0 и 2 принадлежат одному периодическому узлу. Его собственная
 // пара исключается, остальные связи имеют разные знаки или нулевой вес.
 void test_shared_diffusion() {
@@ -387,6 +447,17 @@ int main() {
         test_filtered_sa_relaxation();
         test_deferred_sa_relaxation();
         test_shared_diffusion();
+        test_node_production_frequency(false);
+#ifdef AERO_WITH_KOKKOS_GPU
+        int devices=0;
+        char device_error[512]={};
+        aero_test::require(!aero::gpu::available_devices(&devices,device_error,sizeof(device_error)),device_error);
+        for (int gpu=0;gpu<devices;++gpu) {
+            aero::gpu::checked(aero::gpu::select(gpu));
+            test_node_production_frequency(true);
+            std::cout << "SA gradient bits match on GPU " << gpu << '\n';
+        }
+#endif
         test_sigma();
         test_ddes();
         for (unsigned k=0;k<=20000;++k) {

@@ -15,7 +15,7 @@ KOKKOS_INLINE_FUNCTION void record_failed_node(const partition_detail::Grid& g, 
 // Запускает поузловое обновление поля на выбранном контексте Kokkos.
 template <bool fused, class Space>
 void advance_rows(const Space& exec, partition_detail::Grid g, explicit_detail::Stage stage,
-                  double dt, bool save, const viscosity::Operator* material, const turbulence::View* sa) {
+                  double dt, StageSave save, const viscosity::Operator* material, const turbulence::View* sa) {
     for_indices(exec, "Aero: owned nodes", g.owned_count, KOKKOS_LAMBDA(Index k) {
         if (!partition_detail::advance_owned_node<fused>(g.geometry, g.flux, g.volumes, g.owned, g.state,
                                                         g.original, k, stage, dt, save, material, sa)) {
