@@ -7,7 +7,11 @@ endif
 FWH_DIR := $(BUILD)/fwh_$(WITH_MPI)_objects
 FWH_OBJECTS := $(addprefix $(FWH_DIR)/,$(FWH_SOURCE:.cpp=.o))
 ifeq ($(KOKKOS_BACKEND),cuda)
+# При системной установке CUDA /usr/include уже есть в путях GCC.
+# Явный -isystem перемещает его перед <cstdlib> и ломает #include_next <stdlib.h>.
+ifneq ($(patsubst %/,%,$(CUDA_HOME)),/usr)
 $(FWH_DIR)/utils/fwh/piece.o: private CPPFLAGS += -isystem "$(CUDA_HOME)/include"
+endif
 endif
 $(FWH_DIR)/%.o: %.cpp | $(BUILD)
 	@mkdir -p "$(@D)"
