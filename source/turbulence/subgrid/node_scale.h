@@ -70,6 +70,12 @@ struct CenterAddress {
 };
 // Геометрия контрольной ячейки и рабочие поля узлового подсеточного фильтра.
 struct NodeScale {
+    // У первого внешнего ряда SLA датчик нужен внутреннему соседу. Геометрия
+    // проекций в этом ряду уже не нужна, длину берём из объёма.
+    enum class Zone : unsigned char { Outside, Inside, TiltOnly };
+    const Zone* zone=nullptr; // По одному байту на узел только для частично активного направленного фильтра.
+    // Пустая маска означает обычный расчёт по настройкам модели во всех узлах.
+    AERO_HOST_DEVICE bool inside(MeshIndex n) const { return !zone || zone[n]==Zone::Inside; }
     bool active=false; // Геометрия связана с узлами пространственного оператора.
     GasFaces graph{}; // Общий с газом ориентированный граф площадок.
     MeshIndex edges=0; // Число внутренних площадок в начале таблицы.
@@ -189,7 +195,7 @@ struct NodeScale {
                 const double value=grid.edge_length[node];
                 return value*value;
             }
-            if (scale==Scale::Vol) return grid.volume_square(node,dim);
+            if (scale==Scale::Vol || !grid.inside(node)) return grid.volume_square(node,dim);
             return grid.directional_square(node,scale,axis,dim);
         }
     };

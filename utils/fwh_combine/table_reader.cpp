@@ -1,11 +1,16 @@
 #include "table_reader.h"
-#include <cctype>
+#include <charconv>
 #include <cstdlib>
 #include <set>
 #include <sstream>
 
 namespace aero {
 namespace fwh_combine {
+namespace {
+bool whitespace(char c) {
+    return c==' ' || (c>='\t' && c<='\r');
+}
+}
 void TableReader::fail(const std::string& reason) const {
     throw FieldError(source_+", line "+std::to_string(number_)+": "+reason);
 }
@@ -20,11 +25,13 @@ bool TableReader::next_line() {
     return false;
 }
 
-TableReader::TableReader(const std::string& label,const std::string& path,Row& row)
+TableReader::TableReader(const std::string& label,const std::string& path,std::vector<std::string>& names)
     : source_(label+" ("+path+")"),input_(path) {
     if (!input_) throw FieldError("Cannot open "+source_);
     if (!next_line()) fail("missing header");
     std::istringstream header(line_);
+    header>>std::ws;
+    if (header.peek()=='#') header.get();
     std::string column;
     if (!(header>>column) || column!="t") fail("expected t in first column");
     const size_t prefix_size=sizeof(fwh::pressure_prefix)-1;
@@ -34,10 +41,9 @@ TableReader::TableReader(const std::string& label,const std::string& path,Row& r
             fail("expected p_prime_<microphone>, got "+column);
         const auto name=column.substr(prefix_size);
         if (!seen.insert(name).second) fail("duplicate microphone "+name);
-        row.names.push_back(name);
+        names.push_back(name);
     }
-    if (row.names.empty()) fail("no microphones");
-    row.pressure.resize(row.names.size());
+    if (names.empty()) fail("no microphones");
 }
 
 void TableReader::next(Row& row) {
@@ -46,20 +52,27 @@ void TableReader::next(Row& row) {
         if (!has_sample_) fail("no samples");
         return;
     }
-    // strtod разбирает прямо из буфера строки. В процессе CLI действует стандартная числовая локаль C.
+    // from_chars не обращается к общей локали при параллельном чтении файлов.
     const char* cursor=line_.c_str();
     const char* end=cursor+line_.size();
     size_t column=0;
     while (cursor<end) {
-        if (std::isspace(static_cast<unsigned char>(*cursor))) { ++cursor; continue; }
+        if (whitespace(*cursor)) { ++cursor; continue; }
         if (column>row.pressure.size()) fail("extra column");
-        char* after=nullptr;
-        const double value=std::strtod(cursor,&after);
-        if (after==cursor || !std::isfinite(value) || (after!=end && !std::isspace(static_cast<unsigned char>(*after))))
+        double value;
+        const auto parsed=std::from_chars(cursor,end,value);
+        const char* after=parsed.ptr;
+        if (parsed.ec!=std::errc{} || (after!=end && !whitespace(*after))) {
+            // Сохраняем совместимость с прежним разбором, включая явный плюс.
+            char* tail=nullptr;
+            value=std::strtod(cursor,&tail);
+            after=tail;
+        }
+        if (after==cursor || !std::isfinite(value) || (after!=end && !whitespace(*after)))
             fail("invalid number in column "+std::to_string(column+1));
         if (column==0) {
-            if (has_sample_ && value<=row.time) fail("time must increase strictly");
-            row.time=value;
+            if (has_sample_ && value<=previous_) fail("time must increase strictly");
+            row.time=previous_=value;
         } else row.pressure[column-1]=value;
         ++column;
         cursor=after;

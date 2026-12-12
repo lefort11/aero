@@ -1,5 +1,6 @@
 #include "settings_boundary.h"
 #include "settings_text.h"
+#include "settings_sem.h"
 #include "../mesh/mesh.h"
 #include <map>
 #include <algorithm>
@@ -17,6 +18,8 @@ struct Section {
     std::string pair, where, rules, profile_path;
     // Разобранный радиальный профиль секции.
     BoundaryProfile profile;
+    // Настройки синтетических вихрей только текущей секции.
+    SemSettings synthetic;
     // Признак явного задания внешних величин.
     bool external_set = false;
     // Отмечают явно заданные ось и центр профиля.
@@ -89,9 +92,19 @@ void read_profile(Section& section, const std::string& bc_path) {
 void add_rule(Section& section, const std::string& line, const std::string& where) {
     const auto split = line.find_first_of(" \t=");
     const std::string key = line.substr(0, split);
+    std::string value = split == std::string::npos ? "" : trim(line.substr(split));
+    if (!value.empty() && value[0] == '=') value = trim(value.substr(1));
+    if (key == "profile_uniform") {
+        if (value!="reference_state" || section.external_set || !section.profile_path.empty())
+            throw std::invalid_argument(where+": expected a single profile_uniform = reference_state");
+        section.external_set = true;
+        section.profile.uniform = true;
+        section.profile.columns = GasColumns;
+        section.profile.fallback = ProfileFallback::Reference;
+        return;
+    }
     if (key == "profile" || key == "external" || key == "profile_ref" || key == "profile_init" || key == "profile_interior") {
-        std::string value = split == std::string::npos ? "" : trim(line.substr(split));
-        if (!value.empty() && value[0] == '=') value = trim(value.substr(1));
+        if (section.profile.uniform) throw std::invalid_argument(where+": repeated external source");
         if (key != "profile") {
             if (section.external_set) throw std::invalid_argument(where + ": repeated external source");
             section.external_set = true;
@@ -112,14 +125,7 @@ void add_rule(Section& section, const std::string& line, const std::string& wher
         if (seen) throw std::invalid_argument(where + ": duplicate " + key);
         seen = true;
         auto& vector = axis ? section.profile.axis : section.profile.center;
-        std::istringstream in(line);
-        std::string token;
-        in >> token;
-        for (double& x : vector) {
-            if (!(in >> token)) throw std::invalid_argument(where + ": expected three coordinates");
-            x = finite_real(token,where);
-        }
-        if (in >> token) throw std::invalid_argument(where + ": unexpected coordinate");
+        vector = boundary_vector(value,where);
         if (axis) {
             const double length = coordinate_length(vector);
             if (!(length>0.) || !std::isfinite(length)) throw std::invalid_argument(where + ": invalid profile axis");
@@ -174,7 +180,11 @@ CaseBoundaries read_case_boundaries(const std::string& path, const MeshData& mes
             throw std::invalid_argument(section.where + " [" + section.patches.front() + "]: " + e.what());
         }
         auto* rule = config.type() == BoundaryType::Free ? &result.patches.free_rules.back() : nullptr;
-        const bool table = !section.profile_path.empty();
+        const bool uniform = section.profile.uniform;
+        const bool table = uniform || !section.profile_path.empty();
+        const bool synthetic = section.synthetic.enabled(section.where);
+        if (synthetic && (!rule || !table || linear || mesh.dimension!=3))
+            throw std::invalid_argument(section.where+": SEM requires a 3D Euler free boundary with a profile");
         const bool dynamic = section.profile.fallback == ProfileFallback::Interior || section.profile.fallback == ProfileFallback::Initial;
         if (rule) rule->external_base = section.profile.fallback;
         if (table || (dynamic && !linear) || section.has_axis || section.has_center) {
@@ -185,18 +195,16 @@ CaseBoundaries read_case_boundaries(const std::string& path, const MeshData& mes
             if (!rule->uses_reference() && (rule->superin.source != BoundarySource::Profile || rule->inflow.source != BoundarySource::Profile ||
                                             rule->outflow.source != BoundarySource::Profile))
                 throw std::invalid_argument(section.where + ": incomplete free boundary profile rules");
-            if (table) read_profile(section,path);
-            else section.profile.columns = Radius; // Взятое целиком начальное или внутреннее состояние.
+            if (!table) section.profile.columns = Radius; // Взятое целиком начальное или внутреннее состояние.
+            else if (!uniform) read_profile(section,path);
             if (section.profile.fallback == ProfileFallback::Full) section.profile.fallback = ProfileFallback::Reference;
-            result.patches.profiles.resize(result.patches.free_rules.size());
-            result.patches.profiles.back() = std::move(section.profile);
         } else if (rule && (rule->superin.source == BoundarySource::Profile || rule->inflow.source == BoundarySource::Profile ||
                             rule->outflow.source == BoundarySource::Profile)) {
             throw std::invalid_argument(section.where + ": missing profile file");
         }
         if (section.external_set && !rule) throw std::invalid_argument(section.where + ": external requires free");
         // Полная таблица и динамические источники обходятся без набегающего газа.
-        const bool needs_ref = table ? !dynamic && (section.profile.columns & GasColumns) != GasColumns :
+        const bool needs_ref = table ? uniform || (!dynamic && (section.profile.columns & GasColumns) != GasColumns) :
                                        !dynamic && rule && rule->uses_reference();
         if (needs_ref && rule && !rule->reference.mask) {
             // Секция без собственного состояния берёт параметры внешней среды из gas.txt.
@@ -207,6 +215,14 @@ CaseBoundaries read_case_boundaries(const std::string& path, const MeshData& mes
             ref.primitive[1] = q.back() - (linear ? temperature.background_p : 0.);
             for (unsigned j=0;j<mesh.dimension;++j)
                 ref.primitive[2+j] = q[1+j] - (linear ? temperature.background_velocity[j] : 0.);
+        }
+        // Однородный профиль и SEM требуют полностью подготовленного reference_state.
+        if (uniform && rule->reference.mask != (1u << (mesh.dimension+2))-1u)
+            throw std::invalid_argument(section.where+": profile_uniform requires complete reference_state");
+        if (synthetic) section.synthetic.bind(section.profile,*rule,section.where);
+        if (table || (dynamic && !linear)) {
+            result.patches.profiles.resize(result.patches.free_rules.size());
+            result.patches.profiles.back() = std::move(section.profile);
         }
         // Все метки free ссылаются на один уже разобранный комплект правил.
         for (const auto& patch : section.patches) assign(patch, config);
@@ -233,9 +249,13 @@ CaseBoundaries read_case_boundaries(const std::string& path, const MeshData& mes
             if (section.patches.empty())
                 throw std::invalid_argument(where + ": expected [mesh label] before rules");
             const auto key = line.substr(0, line.find_first_of(" \t="));
+            if (settings_detail::SemSettings::accepts(key)) {
+                section.synthetic.read(key,line,where);
+                continue;
+            }
             if (warnings && key != "profile" && key != "profile_axis" && key != "profile_center" && key != "bc_type" && key != "pair" && key != "patch" && key != "translation" &&
                 key != "superin" && key != "inflow" && key != "outflow" && key != "reference_state" && key != "external" &&
-                key != "profile_ref" && key != "profile_interior" && key != "profile_init") {
+                key != "profile_ref" && key != "profile_interior" && key != "profile_init" && key != "profile_uniform") {
                 warnings->push_back(where + ": unknown parameter " + key);
             } else add_rule(section, line, where);
         }

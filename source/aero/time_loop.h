@@ -21,7 +21,7 @@ struct TimeStep {
 // Операции решателя, которыми пользуется общий цикл по времени.
 struct StepOperations {
     // Вычисляет ограничение CFL и оставляет потоки готовыми для первой стадии.
-    std::function<double(bool first_order_start, SolverTimings&)> cfl_step;
+    std::function<double(double time, bool first_order_start, SolverTimings&)> cfl_step;
     // Готовит потоки нужного порядка и проверяет стационар. На переходе accepted=false:
     // это начальное поле новой схемы, а не её первый выполненный псевдошаг.
     std::function<double(bool accepted, bool first_order_start, SolverTimings&)> steady_residual;

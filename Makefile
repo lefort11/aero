@@ -134,6 +134,12 @@ ifeq ($(WITH_OPENMP),0)
 BUILD := $(BUILD)/serial
 endif
 # Разные наборы модулей меняют раскладку общих структур CPU и Kokkos.
+ifeq ($(wildcard source/sponge/settings.h),)
+BUILD := $(BUILD)/no-sponge
+else
+SPONGE_HEADERS := $(wildcard source/sponge/*.h)
+override CPPFLAGS += -DAERO_HAS_SPONGE=1
+endif
 ifeq ($(wildcard source/multigrid/coarse_step.h),)
 # Отдельный кэш объектов для сборки без необязательного модуля.
 BUILD := $(BUILD)/no-multigrid

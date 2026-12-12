@@ -4,6 +4,8 @@
 Интерфейсы модуля
   settings.h           Аргументы запуска, main.txt и cuda.txt.
   settings_boundary.h  Привязка секций bc.txt к меткам загруженной сетки.
+  settings_sem.h       Чтение и проверка параметров SEM отдельно для каждой секции free.
+                       Источники среднего поля и единицы описаны в ../bc/sem/README.md.
   fields.h       Чтение и запись полей AEROFIELDS v1/v2. Формат и примеры см. в FIELDS.txt.
   field_precision.h  Блочное преобразование binary32/binary64 на границе файлового ввода-вывода.
   report.h   Консольный отчёт по принятому шагу в 1D, 2D и 3D.
@@ -18,7 +20,7 @@
 
 Настройки расчёта
 -----------------
-Комплект в templates/ использует сетку examples/tecplot/demo_2d.mesh.
+Комплект в templates/ использует сетку qa/cases/momentum_2d/grid.mesh.
 Интерфейс командной строки для основной программы:
 
   ./bin/aero --input=./templates --output=./results
@@ -38,6 +40,12 @@
   backend          cpu или cuda.
   euler_solver     roe или lf (локальный поток Русанова).
   final_time       Конечное время расчёта, число >= 0.
+
+Необязательный ключ sponge = on в main.txt подключает sponge.txt для физических
+шагов Euler, SSPRK3, BDF1 и BDF2. При off или отсутствии ключа файл не читается.
+Пример переопределения на один запуск — main:sponge=on sponge:epsilon=1e-5.
+При reference = fields путь к снимку отсчитывается от каталога входных файлов.
+Описание параметров находится в source/sponge/README.md.
 
 Для steady задайте в implicit.txt steady_criterion (relative или absolute), steady_tol и
 steady_max_steps. При relative сравнивается норма текущей пространственной невязки с начальной,
@@ -82,6 +90,10 @@ mpi_memory_factor (множитель оценки памяти). Порядок
 Допустимы 0 <= trace_ratio_min < 1 < trace_ratio_max. По умолчанию границы равны
 0 и 1e16. При выходе за относительную
 границу один коэффициент ограничивает все примитивные переменные данной стороны.
+
+В turbulence.txt для LES и DDES необязательная строка zone задаёт неподвижную область.
+Условие использует координаты x,y,z или X,Y,Z и функции init.txt. Пример и правила
+для рёбер приведены в ../turbulence/README.md. В RANS параметр игнорируется.
 
 В сборке с модулем turbulence параметр cfl_gas_only в main.txt выбирает уравнения для оценки шага по времени.
 При on шаг определяется газом с его полной вязкостью. При off (по умолчанию)

@@ -20,6 +20,6 @@ struct Definition {
 // Читает объявления и проверяет выражения до открытия выходных файлов.
 std::vector<Definition> read_config(const std::string& path);
 // Вычисляет востребованные метки построчно и публикует только результаты секции [write].
-void combine(const std::string& config);
+void combine(const std::string& config,int threads);
 }
 }

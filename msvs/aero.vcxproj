@@ -48,9 +48,11 @@
     <ClCompile Include="..\source\aero\partition_kernels.cpp" />
     <ClInclude Include="..\source\aero\partition_kernels.h" />
     <ClCompile Include="..\source\aero\partition_operator.cpp" />
+    <ClCompile Include="..\source\sponge\partition.cpp" Condition="Exists('..\source\sponge\settings.h')" />
     <ClCompile Include="..\source\turbulence\diffusion.cpp" Condition="Exists('..\source\turbulence\sa.h') And Exists('..\source\viscosity\transport.h')" />
     <ClCompile Include="..\source\turbulence\wall.cpp" Condition="Exists('..\source\turbulence\sa.h') And Exists('..\source\viscosity\transport.h')" />
     <ClCompile Include="..\source\turbulence\partition.cpp" Condition="Exists('..\source\turbulence\sa.h') And Exists('..\source\viscosity\transport.h')" />
+    <ClCompile Include="..\source\turbulence\zone.cpp" Condition="Exists('..\source\turbulence\sa.h') And Exists('..\source\viscosity\transport.h')" />
     <ClCompile Include="..\source\viscosity\aes.cpp" Condition="Exists('..\source\viscosity\aes.cpp')" />
     <ClCompile Include="..\source\viscosity\affine_hex.cpp" Condition="Exists('..\source\viscosity\affine_hex.cpp')" />
     <ClCompile Include="..\source\viscosity\grad.cpp" Condition="Exists('..\source\viscosity\grad.cpp')" />
@@ -114,6 +116,9 @@
     <ClCompile Include="..\source\parallel\processes.cpp" />
     <ClInclude Include="..\source\parallel\processes.h" />
     <ClInclude Include="..\source\parallel\wall_timer.h" />
+    <ClInclude Include="..\source\sponge\settings.h" Condition="Exists('..\source\sponge\settings.h')" />
+    <ClInclude Include="..\source\sponge\step.h" Condition="Exists('..\source\sponge\settings.h')" />
+    <ClInclude Include="..\source\sponge\storage.h" Condition="Exists('..\source\sponge\settings.h')" />
     <ClInclude Include="..\source\turbulence\convection.h" />
     <ClInclude Include="..\source\turbulence\ddes.h" />
     <ClInclude Include="..\source\turbulence\diffusion_geometry.h" />
@@ -144,6 +149,7 @@
     <None Include="..\source\parallel\cuda_toolkit.mk" />
     <None Include="..\source\parallel\README.txt" />
     <ClInclude Include="..\source\parallel\upload_compact.h" />
+    <None Include="..\source\sponge\README.md" Condition="Exists('..\source\sponge\settings.h')" />
     <None Include="..\source\turbulence\README.md" />
     <None Include="..\source\viscosity\README.md" />
   </ItemGroup>

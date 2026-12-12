@@ -1,4 +1,5 @@
 #include "bc_test_case.h"
+#include "sem_tests.h"
 #include "linear_boundary.h"
 #include "../implicit/boundary_jacobian.h"
 #include "../../tests/test_checks.h"
@@ -234,6 +235,9 @@ int main(int argc, char** argv) {
         for (unsigned d = 1; d <= 3; ++d)
             dimension(d);
         linear_reference();
+        sem_test::check_series(false);
+        sem_test::check_series(true);
+        sem_test::check_ring();
         partial_profiles();
         // В этом газе c=2. Разные цели выявляют ошибку на любой из трёх точных границ режимов.
         const auto at_threshold = free_block("ux=-6", "base_p initial", "base_u initial");

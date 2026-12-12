@@ -148,6 +148,22 @@ void primitive_to_conservative(double* q, unsigned d, double gamma) {
     }
     q[d + 1] = energy;
 }
+// Приводит строку начального или опорного поля к переменным решателя и проверяет её.
+void prepare_state_row(double* q, unsigned d, double gamma, const LinearBackground& background,
+                       bool conservative) {
+    if (background.active()) {
+        // Составное поле пульсаций содержит импульс и энергию, а Linear хранит скорости и давление.
+        if (conservative) background.to_primitive(d,q,gamma);
+        for (unsigned k = 0; k < d + 2; ++k)
+            if (!std::isfinite(q[k])) throw std::domain_error("nonfinite perturbation");
+        return;
+    }
+    if (!conservative) primitive_to_conservative(q, d, gamma);
+    EulerState physical;
+    if (euler_state(d, q, gamma, &physical) != EulerStatus::Success)
+        throw std::domain_error("invalid conservative state");
+}
+
 // Компоненты в снимке хранятся целыми столбцами: сначала все узлы первой компоненты, затем второй.
 struct Column {
     // Поле снимка, содержащее столбец.
@@ -205,6 +221,18 @@ struct NodalSnapshot {
     bool conservative = false;  // Составное поле содержит импульсы и полную энергию.
     MeshIndex node_count = 0;    // Расстояние между компонентами одного поля в памяти.
 
+    // Находит консервативные компоненты по именам независимо от порядка столбцов в файле.
+    void bind_conservative(const std::string& name, const std::string& where,
+                           const std::vector<std::string>& names) {
+        const Field& f = node_field(snapshot, name, where);
+        if (f.components.size() != names.size()) throw error(where, "incorrect conservative component count");
+        columns.push_back(component(f, "rho", where));
+        for (std::size_t j = 1; j + 1 < names.size(); ++j)
+            columns.push_back(component(f, "rho_" + names[j], where));
+        columns.push_back(component(f, "E", where));
+        conservative = true;
+    }
+
     // Загружает исходный снимок или тестовую постановку начального поля.
     void load(Settings& settings, const Mesh& mesh, const std::string& directory,
               const FieldNodeSelection* selection, const std::vector<std::string>& names, bool exact) {
@@ -213,14 +241,7 @@ struct NodalSnapshot {
         node_count = mesh.view().node_count;
         if (settings.entries.count("field")) {
             const Setting spec = take(settings, "field");
-            const auto name = single(spec);
-            const Field& f = node_field(snapshot, name, spec.where);
-            if (f.components.size() != names.size()) throw error(spec.where, "incorrect conservative component count");
-            columns.push_back(component(f, "rho", spec.where));
-            for (std::size_t j = 1; j + 1 < names.size(); ++j)
-                columns.push_back(component(f, "rho_" + names[j], spec.where));
-            columns.push_back(component(f, "E", spec.where));
-            conservative = true;
+            bind_conservative(single(spec), spec.where, names);
             return;
         }
         // В штатном снимке имена скалярных полей совпадают с именами величин в отчёте.
@@ -243,6 +264,30 @@ struct NodalSnapshot {
         for (std::size_t k = 0; k < columns.size(); ++k) q[k] = value(columns[k], node);
     }
 };
+}
+
+// Выборка не требует промежуточного поля размером со всю сетку даже на одном процессе.
+std::vector<double> read_selected_state(const FieldNodeSelection& selection, const std::string& path,
+        const std::string& field, double gamma, const LinearBackground& background) {
+    const unsigned d = selection.dimension, width = d + 2;
+    const auto names = primitives(d);
+    NodalSnapshot file;
+    file.snapshot.fields = FieldSnapshot::read_nodes(path, selection);
+    file.node_count = selection.nodes.size();
+    if (field.empty()) {
+        for (const auto& name : names) file.columns.push_back(mapped_column(file.snapshot, {name, path}));
+    } else file.bind_conservative(field, path, names);
+    std::vector<double> result(file.node_count * width);
+    parallel_for(file.node_count, [&](MeshIndex i) {
+        double* q = result.data() + i * width;
+        file.read_node(i, q);
+        try {
+            prepare_state_row(q, d, gamma, background, file.conservative);
+        } catch (const std::domain_error& e) {
+            throw std::domain_error(path + ": node " + std::to_string(selection.nodes[i]) + ": " + e.what());
+        }
+    });
+    return result;
 }
 
 // Из снимка сохраняем только представителей, которые участвуют в нормах данного процесса.
@@ -351,19 +396,7 @@ std::vector<double> read_initial(const Mesh& mesh, double gamma, std::istream& i
                     }
                 }
             }
-            if (background.active()) {
-                // Формулы и скалярные поля содержат пульсации. Составное поле
-                // (rho', (rho*u)', E') переводим в рабочие переменные один раз.
-                if (file.conservative) background.to_primitive(d,q,gamma);
-                for (unsigned k=0; k<width; ++k)
-                    if (!std::isfinite(q[k])) throw std::domain_error("nonfinite perturbation");
-                return;
-            }
-            if (!file.conservative)
-                primitive_to_conservative(q, d, gamma);
-            EulerState physical;
-            if (euler_state(d, q, gamma, &physical) != EulerStatus::Success)
-                throw std::domain_error("invalid conservative state");
+            prepare_state_row(q, d, gamma, background, file.conservative);
         } catch (const std::domain_error& e) {
             throw std::domain_error("initial node " + std::to_string(n) + ": " + e.what());
         }

@@ -25,11 +25,13 @@ Coordinate vector3(std::string text,const std::string& where) {
     return v;
 }
 
-// Читает номер карты либо размер команды без отрицательных значений и дробной части.
+// Читает целочисленный параметр без отрицательных значений и дробной части.
 int integer(const std::string& text,const std::string& where) {
     if (text.empty() || text.find_first_not_of("0123456789")!=std::string::npos)
         throw std::invalid_argument(where+": expected nonnegative integer");
-    const auto n=std::stoul(text);
+    unsigned long n;
+    try { n=std::stoul(text); }
+    catch (const std::out_of_range&) { throw std::invalid_argument(where+": integer out of range"); }
     if (n>INT_MAX) throw std::invalid_argument(where+": integer out of range");
     return static_cast<int>(n);
 }
@@ -79,6 +81,7 @@ Settings read_settings(const std::string& path) {
                 else throw std::invalid_argument(where+": expected normals = mesh or flip");
             } else throw std::invalid_argument(where+": unknown or conflicting surface key "+key);
         } else if (section=="fwh") {
+            s.options.push_back(line);
             if (key=="c0") s.medium.sound=finite_real(value,where);
             else if (key=="mach") mach=finite_real(value,where);
             else if (key=="direction") direction=vector3(value,where);
@@ -104,6 +107,13 @@ Settings read_settings(const std::string& path) {
             else if (key=="tmin") s.tmin=finite_real(value,where);
             else if (key=="tmax") s.tmax=finite_real(value,where);
             else if (key=="omp_ntr") s.threads=integer(value,where);
+            else if (key=="block_mib") {
+                if (value!="auto") {
+                    s.block_mib=static_cast<size_t>(integer(value,where+" block_mib"));
+                    if (!s.block_mib || s.block_mib>std::numeric_limits<size_t>::max()/(1024*1024))
+                        throw std::invalid_argument(where+": block_mib must be auto or a positive MiB count");
+                }
+            }
             else if (key=="backend" && (value=="cpu" || value=="cuda")) s.cuda=value=="cuda";
             else if ((key=="device" || key=="devices") && s.devices.empty()) {
                 std::string list=value,word;

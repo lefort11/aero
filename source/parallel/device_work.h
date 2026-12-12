@@ -4,6 +4,9 @@
 #include "../residual/flux_cfl.h"
 #include "device_api.h"
 #include "../io/diagnostic_fields.h"
+#ifdef AERO_HAS_SPONGE
+#include "../sponge/step.h"
+#endif
 
 // Граница модуля исполнения. Все указатели на поля и геометрию принадлежат текущей GPU.
 // Возвращаемое сообщение живёт до следующего вызова на этом потоке CPU. nullptr означает успех.
@@ -16,6 +19,10 @@ namespace aero {
 namespace device_work {
 using residual_detail::Index;
 extern "C" {
+#ifdef AERO_HAS_SPONGE
+// Применяет релаксацию к компактной выборке собственных узлов устройства.
+AERO_DEVICE_ENTRY const char* aero_device_sponge(const sponge::Update&, Index count);
+#endif
 // Вычисляет диагностическую производную давления по времени на GPU.
 AERO_DEVICE_ENTRY const char* aero_device_pressure_rate(const partition_detail::PressureRate&, Index count);
 // Добавляет вклад текущего поля во временные моменты на GPU.

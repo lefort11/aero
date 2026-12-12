@@ -2,6 +2,7 @@
 SETTINGS_TEST := $(BUILD)/io_settings_tests$(if $(filter 1,$(kokkos_gpu)),_cuda)$(EXE)
 SETTINGS_DEBUG_TEST := $(BUILD)/io_settings_tests_debug$(EXE)
 SETTINGS_TEST_SRC := $(IO_DIR)/settings_tests.cpp
+$(SETTINGS_TEST) $(SETTINGS_DEBUG_TEST): source/io/settings_sem.h source/bc/sem/options.h
 SETTINGS_TEST_HEADERS := $(IO_DIR)/settings.h $(IO_DIR)/settings_boundary.h $(OUTPUT_HEADERS) $(INITIAL_HEADERS) $(PERIODIC_HEADERS) $(BC_HEADERS)
 SETTINGS_TEST_LIBS := $(IO_LIBRARY) $(INITIAL_LIB) $(BC_LIB) $(CV_LIB) $(BUILD)/mesh.o $(IO_LIBRARY)
 ifeq ($(kokkos_gpu),1)

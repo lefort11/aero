@@ -29,7 +29,8 @@ FIELD_DEBUG_TEST := $(BUILD)/io_fields_tests_debug$(EXE)
 SETTINGS_OBJECTS := $(BUILD)/settings.o $(BUILD)/io_output_settings.o
 $(BUILD)/settings.o $(BUILD)/report_explicit.o: source/eulersolver/linear_euler.h
 $(BUILD)/settings.o $(BUILD)/settings_boundary.o: source/io/freestream.h
-$(BUILD)/settings.o: source/timestep/stabilization.h source/implicit/implicit_settings.h source/implicit/bdf1_step.h
+$(BUILD)/settings_boundary.o: source/bc/sem/options.h source/io/settings_sem.h
+$(BUILD)/settings.o: source/timestep/stabilization.h source/implicit/implicit_settings.h source/implicit/bdf1_step.h $(SPONGE_HEADERS)
 OUTPUT_HEADERS := $(VIS_HEADERS) $(IO_DIR)/output_settings.h $(IO_DIR)/scheduled_output.h $(IO_DIR)/fields.h $(IO_DIR)/field_precision.h $(IO_DIR)/diagnostic_fields.h
 OUTPUT_QUEUE_HEADERS := $(IO_DIR)/async_output/queue.h source/parallel/output_worker.h
 OUTPUT_HEADERS += $(OUTPUT_QUEUE_HEADERS)

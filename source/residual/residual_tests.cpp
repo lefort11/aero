@@ -136,9 +136,9 @@ void signed_surface_balance() {
 void mixed_face_list(int device) {
     using namespace residual_detail;
     const Surface surfaces[] = {
-        {0, 1, 0, {2, 0, 0}, 2, 1},  // Ребро входит в список.
-        {0, 1, 0, {1, 0, 0}, 1, 1},  // Ребро пропускаем.
-        {0, 0, 0, {-3, 0, 0}, 3, 1}  // Нормаль стенки направлена против оси x.
+        {0, 1, 0, {2, 0, 0}, 2, 1, 0},  // Ребро входит в список.
+        {0, 1, 0, {1, 0, 0}, 1, 1, 0},  // Ребро пропускаем.
+        {0, 0, 0, {-3, 0, 0}, 3, 1, 0}  // Нормаль стенки направлена против оси x.
     };
     const MeshIndex selected[] = {2, 0};
     const BoundaryConfig wall;
@@ -567,7 +567,7 @@ void first_order_side_flux() {
     Geometry g{};
     g.dim = 2;
     g.options = residual_options("characteristic", "roe", 1.4);
-    Surface face = {0, 1, 0, {1., 0., 0.}, 1., 0};
+    Surface face = {0, 1, 0, {1., 0., 0.}, 1., 0, 0};
     const double u[] = {1., .2, .04, 3., 1.1, .15, -.05, 3.1};
     euler_detail::InterfaceGas base;
     require(edge_gas(g, 0, face, u, u+4, base), "valid nodal gas");
@@ -599,7 +599,7 @@ void basis_test() {
         residual_detail::Geometry grid{};
         grid.dim = d;
         grid.options = residual_options("characteristic","roe",gamma_gas);
-        const residual_detail::Surface face{0,1,0,{dir[0],dir[1],dir[2]},1.,0};
+        const residual_detail::Surface face{0,1,0,{dir[0],dir[1],dir[2]},1.,0,0};
         euler_detail::InterfaceGas nodal_gas;
         require(residual_detail::edge_gas(grid,0,face,left,right,nodal_gas),"nodal Roe state");
         residual_detail::EdgeTraces traces{};
@@ -844,7 +844,7 @@ void edge_modes(int device) {
 // восемь строк, в которых центральная и обе ближние явно записаны дважды.
 void shared_characteristic_mp5() {
     using namespace residual_detail;
-    const Surface face{2,3,0,{1./3.,2./3.,2./3.},1.,0};
+    const Surface face{2,3,0,{1./3.,2./3.,2./3.},1.,0,0};
     const TwoNodeSlope shared[] = {{2,3,1.},{1,2,.8},{3,4,1.2},{0,1,.75},{4,5,.9}};
     const TwoNodeSlope separate[] = {shared[0],shared[1],shared[2],shared[3],
                                       shared[0],shared[2],shared[1],shared[4]};
@@ -877,9 +877,12 @@ void shared_characteristic_mp5() {
 
 // Считаем фактически собранные строки до применения ограничителя.
 struct SlopeCountingReader : residual_detail::Reader {
-    unsigned& count;
-    SlopeCountingReader(const Reader& reader, unsigned& calls) : Reader(reader), count(calls) {}
+    unsigned& count; // Число проекций в текущем вызове реконструкции.
+    // Сохраняет базовый способ чтения газа и внешний счётчик проекций.
+    SlopeCountingReader(const residual_detail::Reader& reader, unsigned& calls)
+        : residual_detail::Reader(reader), count(calls) {}
 };
+// Учитывает очередную проекцию и передаёт наклон штатному обработчику.
 bool project_slope(const SlopeCountingReader& r, bool characteristic, double* slope) {
     ++r.count;
     return residual_detail::project_slope(r,characteristic,slope);
@@ -887,7 +890,7 @@ bool project_slope(const SlopeCountingReader& r, bool characteristic, double* sl
 
 void shared_mpweno_traces() {
     using namespace residual_detail;
-    const Surface face{2,3,0,{1.,.5,-.75},1.,0};
+    const Surface face{2,3,0,{1.,.5,-.75},1.,0,0};
     // Дальняя левая строка использует три опоры, остальные — взвешенные двухузловые разности.
     const ReconstructionIndex owners[]={2,3}, offsets[]={0,2,4,6,9,11,13,15,17};
     const ReconstructionIndex nodes[]={2,3, 1,2, 3,4, 0,1,2, 2,3, 3,4, 1,2, 4,5};
@@ -1020,7 +1023,7 @@ void compact_geometry_indices() {
         require(bool(incidence.narrow)==!excess && incidence[0].encoded==value,
                 "oriented face includes orientation bit in width check");
         for (unsigned field=0;field<3;++field) {
-            Surface surface{last,last,last,{-.0,.125,-2.75},3.125,3};
+            Surface surface{last,last,last,{-.0,.125,-2.75},3.125,3,1};
             (field==0 ? surface.begin : field==1 ? surface.end : surface.patch)=value;
             const auto table=upload_records<Surface32>(memory,1,&surface);
             const auto copy=table[0];
@@ -1029,7 +1032,8 @@ void compact_geometry_indices() {
             for (unsigned d=0;d<3;++d)
                 require(double_bits(copy.area[d])==double_bits(surface.area[d]),"packed surface area bits");
             require(double_bits(copy.measure)==double_bits(surface.measure) &&
-                    copy.use_nodal_traces==surface.use_nodal_traces,"packed surface metadata");
+                    copy.use_nodal_traces==surface.use_nodal_traces &&
+                    copy.outside_zone==surface.outside_zone,"packed surface metadata");
         }
 #ifdef AERO_HAS_VISCOSITY
         for (unsigned field=0;field<3;++field) {
@@ -1191,7 +1195,7 @@ void relative_stencil_rows() {
 // должны совпасть: добавленные поперечные импульсы и потоки равны нулю.
 void weno_flux_dimensions() {
     using namespace residual_detail;
-    Surface face{2,3,0,{1.,0.,0.},1.,0};
+    Surface face{2,3,0,{1.,0.,0.},1.,0,0};
     const TwoNodeSlope pairs[]={{2,3,1.},{1,2,.8},{3,4,1.2}};
     unsigned char orders[2]={3,3};
     const double epsilon[]={.01,.02};
@@ -1243,7 +1247,7 @@ void full_split_flux_dimensions() {
          {-.018848970605502266,.95432311598915065,.47958549407087325,-.72157224286483634,-.0811328088325063,1.3550370616600886}}
     };
     using namespace residual_detail;
-    Surface face{2,3,0,{1.,0.5,-0.75},1.,0};
+    Surface face{2,3,0,{1.,0.5,-0.75},1.,0,0};
     const TwoNodeSlope neighbours[]={{1,2,.8},{3,4,1.2},{0,1,.75},{4,5,.9}};
     const unsigned char orders[]={5,5};
     const double epsilon[]={.01,.02};

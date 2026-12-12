@@ -40,13 +40,18 @@ public:
     // Связывает все подсеточные масштабы с контрольными ячейками газового оператора.
     void configure_node_scale(const MeshPartition& part,const PeriodicPartition* seam,const ResidualFrame& frame,
                               const Processes& world,turbulence::GasFaces graph,MeshIndex edges,MeshIndex rows,
-                              const double* volume) {
+                              const double* volume,const std::string& zone,residual_detail::Surface* faces) {
         if (op_.les.scale==turbulence::Scale::Off) return;
         auto& grid=op_.node_scale;
         grid.volume=volume;
         grid.graph=graph;
         grid.edges=edges;
         op_.exchange_node_tilt=world.size>1;
+        if (!zone.empty()) {
+            node_scale_storage_.prepare_zone(grid,op_.les,zone,part,seam,world,faces);
+            // Если зона не содержит ни одного узла, доступен обычный статический путь DDES.
+            op_.fixed_ddes_length=op_.c_des>0. && !op_.les.directional();
+        }
         node_scale_storage_.prepare(grid,part,seam,frame,world,op_.les.scale,rows,op_.c_des>0.);
     }
     // Готовит граничные и внутренние площадки конвективного переноса SA.

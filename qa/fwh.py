@@ -118,6 +118,61 @@ def synthetic(path, prefix, points, wind, linear, rho_inf, p_inf):
             out.write(struct.pack("<Q", COMMIT ^ step))
 
 
+def check_history_cache(work, args, points):
+    """Сверяет блочный и обычный форматы на нескольких блоках интеграла и двух точностях."""
+    count = len(points)
+    prefix = header(work/"history"/"s0.fields", 3, count, True, RHO, 1.)
+    sections = []
+    for k, kind in enumerate(("f", "d")):
+        # AEROFH03 допускает несжатый блок, если его длина равна длине исходных чисел.
+        field = struct.Struct(f"<{count}{kind}")
+        data = bytearray(prefix)
+        if kind == "f":
+            data[24] |= 8
+        offsets = [24 + field.size*(j+1) for j in range(5)]
+        for mode in ("plain", "blocked"):
+            path = work/f"{mode}{k}.fields"
+            with path.open("wb") as file:
+                file.write((b"AEROFH03" if mode == "blocked" else b"AEROFH02") + data[8:])
+                for step in range(256*k, 256*(k+1)):
+                    file.write(struct.pack("<Qd", step, .01*step))
+                    if mode == "blocked":
+                        file.write(struct.pack("<Q", offsets[-1]+48))
+                    for j in range(5):
+                        file.write(field.pack(*(math.sin(.01*step+j+.02*i) for i in range(count))))
+                    if mode == "blocked":
+                        file.write(struct.pack("<5Q", *offsets))
+                    file.write(struct.pack("<Q", COMMIT ^ step))
+    for mode in ("plain", "blocked"):
+        sections.append(f"[surface {mode}]\nmesh=s0.mesh\nnormals=mesh\n"
+                        f"history={mode}0.fields\nhistory={mode}1.fields\n")
+    config = work/"cache.txt"
+    config.write_text("[fwh]\nc0=1\ndt=.03\nblock_mib=1\nomp_ntr=3\n" +
+                      "".join(sections) + "[microphones]\nm=1.4 .75 .9\n")
+    log = run([args.fwh, config])
+    assert "cache " in log, log
+    for stage in ("Opening", "Indexing"):
+        for pct in ("0.00%", "100.00%"):
+            assert f"{stage} blocked0.fields {pct}" in log, log
+    assert "overall 100% | saved blocked.tsv" in log, log
+    expected = (work/"plain.tsv").read_bytes()
+    assert expected == (work/"blocked.tsv").read_bytes()
+    scratch = work/"scratch files"
+    scratch.mkdir()
+    marker = scratch/"fwh-1.fields"
+    marker.write_bytes(b"keep")
+    for ranks in ([1, 2] if args.mpi else [1]):
+        command = ([args.mpiexec, "-n", "2"] if ranks == 2 else []) + [args.fwh, config]
+        log = run(command + ["--scratch", scratch])
+        assert "Scratch: 4 histories" in log
+        assert any("Opening history:" in line and "blocked0.fields" in line for line in log.splitlines())
+        assert list(scratch.iterdir()) == [marker] and marker.read_bytes() == b"keep"
+        assert (work/"plain.tsv").read_bytes() == (work/"blocked.tsv").read_bytes()
+        if ranks == 1:
+            assert expected == (work/"blocked.tsv").read_bytes()
+    print("OK FW-H history cache, float32 + float64, scratch")
+
+
 def check_full_flux(work, args, points):
     """Проверяет квадратичный поток rho*u² по одной открытой грани при ненулевой скорости в истории Euler."""
     original=work/"history"/"s0.fields"
@@ -225,6 +280,8 @@ def check(work, args, wind, linear):
         print(f"OK FW-H M={math.sqrt(sum(u*u for u in wind)):.3f}, {backend}, ranks={2 if mpi else 1}, error={worst:.5g}",flush=True)
     if not linear:
         check_full_flux(work,args,points[0])
+    elif not any(wind):
+        check_history_cache(work,args,points[0])
 
 
 if __name__=="__main__":

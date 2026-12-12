@@ -422,7 +422,11 @@ struct Operator {
         const double floor=node_scale.gradient(n,dim,gas,grad,ddes ? explicit_ddes_frequency() : nullptr);
         const double magnitude=turbulence::normalize_gradient(grad);
         const turbulence::NodeScale::Extent extent{node_scale,n,dim};
-        const auto sample=turbulence::filter_scale(grad,extent,0,les,magnitude>0. ? floor/magnitude : 0.);
+        // Вне зоны пропускаем нормировку вихря и поиск проекций. В первом ряду
+        // SLA нужен только наклон вихря, а Extent сразу вернёт объёмную длину.
+        const auto sample=node_scale.zone && node_scale.zone[n]==turbulence::NodeScale::Zone::Outside
+            ? turbulence::LesSample{node_scale.volume_square(n,dim),0.}
+            : turbulence::filter_scale(grad,extent,0,les,magnitude>0. ? floor/magnitude : 0.);
         if (ddes) {
             sa.ddes[n]={c_des*::sqrt(sample.value),magnitude*::sqrt(turbulence::gradient_square(grad,dim))};
         } else {
@@ -439,6 +443,12 @@ struct Operator {
     }
     // Применяет F_KH после обмена узловым датчиком, когда известны все соседи.
     AERO_HOST_DEVICE void finish_node_filter(MeshIndex n) const {
+        // На внешнюю длину vol не накладываем F_KH. Для Sigma всё равно
+        // заполняем кэш материала той же окончательной вязкостью, что и без SLA.
+        if (!node_scale.inside(n)) {
+            if (!(c_des>0.) && material_nodes) cache_material(n,gas[n].density*eddy_nu[n],les_pr_ratio,0.);
+            return;
+        }
         const double factor=turbulence::kh_factor(node_scale.mean_tilt(n),les.f_kh_lim);
         if (c_des>0.) {
             auto& point=sa.ddes[n];

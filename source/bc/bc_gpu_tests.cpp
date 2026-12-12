@@ -1,5 +1,6 @@
 #include "../../tests/device_test_buffer.h"
 #include "bc_test_case.h"
+#include "sem_tests.h"
 #include "periodic.h"
 #include "../../tests/device_cases.h"
 #include <cstdio>
@@ -24,6 +25,8 @@ int check_bc_devices(const BcTestCase* cases, size_t count, const FreeBoundaryRu
     // Запускаем один набор эталонных случаев на каждой обнаруженной карте.
     for (int dev = 0; dev < devices; ++dev) {
         checked(aero::gpu::select(dev));
+        sem_test::compare_device(dev,false);
+        sem_test::compare_device(dev,true);
         aero_test::DeviceBuffer<BcTestCase> input(count);
         aero_test::DeviceBuffer<FreeBoundaryRules> rule_table(rule_count);
         checked(aero::gpu::copy(rule_table.data, rules, rule_count * sizeof(*rules), aero::gpu::Copy::ToDevice));

@@ -32,6 +32,11 @@ RowTable<double,6> read_exact_fields(const Mesh&, double gamma, std::istream&,
         const std::string& directory, const FieldNodeSelection*, const LinearBackground&,
         const std::vector<MeshIndex>& nodes, std::vector<std::string>* warnings = nullptr);
 
+// Читает рабочие переменные газа только для запрошенных глобальных узлов снимка.
+// Без имени составного поля ожидает скалярные rho, компоненты скорости и p.
+std::vector<double> read_selected_state(const FieldNodeSelection& selection, const std::string& path,
+        const std::string& field, double gamma, const LinearBackground& background);
+
 // Разрешает пути к полям относительно каталога файла начальных условий.
 std::vector<double> read_initial_file(const Mesh& mesh, double gamma, const std::string& settings_path,
                                       const PeriodicView* periodic = nullptr, const LinearBackground& background = {}, double mach = 0.);

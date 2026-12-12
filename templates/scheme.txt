@@ -1,5 +1,7 @@
 # Файл необязателен. mpweno_ad_corr применяется в MPWENO5, по умолчанию on.
 # mp6_hybrid применяется в MP5 и MPWENO5, по умолчанию 0.
+# При заданной zone в turbulence.txt для LES и DDES обе поправки разрешены
+# только на рёбрах с двумя внутренними концами. Вне зоны upw_coeff равен 1.
 # Все параметры этого файла необязательны. Порядок задаётся ключом reconstruction в main.txt.
 # При reconstruction_variables = characteristic и euler_solver = roe схемы WENO и MP
 # используют один базис Роу на ребро для реконструкции и диссипации, в том числе при mp6_hybrid > 0.

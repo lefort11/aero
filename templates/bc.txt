@@ -88,6 +88,63 @@
 # При полном наборе столбцов все три записи дают одинаковые данные. Если отсутствует
 # nutilde, для profile_ref используется набегающее значение SA, для остальных — выбранное поле SA.
 #
+# 3.1. Синтетическая турбулентность SEM (Euler 3D, явный euler или SSPRK3)
+#
+# Плоский вход произвольной формы. Замените inlet на метку своей сетки.
+# Для постоянного среднего поля profile_uniform использует reference_state
+# из секции или из gas.txt. Режим выбирается как для полной таблицы.
+#
+# [inlet]
+# bc_type free
+# reference_state rho=1 p=1 ux=2 uy=0 uz=0
+# profile_uniform = reference_state
+# profile_axis 1 0 0
+# profile_center 0 0 0
+# superin profile
+# inflow in_char
+# outflow base_p external
+# synthetic_turbulence = on
+# synthetic_method = SEM
+# turb_geometry = cartesian
+# turb_transverse = 0 1 0
+# turb_rms = 0.08 0.06 0.04
+# turb_length = 0.2 0.1 0.15
+# turb_seed = 12345
+# turb_ramp_time = 1
+# turb_convection_speed = 2
+#
+# По умолчанию генератор выключен. Для отключения с сохранением ключей
+# укажите synthetic_turbulence = off. При on нужны turb_rms и turb_length.
+# Скорости, длины и время задаются в единицах задачи. СКО абсолютные.
+# Компоненты идут вдоль profile_axis, поперёк по turb_transverse и по векторному
+# произведению этих направлений. Поперечная ось может выбираться автоматически.
+# По умолчанию seed равен 12345, разгон нулевой, скорость конвекции берётся из
+# максимума u_x таблицы или проекции постоянной скорости на profile_axis.
+# Необязательное turb_window задаёт начало, пик и конец плавной огибающей
+# вдоль первого поперечного направления относительно profile_center.
+#
+# Для цилиндрического варианта обязательна огибающая по радиусу. Направления
+# осевое, радиальное и окружное. Последняя длина измеряется по дуге на пике.
+# После округления нужно не менее шести секторов на окружности.
+#
+# [round_inlet]
+# bc_type free
+# profile_ref = inlet_profile.dat
+# profile_center 0 0 0
+# profile_axis 1 0 0
+# superin profile
+# inflow in_char
+# outflow base_p external
+# synthetic_turbulence = on
+# turb_geometry = cylindrical
+# turb_window = 0.1 0.3 0.5
+# turb_rms = 0.05 0.03 0.03
+# turb_length = 0.2 0.05 0.1
+# turb_ramp_time = 2
+#
+# Обе геометрии работают с profile_uniform и полной таблицей ro, u_x, u_r, p.
+# Подробности и ограничения приведены в source/bc/sem/README.md.
+#
 # 4. Правила для bc_type free
 #
 # superin, inflow и outflow обязательны. Нормаль n направлена наружу, u_n = u·n.

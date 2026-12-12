@@ -4,6 +4,9 @@
 #include "freestream.h"
 #include "../timestep/local_step_mode.h"
 #include "../parallel/modules.h"
+#ifdef AERO_HAS_SPONGE
+#include "../sponge/settings.h"
+#endif
 #ifdef AERO_HAS_VISCOSITY
 #include "../viscosity/settings.h"
 #endif
@@ -43,9 +46,13 @@ struct RunSettings {
     mutable std::vector<std::string> input_warnings; // Диагностика пополняется при чтении файлов, зависящих от размерности сетки.
     // Фон для вычислений линеаризованных уравнений.
     LinearBackground background;
+#ifdef AERO_HAS_SPONGE
+    sponge::Settings sponge; // Профили поглощения и источник опорного решения.
+#endif
 #ifdef AERO_HAS_TURBULENCE
     // Настройки модели турбулентности данного запуска.
     turbulence::Settings turbulence;
+    std::string turbulence_zone; // Неподвижная зона LES/DDES. Пустая строка сохраняет всю область.
 #endif
 #ifdef AERO_HAS_VISCOSITY
     ViscositySettings viscosity; // Настройки переноса из main.txt и gas.txt.

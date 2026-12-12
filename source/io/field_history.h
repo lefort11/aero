@@ -2,6 +2,7 @@
 #include "fields.h"
 #include "fwh/sources.h"
 #include <fstream>
+#include <functional>
 #include <memory>
 
 namespace aero {
@@ -63,6 +64,9 @@ public:
     static bool matches(const std::string& path);
     // Читает заголовок и определяет границы завершённых кадров.
     explicit FieldHistoryReader(const std::string& path, const FieldReadLimits& limits = {});
+    // Позиция конца проверенного кадра и размер файла при обходе сжатой истории.
+    using IndexProgress=std::function<void(std::uint64_t,std::uint64_t)>;
+    FieldHistoryReader(const std::string& path,const FieldReadLimits& limits,const IndexProgress& progress);
     // Возвращает число доступных полных кадров.
     std::uint64_t frames() const { return frames_; }
     // Сообщает о незавершённой записи в конце файла.
@@ -85,7 +89,7 @@ private:
     // Вычисляет проверенное смещение кадра от начала файла.
     std::uint64_t frame_offset(std::uint64_t frame) const;
     // Находит завершённые сжатые кадры по их длинам, без распаковки значений.
-    void index_compressed(std::uint64_t file_end);
+    void index_compressed(std::uint64_t file_end,const IndexProgress& progress);
     std::ifstream in_;              // Двоичный поток с произвольным доступом.
     FieldSnapshot metadata_;        // Геометрическая привязка и названия столбцов.
     HistoryReference reference_{};  // Однородный акустический фон.

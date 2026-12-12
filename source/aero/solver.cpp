@@ -328,6 +328,13 @@ public:
             << '/' << run_.stencil_geometry << '/' << std::setprecision(17) << run_.stencil_max_angle
             << '/' << run_.upw_coeff << '/' << run_.mp6_hybrid << '/' << run_.mpweno_ad_corr;
         if (run_.entropy_fix != 0.) key << "/entropy=" << run_.entropy_fix;
+#ifdef AERO_HAS_TURBULENCE
+        // Ключ контрольной точки читается одним словом. При смене зоны обновляем отсчёт невязки.
+        if (!run_.turbulence_zone.empty()) {
+            key << "/zone=";
+            for (unsigned char c : run_.turbulence_zone) if (c>' ') key << c;
+        }
+#endif
         return key.str();
     }
 
@@ -448,14 +455,20 @@ public:
             newton_ = op_.advance_bdf(fields_.current, fields_.initial, step.dt,
                                        run_.implicit_settings, timing, run_.stabilization.active() ?
                                        std::function<bool()>([&] { return validate_stage(); }) : std::function<bool()>());
-            // Критерий Ньютона проверен по потокам принятого поля. До следующего CFL поле сохраняется.
+            // Можно повторно использовать потоки Ньютона, пока принятое поле не изменилось.
             accepted_fluxes_ = true;
         } catch (const implicit::LinearSolveFailure&) {
             throw; // Обработчик попытки решает, можно ли повторить шаг.
         } catch (const std::exception& e) {
             throw implicit_error(step,e);
         }
-        if (step.reporting) world_.local([&] { finish_report(step); });
+        if (needs_finish(step)) world_.local([&] { finish_step(step, timing); });
+#ifdef AERO_HAS_SPONGE
+        // Последний обмен Ньютона предшествует релаксации. Обновить соседей
+        // должны все ранги, даже если на данном процессе нет ни одного узла слоя.
+        if (!accepted_fluxes_ && world_.size > 1)
+            op_.halo(fields_.current, timing.counter(SolverTimings::Halo));
+#endif
     }
 
     // Даже процесс без собственных узлов участвует в сборе общей сводки.
@@ -522,8 +535,27 @@ private:
         op_.copy_owned(fields_.current, owned_state_);
         report_->capture(step.number, owned_state_);
     }
-    // Собирает принятое поле собственных узлов для отчётных показателей.
-    void finish_report(const TimeStep& step) {
+    // Не вводим дополнительную синхронизацию MPI на шагах без отчёта и поглощения.
+    bool needs_finish(const TimeStep& step) const {
+#ifdef AERO_HAS_SPONGE
+        if (!run_.sponge.profiles.empty()) return true;
+#endif
+        return step.reporting;
+    }
+
+    // Единственная точка релаксации для всех схем. До неё пройдены все проверки
+    // отката, после неё отчёт, диагностика и recovery видят одно и то же поле.
+    void finish_step(const TimeStep& step, SolverTimings& timing) {
+#ifdef AERO_HAS_SPONGE
+        if (!run_.sponge.profiles.empty()) {
+            WallTimer timer(timing.counter(SolverTimings::Update));
+            op_.apply_sponge(fields_.current, fields_.initial, step.dt);
+            // У BDF в памяти остались потоки последней итерации до релаксации.
+            accepted_fluxes_ = false;
+        }
+#else
+        (void)timing;
+#endif
         if (!step.reporting || !report_) return;
 #ifdef AERO_WITH_KOKKOS_GPU
         if (device_steady_report()) {
@@ -591,7 +623,8 @@ private:
     // Выполняет явные стадии с обменами и проверкой состояния.
     void advance_explicit(const TimeStep& step, SolverTimings& timing) {
         // Пересчитывает пространственную невязку для текущей явной стадии.
-        const auto assemble = [&](double) {
+        const auto assemble = [&](double stage_time) {
+            op_.set_boundary_time(stage_time);
             // Первый остаток и CFL уже готовы на принятом слое. Внутри SSPRK3
             // та же невязка обновляет поле при ранее выбранном шаге по времени.
             op_.assemble_fluxes(fields_.current,fields_.initial,timing,false,run_.stabilization.active(),true);
@@ -601,11 +634,11 @@ private:
             world_.local([&] {
                 if (stage.first()) capture_report(step);
                 update_stage(stage, step, timing);
-                if (!run_.stabilization.active() && stage.last()) finish_report(step);
+                if (!run_.stabilization.active() && stage.last()) finish_step(step, timing);
             });
             if (run_.stabilization.active()) {
                 validate_stage();
-                if (stage.last() && step.reporting) world_.local([&] { finish_report(step); });
+                if (stage.last() && needs_finish(step)) world_.local([&] { finish_step(step, timing); });
             }
         };
         // Обновляет halo-значения после изменения собственного поля.
@@ -689,6 +722,12 @@ prepare_partition_operator(const RunSettings& run, const ReconstructionOptions& 
 
     StencilRequests requests;
     std::unique_ptr<PartitionOperator> op;
+    // Для неявного шага потребовалось бы согласовать старый поток CFL и новый слой Ньютона.
+    // Поддерживаем физическое время явных схем с уже заданными временами стадий.
+    bool synthetic = false;
+    for (const auto& profile : boundaries.patches.profiles) synthetic |= bool(profile.synthetic);
+    if (synthetic && (run.steady() || run.uses_implicit_time()))
+        throw std::invalid_argument("SEM requires explicit physical time integration");
     world.local([&] {
         auto physics = residual_options(run.reconstruction_variables, run.euler_solver, run.gamma,
                                               run.trace_ratio_min, run.trace_ratio_max);
@@ -700,6 +739,11 @@ prepare_partition_operator(const RunSettings& run, const ReconstructionOptions& 
         op.reset(new PartitionOperator(part, geometry.dual->view(), seam, boundaries.patches, physics, frame,
                                        world, needs_stencil ? &requests : nullptr, run.use_cuda, run.cell_height_cfl));
     });
+    if (synthetic) {
+        const auto total = world.sum(op->synthetic_sites());
+        if (!total) throw std::invalid_argument("SEM: no active sites on the selected inlets");
+        if (!world.rank) std::cout << "SEM: " << total << " active boundary pieces" << std::endl;
+    }
     for (const auto& zone:run.output_zones) for (const auto& name:zone.variables) {
         if (diagnostic::needs_time(name)) op->enable_time_samples();
         if (diagnostic::column(name) == diagnostic::DpDt) op->enable_pressure_rate();
@@ -869,7 +913,9 @@ void integrate_partition(const RunSettings& run, const Processes& world, unsigne
                          PartitionOutput& output, Recovery& recovery, ExactError* error) {
     StepOperations operations;
     operations.control = [&](Id step, bool& changed) { return stepper.control(step,changed); };
-    operations.cfl_step = [&](bool first_order_start, SolverTimings& timing) {
+    // Включая первый вызов после recovery и повтор отклонённого шага.
+    operations.cfl_step = [&](double time, bool first_order_start, SolverTimings& timing) {
+        op.set_boundary_time(time);
         return stepper.prepare_first_stage(first_order_start, timing);
     };
     if (run.steady()) {
@@ -915,12 +961,14 @@ void integrate_partition(const RunSettings& run, const Processes& world, unsigne
             run.steady_absolute ? recovery.relative_steady_residual(criterion) : criterion); };
     operations.write_fields = [&](const TimeStep& step, const std::vector<double>& snapshot,
                                   bool final_field, SolverTimings& timing) {
+        // Производные принятого слоя могут использоваться для следующего CFL.
+        op.set_boundary_time(step.end);
         diagnostic::Fields data;
         std::vector<diagnostic::Moments> samples;
         std::vector<double> rotation, scalars, pressure_rate;
         if (output.schedule.column_due(diagnostic::DpDt, step.number, step.end, final_field)) {
-            // У BDF уже есть потоки последней итерации Ньютона. У явной схемы
-            // готовим потоки принятого состояния и оставляем их для следующего шага.
+            // После явного шага или релаксации готовим потоки принятого поля.
+            // Если поле осталось прежним, BDF повторно использует потоки Ньютона.
             stepper.prepare_state_fluxes(run.first_order_start(step.end, step.number), timing);
             pressure_rate = op.output_pressure_rate(snapshot);
             data.pressure_rate = pressure_rate.data();
@@ -980,6 +1028,18 @@ int run_partition(RunSettings run, const ReconstructionOptions& reconstruction, 
     auto op = prepare_partition_operator(run, reconstruction, world, part, geometry, frame, std::move(input),
                                          reconstruct);
     PartitionStepper stepper(*op, fields, world, run);
+#ifdef AERO_HAS_SPONGE
+    if (!run.sponge.profiles.empty()) {
+        Id active = 0;
+        world.local([&] { active = op->prepare_sponge(part, geometry.periodic_partition(), run); });
+        const auto total = world.sum(active);
+        if (!world.rank)
+            std::cout << "Sponge: " << run.sponge.profiles.size() << " layer(s), " << total
+                      << " active nodes, reference = " << (run.sponge.path.empty() ? "initial" : run.sponge.path) << '\n';
+        // При пустой выборке во всей задаче сохраняем кэш BDF и пропускаем обмен.
+        if (!total) run.sponge.profiles.clear();
+    }
+#endif
     if (!single) {
         op->connect(run.use_cuda, run.uses_implicit_time());
     }
@@ -1054,6 +1114,9 @@ int run_partition(RunSettings run, const ReconstructionOptions& reconstruction, 
         recovery.steady_reference = op->steady_residual(fields.initial, fields.initial);
     }
     world.local([&] {
+#ifdef AERO_HAS_SPONGE
+        op->bind_sponge(run, file_layout.selection, hash, fields.initial);
+#endif
 #ifdef AERO_WITH_KOKKOS_GPU
         if (gpu) {
             op->upload_state(fields.current, fields.initial);

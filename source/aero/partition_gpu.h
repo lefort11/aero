@@ -10,12 +10,16 @@
 #include "../parallel/pinned_buffer.h"
 #include "../parallel/processes.h"
 #include <limits>
+#ifdef AERO_HAS_SPONGE
+#include "../sponge/step.h"
+#endif
 
 #ifdef AERO_HAS_VISCOSITY
 #include "../viscosity/aes.h"
 #endif
 
 namespace aero {
+namespace sem { class Inlets; }
 #ifdef AERO_HAS_VISCOSITY
 // Потоки, свойства газа и вязкие строки живут одновременно при сборке невязки.
 // На время решения СЛАУ все три массива свободны. Непрерывное размещение
@@ -128,9 +132,9 @@ public:
     PartitionGpu() = default;
     // Начальное поле неявного шага может использовать готовую копию для отката.
     double* step_start_buffer() const { return accepted_state_; }
+    // Возвращает готовый кэш явной стадии, чтобы при релаксации обновить только затронутые строки.
+    EulerState* current_gas() const { return gas_current_ ? grid_.geometry.packed.gas : nullptr; }
 #ifdef AERO_HAS_VISCOSITY
-    // Сообщает об актуальности кэшированных газовых параметров.
-    const EulerState* current_gas() const { return gas_current_ ? grid_.geometry.packed.gas : nullptr; }
 #ifdef AERO_HAS_TURBULENCE
     // Проверяет наличие материальных коэффициентов стадии.
     bool has_stage_material() const { return grid_.filtered_gas!=nullptr; }
@@ -148,7 +152,8 @@ public:
     // Размечает массивы геометрии, полей и рабочих данных в едином буфере GPU.
     void layout(residual_detail::Geometry geometry,
                 const std::vector<MeshIndex>& computed, const std::vector<MeshIndex>& owned,
-                const double* volumes, std::size_t state_nodes, bool compact_buffer, bool whole_mesh);
+                const double* volumes, std::size_t state_nodes, bool compact_buffer, bool whole_mesh,
+                sem::Inlets& inlets);
     // Пробует зарезервировать рассчитанный объём и передаёт фактическую потребность планировщику.
     bool reserve(GpuMemoryFit& fit, MeshIndex implicit_bytes = 0, MeshIndex coarse_bytes = 0);
     // Копирует на карту принятое поле и исходное состояние, необходимое граничным условиям.
@@ -193,6 +198,12 @@ public:
     double* layout_node_scalars(MeshIndex count, const double* initial = nullptr) {
         return storage_.allocate<double>(count, initial);
     }
+#ifdef AERO_HAS_SPONGE
+    // Загружает только строки поглощающего слоя в общую область памяти устройства.
+    const sponge::Node* layout_sponge_nodes(const std::vector<sponge::Node>& nodes) {
+        return storage_.upload(nodes);
+    }
+#endif
     // Выделяет участок временных моментов узлов в общей памяти GPU.
     diagnostic::Moments* layout_moments(MeshIndex count) { return storage_.allocate<diagnostic::Moments>(count); }
     // Выделяет полноразмерный входной вектор линейного решателя на GPU.

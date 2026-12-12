@@ -1,5 +1,6 @@
 #pragma once
 #include "kernel.h"
+#include <map>
 #include <string>
 #include <vector>
 
@@ -16,12 +17,15 @@ struct Surface {
 
 // Настройки одного запуска постпроцессора.
 struct Settings {
+    std::vector<std::string> options;    // Явно заданные строки [fwh] для протокола запуска.
     Medium medium{};                     // Параметры распространения звука.
     std::vector<Term> terms{Term::Total}; // По одной таблице на выбранный вклад.
     std::string directory;               // Каталог инпутника и выходных таблиц.
+    std::map<std::string,std::string> scratch_paths; // Исходный путь истории -> временная копия.
     bool cuda = false;                   // Исполнитель интеграла.
     std::vector<int> devices;            // Номера видимых устройств по локальному рангу.
     int threads = 0;                     // Размер команды OpenMP на процесс, 0 сохраняет выбор среды.
+    size_t block_mib = 0;                // Целевой размер блока на процесс, 0 внутри программы означает auto.
     double dt = 0.;                      // Шаг наблюдения, в единицах времени истории.
     double tmin, tmax;                   // Запрошенные границы времени наблюдения.
     std::vector<Surface> surfaces;       // Куски в порядке объявления.

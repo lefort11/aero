@@ -343,6 +343,9 @@ bool FieldHistoryWriter::resume(const std::string& path,const FieldSnapshot& nex
 }
 
 FieldHistoryReader::FieldHistoryReader(const std::string& path,const FieldReadLimits& limits)
+    : FieldHistoryReader(path,limits,IndexProgress{}) {}
+
+FieldHistoryReader::FieldHistoryReader(const std::string& path,const FieldReadLimits& limits,const IndexProgress& progress)
     : in_(path,std::ios::binary) {
     char tag[8],hash[64];
     if (!in_.read(tag,8) || !history_format(tag,format_)) throw FieldError("Invalid field history: "+path);
@@ -392,7 +395,7 @@ FieldHistoryReader::FieldHistoryReader(const std::string& path,const FieldReadLi
     const auto end=in_.tellg();
     if (end<0 || static_cast<Word>(end)<offset_) throw FieldError("Invalid history size");
     if (compressed()) {
-        index_compressed(static_cast<Word>(end));
+        index_compressed(static_cast<Word>(end),progress);
         return;
     }
     const auto bytes=static_cast<Word>(end)-offset_;
@@ -411,7 +414,7 @@ FieldHistoryReader::FieldHistoryReader(const std::string& path,const FieldReadLi
 }
 
 // Храним по одному смещению на кадр. Индекс блоков остаётся на диске для чтения по запросу.
-void FieldHistoryReader::index_compressed(Word file_end) {
+void FieldHistoryReader::index_compressed(Word file_end,const IndexProgress& progress) {
     const Word blocks = blocks_per_column(metadata_.entity_count(metadata_.fields.front().location)) * metadata_.fields.size();
     frame_starts_.push_back(offset_);
     while (frame_starts_.back() < file_end) {
@@ -430,6 +433,7 @@ void FieldHistoryReader::index_compressed(Word file_end) {
             break;
         }
         frame_starts_.push_back(start + span);
+        if (progress) progress(start+span,file_end);
     }
     frames_ = frame_starts_.size() - 1;
 }

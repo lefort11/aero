@@ -76,6 +76,7 @@ void show_settings(const RunSettings& r) {
         std::cout << "\nTurbulence = On (" << (t.ddes ? "DDES SA" : t.uses_sa() ? "RANS SA" : "LES Sigma") << ')';
         if (t.uses_sa()) std::cout << "\nnut_nu_amb = " << t.nut_nu_amb;
         if (t.les.scale!=turbulence::Scale::Off) std::cout << "\nsubgridscale = " << turbulence::scale_name(t.les.scale);
+        if (!r.turbulence_zone.empty()) std::cout << "\nturbulence zone = " << r.turbulence_zone;
         if (t.ddes) std::cout << "\nc_des = " << t.c_des;
         if (t.uses_sigma()) std::cout << "\nc_sigma = " << t.les.c_sigma;
         if (t.les.scale==turbulence::Scale::Sla)

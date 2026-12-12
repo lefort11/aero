@@ -158,6 +158,68 @@ double number(const Entry& e, bool zero_allowed) {
     return value;
 }
 
+#ifdef AERO_HAS_SPONGE
+// Точки и направления задаются тройками в исходных координатах сетки, в том числе в 2D.
+Coordinate sponge_vector(const Entry& entry) {
+    std::istringstream input(entry.value);
+    input.imbue(std::locale::classic());
+    Coordinate result{};
+    for (double& value : result)
+        if (!(input >> value) || !std::isfinite(value))
+            throw std::invalid_argument(entry.where + ": expected three finite coordinates");
+    std::string extra;
+    if (input >> extra) throw std::invalid_argument(entry.where + ": extra coordinate");
+    return result;
+}
+
+// Префикс отделяет параметры разных слоёв. Для одиночного слоя нумерация не нужна.
+sponge::Profile read_sponge_profile(Entries& file, const std::string& prefix) {
+    sponge::Layer layer;
+    const auto shape = choice(lowercase(file.take(prefix + "shape")), {"flat", "cylinder", "axicone"});
+    if (shape == "cylinder") layer.shape = sponge::Layer::Shape::Cylinder;
+    if (shape == "axicone") {
+        layer.shape = sponge::Layer::Shape::Axicone;
+        layer.angle_deg = finite_number(file.take(prefix + "angle_deg"));
+        if (file.contains(prefix + "thickness_mode"))
+            layer.radial = choice(lowercase(file.take(prefix + "thickness_mode")), {"normal", "radial"}) == "radial";
+    }
+    layer.axis = sponge_vector(file.take(prefix + "axis"));
+    if (file.contains(prefix + "origin")) layer.origin = sponge_vector(file.take(prefix + "origin"));
+    layer.start = finite_number(file.take(prefix + "start"));
+    layer.thickness = number(file.take(prefix + "thickness"), false);
+    if (file.contains(prefix + "reverse"))
+        layer.reverse = choice(lowercase(file.take(prefix + "reverse")), {"off", "on"}) == "on";
+    layer.sound = number(file.take(prefix + "a"), false);
+    if (file.contains(prefix + "v")) layer.velocity = finite_number(file.take(prefix + "v"));
+    layer.epsilon = number(file.take(prefix + "epsilon"), false);
+    if (file.contains(prefix + "d")) layer.degree = number(file.take(prefix + "d"), false);
+    try {
+        return sponge::Profile(layer);
+    } catch (const std::invalid_argument& error) {
+        throw std::invalid_argument("sponge.txt: " + prefix + error.what());
+    }
+}
+
+// Читаем отдельный файл только по запросу. Источник эталона одинаков для всех слоёв.
+void read_sponge(RunSettings& run) {
+    if (run.steady()) throw std::invalid_argument("sponge requires a physical time step");
+    Entries file(run.directories, "sponge");
+    auto& settings = run.sponge;
+    if (file.contains("reference") && choice(lowercase(file.take("reference")), {"initial", "fields"}) == "fields") {
+        const auto path = file.take("path");
+        settings.path = resolve(run.directories.input, label(path.value, path.where));
+        if (file.contains("field")) {
+            const auto field = file.take("field");
+            settings.field = label(field.value, field.where);
+        }
+    }
+    const unsigned layers = file.optional_positive_count("layers", 1);
+    for (unsigned i = 0; i < layers; ++i)
+        settings.profiles.push_back(read_sponge_profile(file, layers == 1 ? "" : std::to_string(i + 1) + "."));
+    file.finish(&run.input_warnings);
+}
+#endif
+
 // Проверяем все явно заданные величины. Для активного закона take также проверяет
 // наличие обязательных ключей. Это позволяет менять закон, сохранив общий gas.txt.
 #ifdef AERO_HAS_VISCOSITY
@@ -278,6 +340,9 @@ RunDirectories parse_run_arguments(int argc, const char* const argv[]) {
                 file.resize(file.size() - 4);
             if ((file != "main" && file != "gas" && file != "cuda" && file != "scheme" &&
                  file != "cfl" && file != "implicit" && file != "linear"
+#ifdef AERO_HAS_SPONGE
+                 && file != "sponge"
+#endif
 #ifdef AERO_HAS_TURBULENCE
                  && file != "turbulence"
 #endif
@@ -527,6 +592,11 @@ RunSettings read_run_settings(const RunDirectories& directories) {
             run.turbulence.enabled = true;
             const auto kind=choice(lowercase(model.take("model")), {"rans","les","ddes"});
             run.turbulence.ddes=kind=="ddes";
+            // Один файл можно использовать и для RANS. В этом режиме зона не участвует в расчёте.
+            if (model.contains("zone")) {
+                const auto zone=model.take("zone");
+                if (kind!="rans") run.turbulence_zone=zone.value;
+            }
             if (kind=="les") choice(lowercase(model.take("les_eq")), {"sigma"});
             if (kind!="rans") {
                 auto& les = run.turbulence.les;
@@ -563,6 +633,13 @@ RunSettings read_run_settings(const RunDirectories& directories) {
             throw std::invalid_argument("Turbulence = On requires the turbulence and viscosity modules");
 #endif
         }
+    }
+    if (main.contains("sponge") && choice(lowercase(main.take("sponge")), {"on", "off"}) == "on") {
+#ifdef AERO_HAS_SPONGE
+        read_sponge(run);
+#else
+        throw std::invalid_argument("sponge = on requires the source/sponge module");
+#endif
     }
     main.finish(&run.input_warnings);
     Entries gas(directories, "gas");

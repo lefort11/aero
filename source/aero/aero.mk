@@ -10,6 +10,10 @@ AERO_HEADERS := source/parallel/backend.h source/aero/run_control.h source/aero/
 AERO_LIBS := $(IMPLICIT_LIBRARY) $(RES_LIB) $(INITIAL_LIB) $(TIMESTEP_LIBRARY) $(EXPLICIT_LIBRARY) $(IO_LIBRARY) $(RES_DEPS)
 AERO_SOURCES += $(wildcard source/viscosity/aes.cpp source/viscosity/grad.cpp source/viscosity/affine_hex.cpp) $(if $(wildcard source/viscosity/transport.h),$(wildcard source/turbulence/*.cpp))
 AERO_HEADERS += source/io/flow_values.h
+ifneq ($(SPONGE_HEADERS),)
+AERO_SOURCES += source/sponge/partition.cpp
+AERO_HEADERS += $(SPONGE_HEADERS)
+endif
 AERO_HEADERS += source/io/submesh.h source/aero/partition_output.h
 AERO_HEADERS += source/io/field_history.h source/aero/surface_sampling.h
 AERO_HEADERS += source/io/fwh/sources.h
@@ -134,6 +138,7 @@ curved-stencil-test:
 endif
 test: completion-forecast-test
 -include source/viscosity/tests.mk
+-include source/sponge/tests.mk
 ifneq ($(wildcard source/viscosity/transport.h),)
 -include source/turbulence/tests.mk
 endif

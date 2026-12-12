@@ -2,6 +2,7 @@
 #include "async_output/queue.h"
 #include "../../tests/test_checks.h"
 #include "settings_boundary.h"
+#include "../bc/sem/options.h"
 #include "fields.h"
 #include "scheduled_output.h"
 #ifdef AERO_TEST_OUTPUT_DEVICE
@@ -88,7 +89,7 @@ struct CaseFiles {
     // Удаляет временные файлы и каталоги, созданные объектом.
     ~CaseFiles() {
         for (const char* name :
-             {"main.txt", "bc.txt", "init.txt", "cuda.txt", "gpu.txt", "gas.txt", "scheme.txt", "implicit.txt", "linear.txt", "turbulence.txt", "test.fields", "output.txt",
+             {"main.txt", "bc.txt", "inlet.dat", "init.txt", "cuda.txt", "gpu.txt", "gas.txt", "scheme.txt", "implicit.txt", "linear.txt", "turbulence.txt", "test.fields", "output.txt",
               "p_000001.plt", "p_000001.vtk", "latest.fields", "latest.plt", "latest.vtk", "p_000001.fields", "p_000002.fields", "p_000003.fields"})
             std::remove((dir + "/" + name).c_str());
 #ifdef _WIN32
@@ -756,6 +757,45 @@ void boundaries(const CaseFiles& files) {
     }
 }
 
+// Проверяет два независимых входа, переносимые параметры SEM и диагностику ошибок секции.
+void synthetic_boundaries(const CaseFiles& files) {
+    MeshData mesh;
+    mesh.dimension = 3;
+    mesh.patch_names = {"duct","port"};
+    files.write("inlet.dat","R_yz ro u_x u_r p\n0 1 4 0 1\n3 1 1 0 1\n");
+    const std::string rules = "bc_type free\nsuperin profile\ninflow in_char\noutflow base_p external\n";
+    const std::string uniform = "[duct]\n"+rules+"profile_uniform = reference_state\n"
+        "reference_state rho=1 p=1 ux=0 uy=3 uz=0\nprofile_axis = 0 2 0\n";
+    const std::string port = "[port]\n"+rules+"profile_ref = inlet.dat\n";
+    const std::string common = "synthetic_turbulence=on\nsynthetic_method SEM\nturb_rms .1 .2 .3\nturb_length 1 .2 .4\n";
+    const std::string closed = "turb_geometry cylindrical\nturb_window 1 2 3\nturb_seed=27\n";
+    // Активируем и канал предупреждений, чтобы опечатка не отключала генератор молча.
+    const auto read = [&](const std::string& text) {
+        files.write("bc.txt",text);
+        std::vector<std::string> warnings;
+        auto result = read_case_boundaries(files.dir+"/bc.txt",mesh,false,&warnings);
+        require(warnings.empty(),"unexpected SEM parser warning");
+        return result.patches;
+    };
+    const auto two = read(uniform+common+port+common+closed);
+    const auto& a = *two.profiles.at(0).synthetic;
+    const auto& b = *two.profiles.at(1).synthetic;
+    require(a.period==0 && !a.windowed && a.convection==3. && b.period==31 &&
+            b.convection==4. && b.seed==27 && b.rms[2]==.3,"SEM settings per section");
+    const auto off = read(uniform+"synthetic_turbulence off\n"+port);
+    require(!off.profiles[0].synthetic && !off.profiles[1].synthetic,"SEM off by default");
+    for (const char* error : {"turb_window 0 1 1","turb_geometry spherical","turb_seed 1.5",
+                                    "turb_seed -1","turb_convection_speed 0","turb_transverse 0 1 0",
+                                    "turb_ramp_time -1","turb_rms 0 1 0","turb_unknown 0",
+                                    "turb_geometry cylindrical","synthetic_method noise"})
+        rejects([&] { read(uniform+common+error+"\n"+port); },"bc.txt");
+    rejects([&] { read(uniform+"synthetic_turbulence on\n"+port); },"turb_rms");
+    rejects([&] { read(uniform+common+port+common+closed+"turb_ramp_time nan\n"); },"finite");
+    rejects([&] { read(uniform+common+port+common+"turb_geometry cylindrical\nturb_window 1 2 4"); },"window");
+    files.write("inlet.dat","R_yz u_x\n0 1\n3 1\n");
+    rejects([&] { read(uniform+port+"reference_state rho=1 p=1 ux=1 uy=0 uz=0\n"+common); },"ro u_x u_r p");
+}
+
 // Пропускаем параметры через оба штатных читателя. Проверяем состояние, которое получат ядра потоков.
 void ambient_boundaries() {
     CaseFiles files;
@@ -844,6 +884,7 @@ int main() {
         require(omp_get_max_threads() == original_threads, "restore OpenMP runtime default");
 #endif
         boundaries(files);
+        synthetic_boundaries(files);
         ambient_boundaries();
         initial_snapshot(files);
         output_zones(files);

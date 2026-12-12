@@ -3,6 +3,7 @@
 #include <Kokkos_Core.hpp>
 #include "device_work.h"
 #include "device_execution.h"
+#include "../bc/sem/update.h"
 #include "../aero/partition_execution.h"
 #include "../explicit/stage_execution.h"
 #include "../residual/step_execution.h"
@@ -13,6 +14,19 @@ namespace {
 using namespace residual_detail;
 using Range = DeviceRange<>;
 }
+// Ставим общий оператор SEM в очередь перед чтением профилей граничным ядром.
+const char* aero_device_sem(const sem::Update& update, MeshIndex count, void* stream) {
+    // Выбор очереди сохраняет порядок и при асинхронном вызове SpatialResidual.
+    return on_device(stream, [&](const Execution& exec) {
+        for_indices(exec, "Aero: synthetic inlet", count, update);
+    });
+}
+#ifdef AERO_HAS_SPONGE
+// Запускает общий поузловой оператор поглощения в потоке решателя.
+const char* aero_device_sponge(const sponge::Update& update, Index count) {
+    return run_rows(-1, "Aero: sponge layer", count, update);
+}
+#endif
 // Вычисляет диагностическую производную давления по времени на GPU.
 const char* aero_device_pressure_rate(const partition_detail::PressureRate& rate, Index count) {
     return run_rows(-1, "Aero: pressure time derivative", count, rate);

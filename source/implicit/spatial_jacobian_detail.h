@@ -91,7 +91,7 @@ struct SpatialBlocks {
                     left, grid.boundary_initial(initial, f), s.area, grid.options.gamma, out, grid.patches.profile(f-grid.edges));
         EdgeFluxJacobian edge;
         const euler_detail::FaceStates states = {grid.dim, left, grid.node_row(u, s.end), s.area,
-                                                 grid.options.gamma, grid.options.upw_coeff};
+                                                 grid.options.gamma, s.upwind(grid.options.upw_coeff)};
         const bool valid = roe ? roe_edge_jacobian(states, s.measure, edge, simplified,grid.options.entropy_fix)
                                : lf_edge_jacobian(states, s.measure, edge, simplified);
         if (!valid)

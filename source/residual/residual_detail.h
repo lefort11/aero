@@ -14,6 +14,13 @@ namespace aero {
 namespace residual_detail {
 using Index = ReconstructionIndex;
 
+// Ограничение MP остаётся в силе. Снаружи зоны отключаем только антидиссипативную
+// добавку к весам MPWENO5. Газ, расщеплённый поток и перенос SA используют один выбор.
+AERO_HOST_DEVICE inline Mp5Settings edge_mp5(const Surface& face, Mp5Settings mp) {
+    if (face.outside_zone) mp.correction=false;
+    return mp;
+}
+
 // При самостоятельном вызове оператор читает форму переменных из настроек.
 struct ConfiguredVariables {
     // Возвращает текущее представление поля.
@@ -232,10 +239,10 @@ KOKKOS_FORCEINLINE_FUNCTION bool read_side_slopes(const FieldReader& reader, Ind
 }
 
 // По строкам этой стороны восстанавливает удвоенное приращение от узла до грани.
-KOKKOS_FORCEINLINE_FUNCTION void side_increments(const ReconstructionStencilView& st, Index row, unsigned width,
+KOKKOS_FORCEINLINE_FUNCTION void side_increments(const ReconstructionStencilView& st, Mp5Settings mp, Index row, unsigned width,
                                              const double* slopes, double* out) {
     for (unsigned k = 0; k < width; ++k)
-        out[k] = nonlinear_increment(st.weno_order[row], slopes + 4*k, st.epsilon(row), st.mp5);
+        out[k] = nonlinear_increment(st.weno_order[row], slopes + 4*k, st.epsilon(row), mp);
 }
 
 // Вычисляет WENO-приращение в преобразованных переменных.
@@ -247,7 +254,7 @@ KOKKOS_FORCEINLINE_FUNCTION bool transformed_weno_increment(const FieldReader& r
         return transformed_row(reader, st.owner(row), own, st.linear_row(row), out, 1);
     double slopes[5 * 4];
     if (!read_side_slopes(reader, row, own, slopes)) return false;
-    side_increments(st, row, reader.g.template components<FieldReader::fixed_dimension>(), slopes, out);
+    side_increments(st, edge_mp5(reader.surface,st.mp5), row, reader.g.template components<FieldReader::fixed_dimension>(), slopes, out);
     return true;
 }
 
@@ -328,8 +335,9 @@ AERO_HOST_DEVICE inline bool cartesian_hybrid_increments(const FieldReader& read
     if (!read_side_slopes(reader, row, own.row(0), left_rows) ||
         !read_side_slopes(reader, row+1, own.row(1), right_rows))
         return false;
-    side_increments(st, row, width, left_rows, increments.left);
-    side_increments(st, row+1, width, right_rows, increments.right);
+    const auto mp=edge_mp5(reader.surface,st.mp5);
+    side_increments(st, mp, row, width, left_rows, increments.left);
+    side_increments(st, mp, row+1, width, right_rows, increments.right);
     // Центральную и обе ближние разности берём в ориентации ребра. Только
     // для дальней точки справа нужна последняя строка правой стороны.
     for (unsigned k = 0; k < width; ++k) {
@@ -338,11 +346,11 @@ AERO_HOST_DEVICE inline bool cartesian_hybrid_increments(const FieldReader& read
         slopes(FarRightSlope, k) = right_rows[4*k+3];
     }
     const FaceMomentumAxes axes(FieldReader::fixed_dimension ? FieldReader::fixed_dimension : reader.g.dim, reader.surface.area, reader.normal);
-    const double h = reader.g.options.mp6_hybrid;
-    if (st.mp5.weno)
-        correct_cartesian_pair<true,FieldReader::fixed_dimension>(axes, slopes, st.mp5, h, increments.left, increments.right);
+    const double h = reader.surface.hybrid(reader.g.options.mp6_hybrid);
+    if (mp.weno)
+        correct_cartesian_pair<true,FieldReader::fixed_dimension>(axes, slopes, mp, h, increments.left, increments.right);
     else
-        correct_cartesian_pair<false,FieldReader::fixed_dimension>(axes, slopes, st.mp5, h, increments.left, increments.right);
+        correct_cartesian_pair<false,FieldReader::fixed_dimension>(axes, slopes, mp, h, increments.left, increments.right);
     return true;
 }
 
@@ -379,8 +387,9 @@ KOKKOS_FORCEINLINE_FUNCTION bool full_characteristic_mpweno_traces(const GasFiel
         }
         if (reader.project(slope,waves.row(k)) != EulerStatus::Success) return false;
     }
+    const auto mp=edge_mp5(reader.surface,stencil.mp5);
     for (unsigned c = 0; c < width; ++c)
-        mpweno_pair_increment(waves,c,stencil.mp5,traces);
+        mpweno_pair_increment(waves,c,mp,traces);
     return trace_from_increment<dimension>(width,&reader.basis,left,traces.left,false,traces.left) &&
            trace_from_increment<dimension>(width,&reader.basis,right,traces.right,true,traces.right);
 }
@@ -401,29 +410,30 @@ AERO_HOST_DEVICE inline bool common_mp_increments(const FieldReader& reader, Ind
             return false;
     }
     const bool full = left_order == 5 && right_order == 5;
-    const double hybrid = full ? reader.g.options.mp6_hybrid : 0.;
+    const auto mp=edge_mp5(reader.surface,st.mp5);
+    const double hybrid = full ? reader.surface.hybrid(reader.g.options.mp6_hybrid) : 0.;
     if (hybrid > 0. && reader.variables == ResidualVariables::Characteristic) {
-        if (st.mp5.weno) mp6::reconstruct<true,false,5,5,FieldReader::fixed_dimension>(slopes,width,st.mp5,hybrid,increments.left,increments.right);
-        else mp6::reconstruct<false,false,5,5,FieldReader::fixed_dimension>(slopes,width,st.mp5,hybrid,increments.left,increments.right);
+        if (mp.weno) mp6::reconstruct<true,false,5,5,FieldReader::fixed_dimension>(slopes,width,mp,hybrid,increments.left,increments.right);
+        else mp6::reconstruct<false,false,5,5,FieldReader::fixed_dimension>(slopes,width,mp,hybrid,increments.left,increments.right);
         return true;
     }
     for (unsigned c = 0; c < width; ++c) {
         const double center=slopes(CentralSlope,c), left=slopes(NearLeftSlope,c), right=slopes(NearRightSlope,c);
-        if (full && st.mp5.weno) {
-            mpweno_pair_increment(slopes,c,st.mp5,increments);
+        if (full && mp.weno) {
+            mpweno_pair_increment(slopes,c,mp,increments);
         } else if (full) {
-            increments.left[c]=mp5::increment(slopes(FarLeftSlope,c),left,center,right,st.mp5.alpha);
-            increments.right[c]=mp5::increment(slopes(FarRightSlope,c),right,center,left,st.mp5.alpha);
+            increments.left[c]=mp5::increment(slopes(FarLeftSlope,c),left,center,right,mp.alpha);
+            increments.right[c]=mp5::increment(slopes(FarRightSlope,c),right,center,left,mp.alpha);
         } else {
             const double l[] = {center,left,right,left_order == 5 ? slopes(FarLeftSlope,c) : 0.};
             const double r[] = {center,right,left,right_order == 5 ? slopes(FarRightSlope,c) : 0.};
-            increments.left[c]=nonlinear_increment(left_order,l,st.epsilon(row),st.mp5);
-            increments.right[c]=nonlinear_increment(right_order,r,st.epsilon(row+1),st.mp5);
+            increments.left[c]=nonlinear_increment(left_order,l,st.epsilon(row),mp);
+            increments.right[c]=nonlinear_increment(right_order,r,st.epsilon(row+1),mp);
         }
     }
     if (hybrid > 0.) {
         const FaceMomentumAxes axes(FieldReader::fixed_dimension ? FieldReader::fixed_dimension : reader.g.dim,reader.surface.area,reader.normal);
-        correct_cartesian_pair<true,FieldReader::fixed_dimension>(axes,slopes,st.mp5,hybrid,increments.left,increments.right);
+        correct_cartesian_pair<true,FieldReader::fixed_dimension>(axes,slopes,mp,hybrid,increments.left,increments.right);
     }
     return true;
 }
@@ -463,7 +473,7 @@ KOKKOS_FORCEINLINE_FUNCTION bool reconstruct_edge_traces(const FieldReader& read
         const bool shared_mpweno = stencil.mp5.weno && stencil.can_reuse_slopes() && left && right;
         const bool shared_mp5 = stencil.shared_edge_slopes && stencil.mp5.enabled && !stencil.mp5.weno &&
                                 reader.variables == ResidualVariables::Characteristic;
-        if (shared_mpweno || ((reader.g.options.mp6_hybrid > 0. || shared_mp5) && left == 5 && right == 5))
+        if (shared_mpweno || ((reader.surface.hybrid(reader.g.options.mp6_hybrid) > 0. || shared_mp5) && left == 5 && right == 5))
             return mp_edge_traces(reader,edge,shared_mpweno,traces);
     }
     const unsigned width = reader.g.template components<FieldReader::fixed_dimension>();
@@ -492,8 +502,9 @@ KOKKOS_FORCEINLINE_FUNCTION bool reconstruct_edge_traces(const FieldReader& read
     // Узловые следы обрабатываются до входа сюда. Из схем со строками шаблона
     // только EBR хранит линейные веса без массива порядков WENO. Для чистой EBR
     // возвращаем исходные значения без дополнительного округления.
-    if (!stencil.weno_order && reader.g.options.upw_coeff < 1)
-        blend_ebr_traces(traces, width, reader.g.options.upw_coeff);
+    const double upwind=reader.surface.upwind(reader.g.options.upw_coeff);
+    if (!stencil.weno_order && upwind < 1)
+        blend_ebr_traces(traces, width, upwind);
     return true;
 }
 
@@ -627,7 +638,7 @@ KOKKOS_FORCEINLINE_FUNCTION bool solve_edge_flux(const Geometry& g, const Surfac
         speed = sl > sr ? sl : sr;
         physical = &local;
     }
-    const euler_detail::FaceStates face = {dim, left, right, surface.area, g.options.gamma, g.options.upw_coeff};
+    const euler_detail::FaceStates face = {dim, left, right, surface.area, g.options.gamma, surface.upwind(g.options.upw_coeff)};
     // Матрица Роу заморожена по узлам ребра. К ней прикладывается скачок ограниченных следов.
     EulerStatus status;
     if (g.options.solver != ResidualSolver::Roe) {
@@ -809,7 +820,7 @@ KOKKOS_FORCEINLINE_FUNCTION bool integrated_edge_flux(const Geometry& g, Index e
     const bool native_csr = st.slope_offsets && !st.central_from_edges && !st.pairs &&
                             !st.relative_pairs.codes && !st.slope_indices32;
     if (reconstruction && Variables::select(g.options.variables) == ResidualVariables::Characteristic && st.mp5.weno && native_csr &&
-        g.options.mp6_hybrid == 0. && st.has_owners() && st.can_reuse_slopes() && st.weno_order && edge < st.edge_count &&
+        surface.hybrid(g.options.mp6_hybrid) == 0. && st.has_owners() && st.can_reuse_slopes() && st.weno_order && edge < st.edge_count &&
         st.weno_order[2*edge] == 5 && st.weno_order[2*edge+1] == 5 && !surface.use_nodal_traces)
         return full_characteristic_mpweno_flux<dimension>(g,edge,field,surface,begin,end,base,out);
 

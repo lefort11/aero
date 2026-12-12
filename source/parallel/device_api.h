@@ -26,9 +26,12 @@ namespace viscosity { struct Jacobian; }
 namespace implicit { struct CsgsSweep; struct CsgsPacking; struct JacobiBlocks; struct SpatialBlocks; struct KrylovUpdate; struct NewtonUpdate; struct TimePrediction; }
 struct SteadyReport;
 struct EulerFluxResult;
+namespace sem { struct Update; }
 namespace residual_detail { struct FaceBatch; }
 namespace device_work {
 extern "C" {
+// Обновляет только активные площадки входа перед потоком той же стадии.
+AERO_DEVICE_ENTRY const char* aero_device_sem(const sem::Update&, MeshIndex count, void* stream);
 // Завершает среду выполнения вычислительных ядер GPU.
 AERO_DEVICE_ENTRY void aero_device_shutdown();
 #ifdef AERO_HAS_MULTIGRID

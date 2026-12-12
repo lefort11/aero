@@ -19,14 +19,10 @@ ExactError::ExactError(const RunSettings& run, const Processes& world, const Mes
     names_.push_back("p");
     std::vector<MeshIndex> reference_nodes;
     const auto mesh = part.mesh.view();
-    for (MeshIndex i = 0; i < mesh.node_count; ++i) {
-        if (part.node_owners[i] != world.rank) continue;
-        const auto slot = seam ? seam->node_dof[i] : i;
-        // Объём периодических копий уже суммирован у представителя.
-        if (seam && seam->ids[slot] != part.nodes[i]) continue;
+    visit_owned_representatives(part, seam, world.rank, [&](MeshIndex i, MeshIndex slot) {
         nodes_.push_back({mesh.coordinate(i), slot, std::sqrt(volumes[slot])});
         if (run.exact_solution == ExactSolution::Fields) reference_nodes.push_back(i);
-    }
+    });
     if (run.exact_solution == ExactSolution::Fields) {
         const auto path = run.directories.input + "/exact.txt";
         std::ifstream input(path);

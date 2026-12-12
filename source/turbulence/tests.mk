@@ -10,7 +10,7 @@ $(SA_TEST): source/viscosity/transport.h source/turbulence/subgrid/node_scale.h 
 $(SA_TEST): source/turbulence/tests/sa_tests.cpp tests/test_checks.h source/turbulence/convection.h source/turbulence/transport.h source/turbulence/sa.h source/turbulence/sigma.h source/turbulence/ddes.h source/turbulence/hex_filter.h source/turbulence/model_math.h | $(BUILD)
 	$(call action,Compiling and linking,$@)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(sa_test_gpu_flags) "$<" $(LDFLAGS) $(LDLIBS) -o "$@"
-.PHONY: turbulence-test turbulence-qa sa-convection-qa
+.PHONY: turbulence-test turbulence-qa sa-convection-qa turbulence-zone-test
 turbulence-test: $(SA_TEST)
 	$(running_test)
 	"$(SA_TEST)"
@@ -18,7 +18,10 @@ sa_qa_args = --aero "$(BIN)/aero$(EXE)" --meshdec "$(BIN)/meshdec$(EXE)" $(if $(
 sa-convection-qa: aero meshdec
 	$(running_test)
 	"$(PYTHON)" qa/sa_convection.py $(sa_qa_args)
-turbulence-qa: aero meshdec sa-convection-qa
+turbulence-zone-test: aero meshdec
+	$(running_test)
+	"$(PYTHON)" qa/turbulence_zone.py $(sa_qa_args)
+turbulence-qa: aero meshdec sa-convection-qa turbulence-zone-test
 	$(running_test)
 	"$(PYTHON)" qa/turbulence.py $(sa_qa_args)
 test: turbulence-test turbulence-qa

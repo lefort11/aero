@@ -8,6 +8,7 @@ namespace aero {
 namespace turbulence {
 // Владеет только геометрией, необходимой выбранному узловому масштабу.
 class NodeScaleStorage {
+    std::vector<NodeScale::Zone> zone_; // Маска в нумерации решателя, включая соседей MPI.
     std::vector<Coordinate> centers_; // Общие центры физических ячеек и граней.
     std::vector<NodeDiameter> bounds_; // Оценка для досрочного завершения поиска диаметра.
     std::vector<DirectionRange> directions_; // Кандидаты для текущего направления вихря в узлах.
@@ -19,6 +20,9 @@ class NodeScaleStorage {
     void compact_centers(NodeScale& g,MeshIndex cell_count);
     std::vector<double> length_,tilt_; // Статические длины и рабочий VTM хоста.
 public:
+    // Вычисляет постоянные признаки узлов и рёбер до построения списков центров.
+    void prepare_zone(NodeScale&,LesSettings&,const std::string&,const MeshPartition&,
+                      const PeriodicPartition*,const Processes&,residual_detail::Surface*);
     // Строит геометрию в расчётном базисе с учётом периодических копий и MPI.
     void prepare(NodeScale&,const MeshPartition&,const PeriodicPartition*,const ResidualFrame&,
                  const Processes&,Scale,MeshIndex rows,bool ddes);
@@ -30,6 +34,7 @@ public:
     // В счётчике и в действительном размещении выбирается одна разрядность индексов.
     template<class Storage>
     void upload(NodeScale& g,Storage& storage,MeshIndex nodes,bool vtm) const {
+        g.zone=storage.upload(zone_);
         g.centers=storage.upload(centers_);
         g.bounds=storage.upload(bounds_);
         g.directions=storage.upload(directions_);

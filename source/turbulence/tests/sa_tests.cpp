@@ -138,6 +138,14 @@ void test_sa_convection() {
     aero_test::require(flux(2.,2)==0. && flux(-2.,2)==1., "SA first order on the left");
     aero_test::require(flux(2.,4)==2. && flux(-2.,4)==0., "SA first order on the right");
     aero_test::require(flux(2.,1)==0. && flux(-2.,1)==0., "SA open boundary nodal stencil");
+    // На пересекающем ребре EBR использует только донора даже при нулевом общем весе.
+    face.outside_zone=1;
+    face.use_nodal_traces=0;
+    gas.flux[0]=2.;
+    const SaEdgeConvection blended{stencil,&face,nullptr,&gas,w,&result,0.,0.};
+    blended(0);
+    aero_test::require(result==2., "SA zone overrides EBR blending");
+    face.outside_zone=0;
     w[0] = w[1];
     aero_test::require(flux(2.,0)==0. && flux(-2.,0)==0., "constant SA field");
     w[0] = 0.;
@@ -175,6 +183,21 @@ void test_sa_convection() {
     gas.flux[0]=-2.;
     mp(0);
     aero_test::require(std::abs(result-aero::mp5::increment(.7,.6,.35,.25,4.))<1.e-14,"right MP5 SA flux");
+    // Проверяем высокопорядочный перенос SA на том же ребре при обоих знаках расхода.
+    for (double mass : {-2.,2.}) {
+        gas.flux[0]=mass;
+        stencil.mp5.weno=true;
+        stencil.mp5.correction=false;
+        const SaEdgeConvection external{stencil,&face,nullptr,&gas,profile,&result,1.,0.};
+        external(0);
+        const double reference=result;
+        stencil.mp5.correction=true;
+        face.outside_zone=1;
+        const SaEdgeConvection hybrid{stencil,&face,nullptr,&gas,profile,&result,.3,.6};
+        hybrid(0);
+        aero_test::require(reference==result, "SA zone overrides MP6 and MPWENO5 correction");
+        face.outside_zone=0;
+    }
 }
 // Проверяет историю фактически принятого изменения, проекцию на стенке и обе
 // временные диагонали тем же вызовом, который выполняет внутренний решатель.

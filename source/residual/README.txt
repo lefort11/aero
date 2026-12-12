@@ -6,6 +6,17 @@ SpatialResidual собирает сумму выходящих интеграл�
 Геометрия, правила границ и шаблон копируются при подготовке. При каждом вызове
 состояния берутся из текущей стадии интегратора.
 
+При использовании SEM вызывайте set_boundary_time(t) перед сборкой очередной
+стадии. Изначально t = 0. Обновление профиля исполняется перед потоками
+в той же очереди, что и assemble, assemble_rhs или assemble_cfl. Общий код
+обоих исполнителей находится в ../bc/sem, описание в ../bc/sem/README.md.
+
+В LES и DDES условие zone из turbulence.txt помечает рёбра при подготовке сетки.
+Если хотя бы один конец снаружи, весь поток использует upw_coeff = 1,
+mp6_hybrid = 0 и mpweno_ad_corr = off. Это правило общее для LF, Roe,
+расщепления характеристических потоков, конвекции SA и весов неявного оператора.
+Признак хранится отдельно от меток понижения порядка в свободном байте Surface и Surface32.
+
   auto options = aero::residual_options(run.reconstruction_variables,
                                         run.euler_solver, run.gamma);
   aero::SpatialResidual op(mesh.view(), dual.view(), std::move(stencil),

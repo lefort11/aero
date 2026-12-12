@@ -19,7 +19,7 @@ template<bool cached>
 AERO_HOST_DEVICE GradientSample gradient_sample(unsigned mesh_dimension,unsigned sample) {
     using aero::residual_detail::OrientedFace;
     const aero::residual_detail::Surface faces[]={
-        {0,1,0,{.31,-.27,.46},1.,0},{2,0,0,{.63,.19,-.37},1.,0},{0,0,0,{1.,0.,0.},1.,0}};
+        {0,1,0,{.31,-.27,.46},1.,0,0},{2,0,0,{.63,.19,-.37},1.,0,0},{0,0,0,{1.,0.,0.},1.,0,0}};
     const OrientedFace incidence[]={OrientedFace::outward(0),OrientedFace::inward(1),OrientedFace::outward(2)};
     const aero::ReconstructionIndex offsets[]={0,3};
     const GasFaces graph{faces,incidence,offsets};

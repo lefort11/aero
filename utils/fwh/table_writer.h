@@ -19,11 +19,13 @@ class TableWriter {
     size_t width_;           // Число микрофонов во всех строках.
 public:
     // Открывает временный файл и записывает заголовок в заданном порядке микрофонов.
-    TableWriter(const std::string& path,const std::vector<std::string>& names)
+    TableWriter(const std::string& path,const std::vector<std::string>& names,bool comment_header=false)
         : path_(path),staged_(path),out_(staged_.temporary()),width_(names.size()) {
         if (!out_) throw FieldError("Cannot write "+path_);
         out_.imbue(std::locale::classic());
-        out_<<std::setprecision(std::numeric_limits<double>::max_digits10)<<"t";
+        out_<<std::setprecision(std::numeric_limits<double>::max_digits10);
+        if (comment_header) out_<<"# ";
+        out_<<"t";
         for (const auto& name:names) out_<<'\t'<<pressure_prefix<<name;
         out_<<'\n';
     }
@@ -36,6 +38,8 @@ public:
         }
         out_<<'\n';
     }
+    // Пакет уже отформатированных строк fwh_combine.
+    void rows(const std::string& text) { out_<<text; }
     // Проверяет ошибки буферизованной записи до публикации результатов.
     void finish() {
         out_.close();

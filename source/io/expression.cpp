@@ -103,15 +103,15 @@ private:
         while (std::isalnum(static_cast<unsigned char>(peek())) || peek() == '_')
             ++pos;
         const std::string id = s.substr(start, pos - start);
-        if (id == "x") {
+        if (id == "x" || id == "X") {
             emit(X);
             return;
         }
-        if (id == "y") {
+        if (id == "y" || id == "Y") {
             emit(Y);
             return;
         }
-        if (id == "z") {
+        if (id == "z" || id == "Z") {
             emit(Z);
             return;
         }
@@ -238,6 +238,12 @@ private:
 // Компилирует формулу один раз. При обходе сетки меняются только координаты узла.
 Expression::Expression(const std::string& formula) {
     Parser(formula, code_).compile();
+}
+
+// Проверяем именно инструкцию чтения времени, чтобы не затронуть tan, sqrt и другие функции.
+bool Expression::uses_time() const {
+    for (const auto& instruction : code_) if (instruction.op == T) return true;
+    return false;
 }
 
 // Исполняет подготовленную последовательность операций над локальным стеком значений.

@@ -41,12 +41,9 @@ void PartitionState::prepare(const RunSettings& run, const MeshPartition& part, 
     }
 
     // Из всех периодических копий начальное значение задаёт процесс-владелец представителя.
-    for (MeshIndex node = 0; node < part.nodes.size(); ++node) {
-        const auto slot = seam->node_dof[node];
-        if (part.nodes[node] == seam->ids[slot] && part.node_owners[node] == world.rank) {
-            std::copy_n(current.data() + node * width, width, initial.data() + slot * width);
-        }
-    }
+    visit_owned_representatives(part, seam, world.rank, [&](MeshIndex node, MeshIndex slot) {
+        std::copy_n(current.data() + node * width, width, initial.data() + slot * width);
+    });
 }
 
 // После обмена с соседями проверяет периодические копии и устанавливает начальное решение.

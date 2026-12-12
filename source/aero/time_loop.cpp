@@ -196,7 +196,7 @@ void integrate_time(const RunSettings& run, const Processes& world, OutputSchedu
             throw std::overflow_error("Step number overflow");
         }
         const bool first_order_start = run.first_order_start(time, number);
-        const double cfl_dt = operations.cfl_step(first_order_start, timing);
+        const double cfl_dt = operations.cfl_step(time, first_order_start, timing);
         // При продолжении сравниваем загруженное поле с исходным полем всего расчёта.
         if (check_initial) {
             const double norm = operations.steady_residual(false,first_order_start,timing);

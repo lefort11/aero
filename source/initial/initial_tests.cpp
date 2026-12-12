@@ -185,9 +185,14 @@ void files() {
         require(bool(s), "cannot write test config");
     }
     const std::vector<double> expected = {1, 0, 3, 1, -1, 4, 2, 2, 6};
+    // Проверяем разреженное чтение консервативного эталона с переставленными столбцами.
+    const std::vector<MeshIndex> selected_nodes = {0, 2};
+    const FieldNodeSelection selected{selected_nodes, snap.mesh_sha256, snap.dimension, snap.counts};
     for (auto format : {FieldFormat::Text, FieldFormat::Binary, FieldFormat::Lzma}) {
         snap.write(data.path, format);
         require(read_initial_file(m, 1.4, cfg.path) == expected, "snapshot component order");
+        require(read_selected_state(selected, data.path, "U", 1.4, {}) == std::vector<double>({1, 0, 3, 2, 2, 6}),
+                "selected conservative snapshot rows");
         const auto u = load(m, block + "rho=density\nux=\"gas velocity\" horizontal\np=pressure");
         for (std::size_t i = 0; i < u.size(); ++i)
             near(u[i], expected[i]);

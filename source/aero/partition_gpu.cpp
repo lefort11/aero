@@ -1,6 +1,7 @@
 #include "../parallel/backend.h"
 #include "../parallel/device_check.h"
 #include "partition_gpu.h"
+#include "../bc/sem/inlets.h"
 #include "../residual/boundary_flux_failure.h"
 #include "../reconstruction/device_stencil.h"
 #include "../parallel/upload_compact.h"
@@ -29,7 +30,7 @@ double PartitionGpu::measure_flux_rate(ResidualOptions options, std::size_t coun
     std::vector<residual_detail::Surface> faces(count);
     std::vector<double> state(5 * count);
     for (std::size_t i = 0; i < count; ++i) {
-        faces[i] = {i, (i + 1) % count, 0, {1, 0, 0}, 1, true};
+        faces[i] = {i, (i + 1) % count, 0, {1, 0, 0}, 1, true, 0};
         state[5 * i] = 1 + .001 * static_cast<double>(i % 31);
         state[5 * i + 1] = .125;
         state[5 * i + 4] = 2.5;
@@ -142,7 +143,7 @@ PartitionGpu::Storage::~Storage() {
 void PartitionGpu::layout(residual_detail::Geometry g,
                           const std::vector<MeshIndex>& computed, const std::vector<MeshIndex>& owned,
                           const double* volumes, std::size_t state_nodes, bool compact_buffer,
-                          bool whole_mesh) {
+                          bool whole_mesh, sem::Inlets& inlets) {
     const auto cache_start=storage_.used;
 #ifdef AERO_HAS_TURBULENCE
     grid_.filtered_gas=nullptr;
@@ -167,7 +168,7 @@ void PartitionGpu::layout(residual_detail::Geometry g,
     g.incidence = upload_records<residual_detail::OrientedFace32>(storage_,g.offsets[g.nodes],g.incidence.wide);
     g.offsets = upload_indices(storage_,g.nodes+1,g.offsets.wide);
     grid_.volumes = storage_.allocate(g.nodes, volumes);
-    g.patches = upload_boundary_patches(storage_, g.patches);
+    g.patches = inlets.upload(storage_, g.patches);
     if (!storage_.base) compact_slopes_.prepare(g.stencil);
     const auto exceptions=compact_slopes_.bind(g.stencil);
     compact_slopes_.use_edge_data(g.stencil,g.surfaces);

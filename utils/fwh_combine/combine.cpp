@@ -3,6 +3,8 @@
 #include "../../source/io/output_paths.h"
 #include "../../source/io/utf8_label.h"
 #include <algorithm>
+#include <charconv>
+#include <exception>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -18,9 +20,10 @@ struct Argument {
     std::vector<size_t> columns; // Для каждого выходного микрофона даёт номер столбца аргумента.
 };
 
-// Рабочее состояние одной метки. Промежуточные давления хранятся только в row.
+// Рабочее состояние одной метки. Заголовок общий для всех строк пакета.
 struct Signal {
-    Row row;                                    // Буфер текущего отсчёта.
+    std::vector<std::string> names;
+    std::vector<Row> rows;
     std::unique_ptr<TableReader> input;          // Читатель только исходной метки.
     std::vector<Argument> arguments;             // Подготовленные входы sum или mean.
     std::unique_ptr<fwh::TableWriter> output;    // Писатель создаётся при наличии записи в [write].
@@ -29,8 +32,8 @@ struct Signal {
 
 // Подготавливает перестановку столбцов и указывает первый различающийся микрофон.
 Argument match(const std::vector<Definition>& defs,const std::vector<Signal>& signals,size_t first,size_t id) {
-    const auto& names=signals[id].row.names;
-    const auto& expected=signals[first].row.names;
+    const auto& names=signals[id].names;
+    const auto& expected=signals[first].names;
     std::map<std::string,size_t> indices;
     for (size_t j=0;j<names.size();++j) indices.emplace(names[j],j);
     Argument result{id,{}};
@@ -90,36 +93,77 @@ std::string timestamp(const Row& row) {
 
 // Суммирует один отсчёт с поправкой Ноймайера для вкладов противоположного знака.
 // mean делит результат на число аргументов данного выражения, включая промежуточные метки.
-void evaluate(size_t index,const std::vector<Definition>& defs,std::vector<Signal>& signals) {
+void evaluate(size_t index,size_t row,const std::vector<Definition>& defs,std::vector<Signal>& signals) {
     auto& signal=signals[index];
-    auto& out=signal.row;
+    auto& out=signal.rows[row];
     const size_t first=signal.arguments.front().signal;
-    const auto& base=signals[first].row;
+    const auto& base=signals[first].rows[row];
     out.available=base.available;
     out.time=base.time;
     for (const auto& arg:signal.arguments) {
-        const auto& other=signals[arg.signal].row;
+        const auto& other=signals[arg.signal].rows[row];
         if (base.available!=other.available || (base.available && base.time!=other.time))
             throw FieldError(defs[index].name+": time mismatch: "+defs[first].name+"="+timestamp(base)+
                              ", "+defs[arg.signal].name+"="+timestamp(other));
     }
     if (!out.available) return;
     const long double divisor=defs[index].operation==Operation::Mean ? static_cast<long double>(signal.arguments.size()) : 1.L;
-    for (size_t j=0;j<out.names.size();++j) {
+    for (size_t j=0;j<signal.names.size();++j) {
         long double sum=0.,correction=0.;
         for (const auto& arg:signal.arguments) {
-            const long double p=signals[arg.signal].row.pressure[arg.columns[j]];
+            const long double p=signals[arg.signal].rows[row].pressure[arg.columns[j]];
             const long double next=sum+p;
             correction+=std::abs(sum)>=std::abs(p) ? (sum-next)+p : (p-next)+sum;
             sum=next;
         }
         out.pressure[j]=static_cast<double>((sum+correction)/divisor);
-        if (!std::isfinite(out.pressure[j])) throw FieldError(defs[index].name+": pressure overflow for "+out.names[j]);
+        if (!std::isfinite(out.pressure[j])) throw FieldError(defs[index].name+": pressure overflow for "+signal.names[j]);
     }
+}
+
+// Ошибки не покидают область OpenMP. При нескольких сбоях сообщаем первый по индексу.
+template<class Function>
+void distribute(size_t count,int threads,const Function& work) {
+    if (threads==1 || count<2) {
+        for (size_t i=0;i<count;++i) work(i);
+        return;
+    }
+    std::vector<std::exception_ptr> errors(count);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(threads)
+#endif
+    for (size_t i=0;i<count;++i) {
+        try { work(i); }
+        catch (...) { errors[i]=std::current_exception(); }
+    }
+    for (const auto& error:errors) if (error) std::rethrow_exception(error);
+}
+
+// Преобразуем числа без общей локали и передаём потоку вывода пакет целиком.
+void write_rows(Signal& signal,size_t count) {
+    std::string text;
+    const auto append=[&](double value) {
+        char buffer[32];
+        const auto result=std::to_chars(buffer,buffer+sizeof(buffer),value,std::chars_format::general,
+                                        std::numeric_limits<double>::max_digits10);
+        if (result.ec!=std::errc{}) throw FieldError("Cannot format pressure table");
+        text.append(buffer,result.ptr);
+    };
+    for (size_t r=0;r<count;++r) {
+        const auto& row=signal.rows[r];
+        if (!row.available) break;
+        append(row.time);
+        for (const auto value:row.pressure) {
+            text+='\t';
+            append(value);
+        }
+        text+='\n';
+    }
+    signal.output->rows(text);
 }
 }
 
-void combine(const std::string& config) {
+void combine(const std::string& config,int threads) {
     const auto defs=read_config(config);
     std::vector<Signal> signals(defs.size());
     // Обратный обход находит входы [write]. Хвост цепочки указывает только на уже объявленные метки.
@@ -128,37 +172,61 @@ void combine(const std::string& config) {
         if (!defs[i].output.empty()) signals[i].needed=true;
         if (signals[i].needed) for (const auto arg:defs[i].arguments) signals[arg].needed=true;
     }
-    std::vector<size_t> active;
+    std::vector<size_t> inputs,operations,outputs;
+    size_t bytes_per_row=0;
     for (size_t i=0;i<defs.size();++i) {
         auto& signal=signals[i];
         if (!signal.needed) continue;
-        active.push_back(i);
-        if (defs[i].operation==Operation::Signal)
-            signal.input.reset(new TableReader(defs[i].name,defs[i].input,signal.row));
-        else {
+        if (defs[i].operation==Operation::Signal) {
+            signal.input.reset(new TableReader(defs[i].name,defs[i].input,signal.names));
+            inputs.push_back(i);
+        } else {
             const auto first=defs[i].arguments.front();
-            signal.row.names=signals[first].row.names;
-            signal.row.pressure.resize(signal.row.names.size());
+            signal.names=signals[first].names;
             for (size_t arg:defs[i].arguments) signal.arguments.push_back(match(defs,signals,first,arg));
+            operations.push_back(i);
         }
+        if (!defs[i].output.empty()) outputs.push_back(i);
+        bytes_per_row+=sizeof(Row)+signal.names.size()*sizeof(double);
     }
+    if (outputs.empty()) return;
     prepare_destinations(config,defs);
-    std::vector<size_t> outputs;
-    for (size_t i:active) if (!defs[i].output.empty()) {
-        signals[i].output.reset(new fwh::TableWriter(defs[i].output,signals[i].row.names));
-        outputs.push_back(i);
+    for (size_t i:outputs)
+        signals[i].output.reset(new fwh::TableWriter(defs[i].output,signals[i].names,true));
+
+    // Ограничиваем объём буферов независимо от длины истории.
+    const size_t batch=std::max<size_t>(1,std::min<size_t>(256,8*1024*1024/bytes_per_row));
+    const size_t jobs=std::max({inputs.size(),outputs.size(),operations.empty() ? size_t(1) : batch});
+    if (jobs<static_cast<size_t>(threads)) threads=static_cast<int>(jobs);
+    for (auto& signal:signals) if (signal.needed) {
+        signal.rows.resize(batch);
+        for (auto& row:signal.rows) row.pressure.resize(signal.names.size());
     }
-    bool more=true;
-    while (more) {
-        more=false;
-        for (size_t i:active) {
-            auto& signal=signals[i];
-            if (signal.input) signal.input->next(signal.row);
-            else evaluate(i,defs,signals);
-            if (!signal.row.available) continue;
-            more=true;
-            if (signal.output) signal.output->row(signal.row.time,signal.row.pressure.data());
-        }
+    std::cout<<"FW-H combine: "<<threads<<" thread(s), "<<inputs.size()<<" inputs, "<<outputs.size()<<" outputs"<<std::endl;
+    for (;;) {
+        // Один поток на файл сохраняет порядок чтения и проверки времени.
+        distribute(inputs.size(),threads,[&](size_t k) {
+            auto& signal=signals[inputs[k]];
+            bool more=true;
+            for (auto& row:signal.rows) {
+                if (more) signal.input->next(row);
+                else row.available=false;
+                more=row.available;
+            }
+        });
+        size_t rows=batch;
+        while (rows && std::none_of(inputs.begin(),inputs.end(),[&](size_t i) {
+            return signals[i].rows[rows-1].available;
+        })) --rows;
+        if (!rows) break;
+        // Внутри отсчёта выполняем зависимые операции в порядке объявления.
+        if (!operations.empty()) distribute(rows,threads,[&](size_t r) {
+            for (size_t i:operations) evaluate(i,r,defs,signals);
+        });
+        distribute(outputs.size(),threads,[&](size_t k) {
+            write_rows(signals[outputs[k]],rows);
+        });
+        if (rows<batch) break;
     }
     for (size_t i:outputs) signals[i].output->finish();
     for (size_t i:outputs) {

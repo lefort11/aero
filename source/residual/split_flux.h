@@ -201,8 +201,9 @@ KOKKOS_FORCEINLINE_FUNCTION bool finish_linear_split(const Geometry& g,const Sur
     } else {
         for (unsigned k=0;k<width;++k) diss[k]*=speed;
     }
+    const double upwind=s.upwind(g.options.upw_coeff);
     for (unsigned k=0;k<width;++k)
-        out.flux[k]=.5*(fl[k]+fr[k])+.25*df[k]+g.options.upw_coeff*diss[k];
+        out.flux[k]=.5*(fl[k]+fr[k])+.25*df[k]+upwind*diss[k];
     return integrate_split_flux(g,s,ul,ur,fl,fr,speed,out);
 }
 
@@ -245,6 +246,9 @@ AERO_HOST_DEVICE inline bool general_characteristic_split(const Geometry& g,Inde
         }
     }
     double jump[5],wjump[5],waves[5],a[5];
+    const double upwind=s.upwind(g.options.upw_coeff);
+    const double hybrid=s.hybrid(g.options.mp6_hybrid);
+    const auto mp=edge_mp5(s,st.mp5);
     for (unsigned k=0;k<width;++k) jump[k]=ur[k]-ul[k];
     if (!project(jump,wjump)) return false;
     for (unsigned k=0;k<width;++k) {
@@ -253,7 +257,7 @@ AERO_HOST_DEVICE inline bool general_characteristic_split(const Geometry& g,Inde
             const int acoustic=k==0 ? -1 : k==width-1 ? 1 : 0;
             lambda=euler_detail::acoustic_modulus(basis.eigenvalues[k],acoustic ? g.options.entropy_fix*basis.sound_speed : 0.);
         }
-        a[k]=lambda*g.options.upw_coeff;
+        a[k]=lambda*upwind;
         waves[k]=-.5*a[k]*wjump[k];
     }
     for (unsigned side=0;side<2;++side) {
@@ -263,17 +267,17 @@ AERO_HOST_DEVICE inline bool general_characteristic_split(const Geometry& g,Inde
         for (unsigned k=0;k<width;++k) {
             double v[4]={};
             for (unsigned j=0;j<rows[side];++j) v[j]=.5*(dg[side][j][k]+sign*a[k]*dw[side][j][k]);
-            delta[k]=order[side] ? nonlinear_increment(order[side],v,st.epsilon(2*edge+side),st.mp5) : v[0];
+            delta[k]=order[side] ? nonlinear_increment(order[side],v,st.epsilon(2*edge+side),mp) : v[0];
         }
-        if ((st.mp5.enabled || st.mp5.weno) && g.options.mp6_hybrid>0. && rows[0]==4 && rows[1]==4) {
+        if ((mp.enabled || mp.weno) && hybrid>0. && rows[0]==4 && rows[1]==4) {
             FixedMatrix<double,5,5> v;
             for (unsigned k=0;k<width;++k) {
                 for (unsigned j=0;j<4;++j) v(j,k)=.5*(dg[0][j][k]+sign*a[k]*dw[0][j][k]);
                 v(4,k)=.5*(dg[1][3][k]+sign*a[k]*dw[1][3][k]);
             }
             double l[5],r[5];
-            if (st.mp5.weno) mp6::reconstruct<true>(v,width,st.mp5,g.options.mp6_hybrid,l,r);
-            else mp6::reconstruct<false>(v,width,st.mp5,g.options.mp6_hybrid,l,r);
+            if (mp.weno) mp6::reconstruct<true>(v,width,mp,hybrid,l,r);
+            else mp6::reconstruct<false>(v,width,mp,hybrid,l,r);
             for (unsigned k=0;k<width;++k) delta[k]=side ? r[k] : l[k];
         }
         for (unsigned k=0;k<width;++k) waves[k]+=.5*sign*delta[k];

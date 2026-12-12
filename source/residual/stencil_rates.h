@@ -63,8 +63,8 @@ struct StencilRates {
         const unsigned mask = face.use_nodal_traces;
         if (first_order || mask == 1 || mask == 6 || !stencil.has_owners()) return;
         const Index left = 2*edge;
-        const bool coupled = (!stencil.weno_order && upwind < 1.) ||
-            (hybrid > 0. && stencil.weno_order && (stencil.mp5.enabled || stencil.mp5.weno) &&
+        const bool coupled = (!stencil.weno_order && face.upwind(upwind) < 1.) ||
+            (face.hybrid(hybrid) > 0. && stencil.weno_order && (stencil.mp5.enabled || stencil.mp5.weno) &&
              stencil.weno_order[left] == 5 && stencil.weno_order[left+1] == 5);
         const double mass = high_order_sa ? flux[edge].flux[0] : 0.;
         const unsigned upstream = mass < 0. ? 1 : 0;

@@ -2,6 +2,7 @@
 BC_DIR := source/bc
 BC_HEADERS := source/parallel/kernel_math.h $(BC_DIR)/bc.h source/eulersolver/euler.h source/io/freestream.h
 BC_TEST_HEADERS := $(BC_HEADERS) $(BC_DIR)/bc_test_case.h
+BC_TEST_HEADERS += $(wildcard $(BC_DIR)/sem/*.h) $(BC_DIR)/profile.h $(BC_DIR)/sem_tests.h
 BC_LIB := $(BUILD)/libaero_bc.a
 PERIODIC_HEADERS := $(BC_DIR)/periodic.h $(CV_HEADERS) $(RECONSTRUCTION_HEADERS)
 PERIODIC_SOURCES := $(BC_DIR)/periodic.cpp $(BC_DIR)/periodic_stencil.cpp

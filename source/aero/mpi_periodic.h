@@ -32,5 +32,19 @@ struct PeriodicPartition {
 // Строит компактные данные для тех же узловых сумм, что и в обычной периодической области.
 PeriodicPartition partition_periodic(const MeshPartition&, CvView, const std::vector<PeriodicPair>&,
                                      const Processes&);
+
+// Посещает собственные степени свободы в порядке исходных узлов. На шве берём
+// только представителя, у которого уже собран объём всех периодических копий.
+// Обработчик получает индекс геометрической точки и индекс строки решателя.
+template<class Visit>
+void visit_owned_representatives(const MeshPartition& part, const PeriodicPartition* seam,
+                                 int rank, const Visit& visit) {
+    for (MeshIndex node = 0; node < part.nodes.size(); ++node) {
+        if (part.node_owners[node] != rank) continue;
+        const auto slot = seam ? seam->node_dof[node] : node;
+        if (seam && seam->ids[slot] != part.nodes[node]) continue;
+        visit(node, slot);
+    }
+}
 }
 #endif

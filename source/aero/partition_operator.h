@@ -7,7 +7,11 @@
 #include "../io/diagnostic_fields.h"
 #include "solver_timings.h"
 #include "../residual/residual_detail.h"
+#include "../bc/sem/inlets.h"
 #include "../explicit/explicit_stage.h"
+#ifdef AERO_HAS_SPONGE
+#include "../sponge/storage.h"
+#endif
 #ifdef AERO_HAS_TURBULENCE
 #include "../turbulence/transport.h"
 #endif
@@ -22,6 +26,7 @@
 
 namespace aero {
 struct RunSettings;
+struct FieldNodeSelection;
 class Report;
 struct FlowSummary;
 // Все ранги откатывают одну попытку. Каждый помечает только свои отказавшие узлы.
@@ -48,6 +53,19 @@ public:
                       const Processes& world, StencilRequests* requests, bool cuda, bool cell_height_cfl);
     // Число узлов состояния с учётом удалённых узлов шаблонов реконструкции.
     Id state_nodes() const;
+    // Возвращает число активных площадок для общей проверки входов на всех рангах.
+    Id synthetic_sites() const { return inlets_.count(); }
+    // Сохраняет абсолютное время стадии до сборки граничного потока.
+    void set_boundary_time(double time) { boundary_time_ = time; }
+#ifdef AERO_HAS_SPONGE
+    // Собирает таблицу поглощения до планирования памяти карты.
+    Id prepare_sponge(const MeshPartition&, const PeriodicPartition*, const RunSettings&);
+    // Привязывает исходное поле или загружает отдельный эталон после восстановления.
+    void bind_sponge(const RunSettings&, const FieldNodeSelection&, const std::string& hash,
+                     const std::vector<double>& initial);
+    // Обновляет только принадлежащие процессу узлы слоя в активной памяти.
+    void apply_sponge(std::vector<double>& state, const std::vector<double>& initial, double dt);
+#endif
     // Средние нужны только при заказе пульсаций. Раскладка GPU учитывает их размер.
     void enable_time_samples() { track_time_ = true; }
     // Инициализирует накопление статистики с учётом восстановленных моментов.
@@ -211,6 +229,13 @@ public:
 
     std::vector<MeshIndex> owned; // Локальные номера узлов, которые обновляет этот процесс.
 private:
+#ifdef AERO_HAS_SPONGE
+    std::unique_ptr<sponge::Storage> sponge_; // Отсутствует при выключенном слое.
+#endif
+#ifdef AERO_HAS_VISCOSITY
+    // Убирает скорость на стенке с сохранением внутренней энергии строки газа.
+    void apply_wall_row(Id node, double* u) const;
+#endif
     // Добавляет рёбра с собственным узлом и запоминает, кому нужно передать поток.
     void add_edge_surfaces(MeshView mesh, CvView cv, const PeriodicPartition* periodic,
                            const ResidualFrame& frame, StencilRequests* requests);
@@ -392,6 +417,8 @@ private:
     bool gas_current_ = false; // В однопроцессном расчёте стадия обновляет сразу и поле, и этот массив.
     PartitionStencil stencil_;                       // Строки реконструкции и дополнительные удалённые узлы.
     std::vector<ProfileState> boundary_profiles_; // Профили физических площадок в порядке сборки потоков.
+    sem::Inlets inlets_;       // Только площадки с активными пульсациями скорости.
+    double boundary_time_ = 0.; // Время текущей стадии, включая повтор после отказа.
     std::vector<residual_detail::Surface> surfaces_; // Сначала рёбра, затем части физических границ.
     std::vector<EulerFluxResult> flux_;              // Потоки для каждой поверхности при расчёте на CPU.
     std::vector<Id> compute_; // Индексы поверхностей, на которых процесс сам вычисляет поток.

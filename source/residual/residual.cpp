@@ -2,6 +2,7 @@
 #include "flux_cfl.h"
 #include "boundary_flux_failure.h"
 #include "../bc/profile.h"
+#include "../bc/sem/execution.h"
 #include "../parallel/parallel_for.h"
 #include "../parallel/upload_compact.h"
 #include "../parallel/wall_timer.h"
@@ -167,6 +168,8 @@ struct SpatialResidual::Impl {
     std::vector<Surface> surfaces;       // Сначала внутренние рёбра, затем физические площадки.
     // Узловые данные профилей физических границ.
     std::vector<ProfileState> profiles;
+    sem::Inlets inlets;             // Площадки с синтетической турбулентностью.
+    double boundary_time = 0.;      // Время стадии, задаваемое вызывающим интегратором.
     BoundaryPatches patches;             // Метки и правила физических границ.
     std::vector<Index> offsets;          // Начало и конец списка для каждого узла.
     std::vector<OrientedFace> incidence; // Номера поверхностей с ориентацией относительно узла.
@@ -230,7 +233,7 @@ struct SpatialResidual::Impl {
                     throw std::invalid_argument("residual: invalid physical boundary");
                 if (needs_nodal_traces(bc.by_patch[b.patch].type()))
                     inlet_outlet_node[b.node] = 1;
-                append_boundary_profile(profiles,bc,b,d,frame.axis,options.gamma);
+                append_boundary_profile(profiles,bc,b,d,frame.axis,options.gamma,inlets);
                 project_surface(s, b.area, d, frame);
             }
         }
@@ -265,7 +268,7 @@ struct SpatialResidual::Impl {
         g.surfaces = upload_records<Surface32>(storage,surfaces.size(),surfaces.data());
         g.offsets = upload_indices(storage,offsets.size(),offsets.data());
         g.incidence = upload_records<OrientedFace32>(storage,incidence.size(),incidence.data());
-        g.patches = upload_boundary_patches(storage, g.patches);
+        g.patches = inlets.upload(storage, g.patches);
         g.stencil = context.device_view();
         device_flux = storage.allocate<EulerFluxResult>(surfaces.size());
         device_error = storage.allocate<Index>(1);
@@ -302,6 +305,11 @@ SpatialResidual::SpatialResidual(unsigned d, PeriodicView grid, ReconstructionSt
 }
 // Освобождает принадлежащие объекту ресурсы при завершении его времени жизни.
 SpatialResidual::~SpatialResidual() {}
+
+// Не накапливаем время внутри оператора. Повтор стадии обязан дать тот же профиль.
+void SpatialResidual::set_boundary_time(double time) {
+    p_->boundary_time = time;
+}
 
 // Для якобиана используем уже спроецированные площади и ту же таблицу границ.
 int SpatialResidual::jacobian_geometry(Geometry& host, Geometry& active) const {
@@ -368,6 +376,7 @@ void SpatialResidual::Impl::assemble(const double* u, const double* u0, double* 
         gpu::DeviceScope scope(device);
         gpu::checked(scope.status);
         const auto queue = static_cast<aero::gpu::Stream>(stream);
+        sem::apply(inlets,boundary_time,profiles.data(),stream);
         gpu::checked(aero::gpu::fill_async(device_error, 0xff, sizeof(Index), queue));
         launch_residual(g, u, u0, device_flux, r, edge, boundary, device_error, queue);
         Index bad;
@@ -383,6 +392,7 @@ void SpatialResidual::Impl::assemble(const double* u, const double* u0, double* 
     // Первый проход по поверхностям: каждое ребро или площадка заполняет свою запись в buffer.
     {
         WallTimer timer(flux_seconds);
+        sem::apply(inlets,boundary_time,profiles.data());
         cpu_face_fluxes({g, nullptr, g.faces, u, u0, buffer.data(), edge, boundary, false});
     }
     // Второй проход по узлам: каждый поток читает готовые вклады и пишет только строку своего узла.

@@ -19,20 +19,24 @@ struct SaEdgeConvection {
     double upwind, hybrid;
 
     // Восстанавливает приращение рабочей вязкости на выбранной стороне ребра.
-    AERO_HOST_DEVICE double increment(MeshIndex edge, bool right) const {
+    AERO_HOST_DEVICE double increment(MeshIndex edge, bool right, Mp5Settings mp) const {
         const auto side = right ? ReconstructionSide::Right : ReconstructionSide::Left;
         const auto owner = stencil.owner(2*edge + right);
         const ReconstructionFieldView field{working,1,1};
         double value = 0.;
-        reconstruct_increment2(stencil, edge, side, working+owner, 1, field, &value);
+        auto local=stencil;
+        local.mp5=mp;
+        reconstruct_increment2(local, edge, side, working+owner, 1, field, &value);
         return value;
     }
 
     // Возвращаем сдвиг относительно узла выше по потоку. В обычном случае
     // нужна лишь одна сторона. Обе стороны нужны только для центральной примеси.
-    AERO_HOST_DEVICE double face_increment(MeshIndex edge, bool right) const {
-        const auto& face = surfaces[edge];
-        if (hybrid > 0. && (stencil.mp5.enabled || stencil.mp5.weno) &&
+    AERO_HOST_DEVICE double face_increment(MeshIndex edge, bool right, const residual_detail::Surface& face) const {
+        const auto mp=residual_detail::edge_mp5(face,stencil.mp5);
+        const double h=face.hybrid(hybrid);
+        const double weight=face.upwind(upwind);
+        if (h > 0. && (mp.enabled || mp.weno) &&
             stencil.weno_order[2*edge] == 5 && stencil.weno_order[2*edge+1] == 5) {
             const ReconstructionFieldView field{working,1,1};
             FixedMatrix<double,5,1> slopes;
@@ -41,18 +45,18 @@ struct SaEdgeConvection {
                 slopes(k, 0) = evaluate_reconstruction_row(stencil.slope_row(row),row/4,0,field);
             }
             double left = 0., other = 0.;
-            if (stencil.mp5.weno) mp6::reconstruct<true>(slopes,1,stencil.mp5,hybrid,&left,&other);
-            else mp6::reconstruct<false>(slopes,1,stencil.mp5,hybrid,&left,&other);
+            if (mp.weno) mp6::reconstruct<true>(slopes,1,mp,h,&left,&other);
+            else mp6::reconstruct<false>(slopes,1,mp,h,&left,&other);
             return right ? -.5*other : .5*left;
         }
-        if (!stencil.weno_order && upwind < 1.) {
+        if (!stencil.weno_order && weight < 1.) {
             residual_detail::EdgeTraces values;
-            values.left[0] = working[face.begin] + .5*increment(edge,false);
-            values.right[0] = working[face.end] - .5*increment(edge,true);
-            residual_detail::blend_ebr_traces(values,1,upwind);
+            values.left[0] = working[face.begin] + .5*increment(edge,false,mp);
+            values.right[0] = working[face.end] - .5*increment(edge,true,mp);
+            residual_detail::blend_ebr_traces(values,1,weight);
             return right ? values.right[0]-working[face.end] : values.left[0]-working[face.begin];
         }
-        return (right ? -.5 : .5)*increment(edge,right);
+        return (right ? -.5 : .5)*increment(edge,right,mp);
     }
 
     // Вычисляет противопоточный перенос SA по направлению газового потока массы.
@@ -67,7 +71,7 @@ struct SaEdgeConvection {
             const double w = working[right ? face.end : face.begin];
             // Ограничиваем добавку к значению до [-w,w]. Тогда уносимая величина
             // лежит в [0,2w]; из узла с w=0 поправка ничего вывести не может.
-            const double delta = face_increment(edge,right);
+            const double delta = face_increment(edge,right,face);
             flux = mass * ::fmax(-w,::fmin(w,delta));
         }
         correction[edge] = flux;

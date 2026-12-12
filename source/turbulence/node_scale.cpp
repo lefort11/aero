@@ -88,6 +88,7 @@ void NodeScaleStorage::prepare(NodeScale& g,const MeshPartition& part,const Peri
     g.active=true;
     if (scale==Scale::Vol) return;
     const auto topology=part.mesh.view();
+    MeshIndex stored_cells=topology.cell_count; // Граница между центрами элементов и центрами граней.
     bool tetra_max=false;
     if (ddes && scale==Scale::Max && topology.dimension==3) {
         // На чисто гексаэдральной сетке сохраняем один обход уникальных рёбер.
@@ -103,18 +104,35 @@ void NodeScaleStorage::prepare(NodeScale& g,const MeshPartition& part,const Peri
     if (world.size==1 && (!seam || seam->ids.size()==part.nodes.size())) {
         const auto slot=[&](MeshIndex n){return seam ? seam->node_dof[n] : n;};
         if (directed) {
-            const auto mesh=part.mesh.view();
-            centers_.resize(mesh.cell_count+mesh.face_count);
+            // Сначала идут элементы, затем грани. Все вершины одной сущности
+            // посещаются подряд. Считаем её только при первой внутренней вершине.
+            MeshIndex previous=~MeshIndex(0),count=0;
+            stored_cells=0;
             offsets_.assign(rows+1,0);
-            visit_geometry(part,frame,world,true,false,[&](MeshIndex n,MeshIndex id,Coordinate center,Coordinate,double) {
-                centers_[id]=center;
+            visit_geometry(part,frame,world,true,false,[&](MeshIndex n,MeshIndex id,Coordinate,Coordinate,double) {
+                if (!g.inside(slot(n))) return;
+                if (previous!=id) {
+                    previous=id;
+                    ++count;
+                    if (id<topology.cell_count) ++stored_cells;
+                }
                 ++offsets_[slot(n)+1];
             });
             for(MeshIndex i=0;i<rows;++i) offsets_[i+1]+=offsets_[i];
             indices_.resize(offsets_.back());
+            centers_.resize(count);
+            previous=~MeshIndex(0);
+            count=0;
             auto next=offsets_;
-            visit_geometry(part,frame,world,true,false,[&](MeshIndex n,MeshIndex id,Coordinate,Coordinate,double) {
-                indices_[next[slot(n)]++]=id;
+            // Записываем каждый нужный центр один раз. Порядок в строках
+            // остаётся исходным, дополнительная таблица перенумерации не нужна.
+            visit_geometry(part,frame,world,true,false,[&](MeshIndex n,MeshIndex id,Coordinate center,Coordinate,double) {
+                if (!g.inside(slot(n))) return;
+                if (previous!=id) {
+                    previous=id;
+                    centers_[count++]=center;
+                }
+                indices_[next[slot(n)]++]=count-1;
             });
         } else visit_geometry(part,frame,world,false,tetra_max,[&](MeshIndex n,MeshIndex,Coordinate,Coordinate,double length) {
             edge(slot(n),length);
@@ -131,6 +149,8 @@ void NodeScaleStorage::prepare(NodeScale& g,const MeshPartition& part,const Peri
             };
             visit_geometry(part,frame,world,directed,tetra_max,[&](MeshIndex n,MeshIndex,Coordinate,Coordinate offset,double length){
                 const auto slot=seam ? seam->node_dof[n] : n;
+                // Для vol не храним и не пересылаем центры даже в первом внешнем ряду SLA.
+                if (directed && !g.inside(slot)) return;
                 // Высоты и рёбра можно сразу свести к одному максимуму в существующем массиве узлов.
                 if (tetra_max) { edge(slot,length); return; }
                 const int owner=seam ? seam->owners[slot] : part.node_owners[n];
@@ -193,7 +213,7 @@ void NodeScaleStorage::prepare(NodeScale& g,const MeshPartition& part,const Peri
         directions_.resize(rows);
         g.directions=directions_.data();
     }
-    compact_centers(g,part.mesh.view().cell_count);
+    compact_centers(g,stored_cells);
 }
 
 // На обычной сетке центр принадлежит многим узлам. Храним повторяющееся

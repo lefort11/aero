@@ -6,6 +6,7 @@
 #endif
 #include "../residual/boundary_flux_failure.h"
 #include "../bc/profile.h"
+#include "../bc/sem/execution.h"
 #include "../io/settings.h"
 #include "partition_kernels.h"
 #include "../parallel/parallel_for.h"
@@ -152,7 +153,7 @@ void PartitionOperator::add_boundary_surfaces(CvView cv, const PeriodicPartition
             requests->inlet_nodes.insert(ids_[piece.node]);
         }
         Surface surface{};
-        append_boundary_profile(boundary_profiles_,patches,piece,cv.dimension,frame.axis,gamma);
+        append_boundary_profile(boundary_profiles_,patches,piece,cv.dimension,frame.axis,gamma,inlets_);
         surface.begin = piece.node;
         surface.patch = piece.patch;
         residual_detail::project_surface(surface, piece.area, cv.dimension, frame);
@@ -242,7 +243,7 @@ void PartitionOperator::prepare_viscosity(const MeshPartition& part, const Perio
     };
 #ifdef AERO_HAS_TURBULENCE
     aes_->configure_node_scale(part,seam,frame,world_,{grid_.surfaces,grid_.incidence,grid_.offsets},
-                               grid_.edges,grid_.nodes,volumes_);
+                               grid_.edges,grid_.nodes,volumes_,run.turbulence_zone,surfaces_.data());
 #endif
     aes_->prepare(part,seam,frame,world_,settings,grid_.options.gamma,run.mach,grid_.nodes,locate);
     world_.local([&] {
@@ -261,15 +262,16 @@ void PartitionOperator::prepare_viscosity(const MeshPartition& part, const Perio
     });
 }
 // При задании u=0 убираем только кинетическую энергию: начальные p и T сохраняются.
-void PartitionOperator::apply_wall(std::vector<double>& field) const {
-    for (Id node : owned) {
-        if (!aes_->wall[node]) continue;
-        double* u = field.data()+node*width_;
-        for (unsigned m = 1; m+1 < width_; ++m) {
-            u[width_-1] -= .5 * (u[m]/u[0])*u[m];
-            u[m] = 0.;
-        }
+void PartitionOperator::apply_wall_row(Id node, double* u) const {
+    if (!aes_->wall[node]) return;
+    for (unsigned m = 1; m+1 < width_; ++m) {
+        u[width_-1] -= .5 * (u[m]/u[0])*u[m];
+        u[m] = 0.;
     }
+}
+// Применяет условие прилипания на собственных узлах полного поля.
+void PartitionOperator::apply_wall(std::vector<double>& field) const {
+    for (Id node : owned) apply_wall_row(node, field.data() + node * width_);
 }
 #endif
 
@@ -372,7 +374,14 @@ void PartitionOperator::layout_gpu(bool compact_buffer) {
 #ifdef AERO_HAS_VISCOSITY
     gpu_->set_viscosity(aes_.get());
 #endif
-    gpu_->layout(grid_, compute_, owned, volumes_, state_nodes(), compact_buffer, world_.size == 1);
+    gpu_->layout(grid_, compute_, owned, volumes_, state_nodes(), compact_buffer, world_.size == 1, inlets_);
+#ifdef AERO_HAS_SPONGE
+    // Один и тот же проход считает байты при пробе и размещает массивы при окончательной загрузке.
+    if (sponge_) {
+        sponge_->device_nodes = gpu_->layout_sponge_nodes(sponge_->nodes);
+        sponge_->device_reference = gpu_->layout_node_scalars(sponge_->count * width_);
+    }
+#endif
     if (heights_) device_heights_ = gpu_->layout_node_scalars(grid_.nodes, heights_);
     if (need_pressure_rate_) device_pressure_rate_ = gpu_->layout_node_scalars(owned.size());
     if (steady_steps_) {
@@ -975,6 +984,8 @@ bool PartitionOperator::assemble_fluxes(const std::vector<double>& u, const std:
     // Вычисляет очередной этап оператора для текущего состояния поля.
     const auto compute = [&] {
         WallTimer timer(timing.counter(SolverTimings::Flux));
+        // Подготавливаем скорость до выбора режима Роу, без ветвления в цикле граней.
+        sem::apply(inlets_,boundary_time_,boundary_profiles_.data());
         // Каждый процесс вычисляет назначенные ему поверхности, включая физические площадки своих узлов.
         const Id* faces = world_.size == 1 ? nullptr : compute_.data();
         auto batch =

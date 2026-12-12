@@ -447,10 +447,12 @@ boundary_flux(unsigned d, BoundaryConfig patch, const FreeBoundaryRules* free_ru
 #if !defined(AERO_BC_KERNEL_ONLY)
 #include "../mesh/coordinate.h"
 #include "../io/freestream.h"
+#include <memory>
 #include <iosfwd>
 #include <vector>
 #include <string>
 namespace aero {
+namespace sem { struct Options; }
 // Владеет настройками расчёта на CPU. Порядок by_patch соответствует меткам исходной сетки.
 struct ProfileRow {
     // Радиус и примитивные величины в строке радиального профиля.
@@ -466,6 +468,10 @@ struct BoundaryProfile {
     ProfileFallback fallback = ProfileFallback::Full;
     // Таблица интерполяции по радиусу.
     std::vector<ProfileRow> rows;
+    // Разделяем неизменяемые параметры SEM между копиями таблицы на хосте.
+    std::shared_ptr<const sem::Options> synthetic;
+    // У однородного профиля все площадки используют одно заданное опорное состояние.
+    bool uniform = false;
 };
 // Владеет правилами и профилями граничных участков сетки.
 struct BoundaryPatches {
@@ -487,10 +493,14 @@ struct BoundaryPatches {
 };
 // Одна раскладка для обычного и MPI-расчёта на GPU. Нулевое число free не требует памяти под правила.
 template <class DeviceStorage>
-BoundaryPatchView upload_boundary_patches(DeviceStorage& storage, BoundaryPatchView host) {
+BoundaryPatchView upload_boundary_patches(DeviceStorage& storage, BoundaryPatchView host,
+                                          ProfileState** writable_profiles = nullptr) {
     host.by_patch = storage.allocate(host.patch_count, host.by_patch);
     host.free_rules = storage.allocate(host.free_count, host.free_rules);
-    host.profiles = storage.allocate(host.profile_count,host.profiles);
+    // Потоки видят профиль только для чтения. Обновлять его может владелец SEM.
+    auto* profiles = storage.allocate(host.profile_count,host.profiles);
+    if (writable_profiles) *writable_profiles = profiles;
+    host.profiles = profiles;
     return host;
 }
 // Имена сопряжённых участков и сдвиг между ними.

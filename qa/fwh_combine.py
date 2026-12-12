@@ -19,7 +19,9 @@ def table(path, names, rows):
 def read(path):
     """Читает все строки небольшого контрольного результата без округления значений."""
     with path.open(encoding="utf-8") as file:
-        header = file.readline().split()
+        line = file.readline()
+        assert line.startswith("#"), line
+        header = line[1:].split()
         return header, [tuple(map(float, line.split())) for line in file]
 
 
@@ -42,6 +44,29 @@ def template_case(executable, work):
         assert read(results / file) == (["t", "p_prime_up", "p_prime_side"],
                                        [(t, *(v*(j+1) for v in values)) for j, t in enumerate(times)])
     print("OK template: two selected outputs, signed sums and equal surface weights")
+
+
+def threaded(executable, work):
+    """Сверяет исходные и промежуточные сигналы через несколько пакетов и неполный хвост."""
+    config = work / "threads.txt"
+    table(work / "left.tsv", ["a", "b"], [(i, i, 2*i) for i in range(531)])
+    table(work / "right.tsv", ["b", "a"], [(i, 4*i, 3*i) for i in range(531)])
+    config.write_text("[signals]\nl=left.tsv\nr=right.tsv\nshort=results/inner.dat\n"
+                      "[operations]\nx=sum(l,r)\ny=mean(l,x)\n"
+                      "[write]\nx=x.dat\ny=y.dat\nshort=short.dat\n", encoding="utf-8")
+    paths = [work / name for name in ("x.dat", "y.dat", "short.dat")]
+    run([executable, config])
+    reference = [p.read_bytes() for p in paths]
+    run([executable, "--threads", "4", config])
+    assert [p.read_bytes() for p in paths] == reference
+    assert read(paths[1])[1] == [(i, 2.5*i, 4*i) for i in range(531)]
+    assert read(paths[2]) == read(work / "results/inner.dat")
+    table(work / "right.tsv", ["b", "a"], [(i, i, i) for i in range(256)] + [(255, 0, 0)])
+    assert "increase strictly" in run([executable, config, "-j", "2"], success=False)
+    for bad in ("0", "-1", "1.5", "999999999999999999"):
+        assert "threads" in run([executable, "--threads", bad, config], success=False)
+    assert [p.read_bytes() for p in paths] == reference
+    print("OK threaded batches, commented headers, CLI and output preservation")
 
 
 def operations(executable, work):
@@ -112,5 +137,6 @@ if __name__ == "__main__":
     with mpi_workspace("fwh-combine-") as directory:
         work = Path(directory)
         template_case(executable, work)
+        threaded(executable, work)
         operations(executable, work)
         errors(executable, work)
