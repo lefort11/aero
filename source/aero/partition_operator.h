@@ -63,8 +63,10 @@ public:
     // Привязывает исходное поле или загружает отдельный эталон после восстановления.
     void bind_sponge(const RunSettings&, const FieldNodeSelection&, const std::string& hash,
                      const std::vector<double>& initial);
+    // Учитываем время отдельного ядра только там, где есть работа после шага.
+    bool separate_sponge() const { return sponge_ && sponge_->count && !sponge_->stage.blocks; }
     // Обновляет только принадлежащие процессу узлы слоя в активной памяти.
-    void apply_sponge(std::vector<double>& state, const std::vector<double>& initial, double dt);
+    void apply_sponge(std::vector<double>& state, double dt);
 #endif
     // Средние нужны только при заказе пульсаций. Раскладка GPU учитывает их размер.
     void enable_time_samples() { track_time_ = true; }
@@ -225,7 +227,7 @@ public:
                                         SolverTimings& timing, const std::function<bool()>& validate);
     // Обновляет собственные узлы на одной стадии интегратора.
     void update_owned(explicit_detail::Stage stage, std::vector<double>& start, double dt,
-                      std::vector<double>& state, bool save_original, const std::vector<double>* backup);
+                      std::vector<double>& state, bool save_original, const std::vector<double>* backup, bool last);
 
     std::vector<MeshIndex> owned; // Локальные номера узлов, которые обновляет этот процесс.
 private:

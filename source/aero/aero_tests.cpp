@@ -1,5 +1,8 @@
 #include "../parallel/backend.h"
 #include "partition_kernels.h"
+#ifdef AERO_HAS_SPONGE
+#include "../sponge/storage.h"
+#endif
 #include "steady_forecast.h"
 #include "../../tests/test_checks.h"
 #include "../mesh/mesh.h"
@@ -42,13 +45,45 @@ void check_steady_forecast() {
     trend.add(0.);
     require(trend.remaining_steps(target) < 0., "steady forecast begins a fresh history");
 }
+#ifdef AERO_HAS_SPONGE
+// Проверяет края 32-битных блоков, пустой промежуток и отказ от маски,
+// если она оказалась бы дороже списка активных строк.
+void check_sponge_rows() {
+    using namespace aero;
+    sponge::Storage layer;
+    layer.slots = {0, 3, 31, 32, 63, 96, 98};
+    layer.index_rows(99,true);
+    require(layer.blocks.size()==4 && !layer.blocks[2].mask, "empty sponge block");
+    for (MeshIndex i=0;i<layer.count;++i) {
+        const auto node=layer.slots[i];
+        const auto bit=std::uint32_t(1)<<(node%32);
+        const auto& block=layer.blocks[node/32];
+        require((block.mask & bit) && block.row(node,bit)==i, "compact sponge index");
+    }
+    sponge::Storage sparse;
+    sparse.slots={1};
+    sparse.index_rows(33,true);
+    require(sparse.blocks.empty(), "sparse sponge uses smaller list");
+
+    // У достаточно сильного слоя эталон мог бы скрыть отрицательное давление.
+    // Проверка обязана остановить стадию до смешивания даже при наличии кэша.
+    const double rates[]={1000.}, ref[]={1.,0.,3.};
+    const sponge::Stage stage{layer.blocks.data(),{rates,ref,true}};
+    double invalid[]={1.,4.,1.};
+    require(!stage.finish<3>(0,1.,1.4,false,true,invalid) && invalid[1]==4.,
+            "sponge does not mask an invalid gas state");
+    require(stage.finish<3>(0,1.,1.4,true,false,invalid) && invalid[1]==0.,
+            "linear perturbations do not require positive pressure");
+}
+#endif
 // Проверяет сборку и обновление поля ядрами подобласти.
 void check_partition_kernels() {
     using namespace aero;
     const residual_detail::Index offsets[] = {0, 1, 2};
     using residual_detail::OrientedFace;
     const OrientedFace incidence[] = {OrientedFace::outward(0), OrientedFace::inward(0)};
-    residual_detail::Geometry grid{};
+    partition_detail::Grid phase{};
+    auto& grid = phase.geometry;
     grid.dim = 1;
     grid.offsets = offsets;
     grid.incidence = incidence;
@@ -60,21 +95,23 @@ void check_partition_kernels() {
     flux.flux[2] = 6;
     flux.max_wave_speed = 9;
     double state[] = {10, 11, 12, 20, 21, 22}, original[3] = {};
-    require(
-        partition_detail::update_node(grid, &flux, volumes, owned, state, original, 0, {0, 0, 1}, .5, true),
-        "owned update");
+    phase.flux = &flux;
+    phase.volumes = volumes;
+    phase.owned = owned;
+    phase.state = state;
+    phase.original = original;
+    require(partition_detail::update_node(phase, 0, {0, 0, 1}, .5, true), "owned update");
     for (unsigned v = 0; v < 3; ++v) {
         require(state[v] == 10 + v && original[v] == 20 + v, "halo untouched and compact original saved");
         require(state[3 + v] == 20 + v + .5 * (v + 1), "signed flux divided by owned volume");
     }
-    require(partition_detail::update_node(grid, &flux, volumes, owned, state, original, 0, {1, .75, .25}, .5,
-                                          false),
+    require(partition_detail::update_node(phase, 0, {1, .75, .25}, .5, false),
             "SSPRK blend");
     for (unsigned v = 0; v < 3; ++v)
         require(state[3 + v] == 20 + v + .25 * (v + 1), "compact start-of-step indexing");
-    require(
-        partition_detail::update_node(grid, &flux, volumes, nullptr, state, nullptr, 0, {0, 0, 1}, .5, false),
-        "dense Euler update");
+    phase.owned = nullptr;
+    phase.original = nullptr;
+    require(partition_detail::update_node(phase, 0, {0, 0, 1}, .5, false), "dense Euler update");
     for (unsigned v = 0; v < 3; ++v)
         require(state[v] == 10 + v - (v + 1), "dense node uses outgoing flux");
 
@@ -307,6 +344,9 @@ int main(int argc, char** argv) {
         const std::string device = fallback ? "0" : (argc == 3 ? argv[2] : "");
         check_steady_forecast();
         check_partition_kernels();
+#ifdef AERO_HAS_SPONGE
+        check_sponge_rows();
+#endif
         check_leaf_balance();
         const auto backend = run_case(argv[1], device, false, fallback);
         run_case(argv[1], device, true, fallback);

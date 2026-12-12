@@ -378,8 +378,11 @@ void PartitionOperator::layout_gpu(bool compact_buffer) {
 #ifdef AERO_HAS_SPONGE
     // Один и тот же проход считает байты при пробе и размещает массивы при окончательной загрузке.
     if (sponge_) {
-        sponge_->device_nodes = gpu_->layout_sponge_nodes(sponge_->nodes);
+        auto& absorption=sponge_->stage;
+        if (sponge_->blocks.empty()) sponge_->device_slots=gpu_->layout_sponge(sponge_->slots);
+        else absorption.blocks=gpu_->layout_sponge(sponge_->blocks);
         sponge_->device_reference = gpu_->layout_node_scalars(sponge_->count * width_);
+        absorption.field={gpu_->layout_sponge(sponge_->rates),sponge_->device_reference,true};
     }
 #endif
     if (heights_) device_heights_ = gpu_->layout_node_scalars(grid_.nodes, heights_);
@@ -1703,9 +1706,18 @@ implicit::NewtonResult PartitionOperator::advance_bdf(std::vector<double>& state
 
 // Обновляет собственные узлы на одной стадии интегратора.
 void PartitionOperator::update_owned(explicit_detail::Stage stage, std::vector<double>& start, double dt,
-                                     std::vector<double>& state, bool save_original, const std::vector<double>* backup) {
+                                     std::vector<double>& state, bool save_original, const std::vector<double>* backup, bool last) {
+#ifdef AERO_HAS_SPONGE
+    // На промежуточных стадиях SSPRK3 и при отдельной релаксации маска пуста.
+    const auto absorption=last && sponge_ ? sponge_->stage : sponge::Stage{};
+#else
+    (void)last;
+#endif
 #ifdef AERO_WITH_KOKKOS_GPU
     if (gpu_) {
+#ifdef AERO_HAS_SPONGE
+        gpu_->set_stage_sponge(absorption);
+#endif
 #ifdef AERO_HAS_TURBULENCE
         if (sa_active() && !gpu_->has_stage_material()) {
             auto step=sa_step(); step.stage=stage; step.dt=dt; step.save_stage_start=save_original;
@@ -1731,6 +1743,9 @@ void PartitionOperator::update_owned(explicit_detail::Stage stage, std::vector<d
 #endif
     partition_detail::Index bad = ~partition_detail::Index(0);
     partition_detail::Grid g{};
+#ifdef AERO_HAS_SPONGE
+    g.absorption=absorption;
+#endif
     g.geometry=grid_;
     g.flux=flux_.data();
     g.owned=nodes;

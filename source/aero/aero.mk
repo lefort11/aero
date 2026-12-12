@@ -32,7 +32,7 @@ ifeq ($(kokkos_gpu),1)
 AERO_GPU := $(BUILD)/partition_kernels.o
 AERO_SOURCES += source/aero/partition_gpu.cpp
 AERO_HEADERS += source/aero/partition_gpu.h
-$(AERO_GPU): source/aero/partition_kernels.cpp source/aero/partition_kernels.h $(RES_HDR) $(TIMESTEP_HEADERS) source/timestep/cfl_detail.h source/explicit/explicit_stage.h | $(BUILD)
+$(AERO_GPU): source/aero/partition_kernels.cpp source/aero/partition_kernels.h $(SPONGE_HEADERS) $(RES_HDR) $(TIMESTEP_HEADERS) source/timestep/cfl_detail.h source/explicit/explicit_stage.h | $(BUILD)
 	$(compiling)
 	$(compile_device_host)
 endif
@@ -68,7 +68,7 @@ all: aero
 programs: aero
 
 AERO_TEST := $(BUILD)/aero_tests$(EXE)
-$(AERO_TEST): source/aero/aero_tests.cpp source/aero/partition_kernels.h $(RES_HDR) source/explicit/explicit_stage.h source/mesh/leaf_balance.cpp source/mesh/leaf_balance.h source/mesh/partition.h source/mesh/mdec.h $(MESH_HEADERS) $(FIELD_HEADERS) $(BUILD)/mesh.o $(IO_LIBRARY)
+$(AERO_TEST): source/aero/aero_tests.cpp source/aero/partition_kernels.h $(SPONGE_HEADERS) $(RES_HDR) source/explicit/explicit_stage.h source/mesh/leaf_balance.cpp source/mesh/leaf_balance.h source/mesh/partition.h source/mesh/mdec.h $(MESH_HEADERS) $(FIELD_HEADERS) $(BUILD)/mesh.o $(IO_LIBRARY)
 	$(call action,Compiling and linking,$@)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< source/mesh/leaf_balance.cpp $(BUILD)/mesh.o $(IO_LIBRARY) $(LDFLAGS) $(LDLIBS) -o $@
 .PHONY: aero-test

@@ -94,10 +94,17 @@ struct Geometry {
     }
 };
 // Величины одного узла нужны всем его рёбрам. Нулевая плотность отмечает ошибку разбора.
+// Передаём одну готовую строку, чтобы после гашения не читать поле обратно из памяти.
+KOKKOS_FORCEINLINE_FUNCTION void decode_gas_row(unsigned dimension, const double* row, double gamma,
+                                               EulerState& gas) {
+    if (euler_state(dimension, row, gamma, &gas) != EulerStatus::Success)
+        gas.density = 0;
+}
+
+// При самостоятельной подготовке кэша выбираем строку по номеру узла.
 AERO_HOST_DEVICE inline void decode_nodal_gas(unsigned dimension, const double* field, double gamma,
                                               Index i, EulerState* gas) {
-    if (euler_state(dimension, field + (dimension + 2) * i, gamma, gas + i) != EulerStatus::Success)
-        gas[i].density = 0;
+    decode_gas_row(dimension, field + (dimension + 2) * i, gamma, gas[i]);
 }
 
 // Читает и преобразует компоненты текущего поля для реконструкции потока.
@@ -932,9 +939,11 @@ void gpu_prepare_face_normals(const Geometry&);
 void gpu_face_fluxes(const FaceBatch&, Index* bad, void* stream);
 
 // Собирает R одного узла в row. Один поток исполнения пишет все его компоненты.
+// При известной размерности сумма остаётся в регистрах до конца обхода площадок.
+template<unsigned dimension=0>
 AERO_HOST_DEVICE inline bool assemble_node_residual(const Geometry& g, Index node,
                                                     const EulerFluxResult* flux, double* row) {
-    const unsigned width = g.components();
+    const unsigned width = g.components<dimension>();
     double sum[5] = {};
     // Обходим только смежные поверхности в зафиксированном при подготовке порядке.
     for (Index i = g.offsets[node]; i < g.offsets[node + 1]; ++i) {

@@ -199,10 +199,12 @@ public:
         return storage_.allocate<double>(count, initial);
     }
 #ifdef AERO_HAS_SPONGE
-    // Загружает только строки поглощающего слоя в общую область памяти устройства.
-    const sponge::Node* layout_sponge_nodes(const std::vector<sponge::Node>& nodes) {
-        return storage_.upload(nodes);
+    // Для явной стадии достаточно блоков. В остальных режимах передаём список узлов.
+    template<class T> const T* layout_sponge(const std::vector<T>& records) {
+        return storage_.upload(records);
     }
+    // Выбор выполняется перед запуском. На промежуточных стадиях таблица пуста.
+    void set_stage_sponge(const sponge::Stage& stage) { grid_.absorption=stage; }
 #endif
     // Выделяет участок временных моментов узлов в общей памяти GPU.
     diagnostic::Moments* layout_moments(MeshIndex count) { return storage_.allocate<diagnostic::Moments>(count); }

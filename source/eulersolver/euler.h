@@ -107,6 +107,8 @@ AERO_HOST_DEVICE inline EulerStatus euler_unit_direction(unsigned dimension, con
 
 namespace euler_detail {
 // При неположительном давлении плотность, скорость и само давление доступны ограничителю.
+// Для проверки уже конечной строки явной стадии не строим кэш и не извлекаем корни.
+template<bool check_finite_row_only=false>
 KOKKOS_FORCEINLINE_FUNCTION EulerStatus decode_state(unsigned dimension, const double* u, double gamma,
                                                       EulerState& state) {
     if (dimension < 1 || dimension > 3)
@@ -115,13 +117,15 @@ KOKKOS_FORCEINLINE_FUNCTION EulerStatus decode_state(unsigned dimension, const d
         return EulerStatus::NullPointer;
     if (!euler_detail::finite(gamma) || !(gamma > 1))
         return EulerStatus::InvalidGamma;
-    for (unsigned k = 0; k < dimension + 2; ++k)
-        if (!euler_detail::finite(u[k]))
-            return EulerStatus::NonFinite;
+    if (!check_finite_row_only) {
+        for (unsigned k = 0; k < dimension + 2; ++k)
+            if (!euler_detail::finite(u[k]))
+                return EulerStatus::NonFinite;
+    }
     if (!(u[0] > 0))
         return EulerStatus::InvalidDensity;
     state.density = u[0];
-    state.density_root = ::sqrt(u[0]);
+    if (!check_finite_row_only) state.density_root = ::sqrt(u[0]);
     // Для скорости, удельной энергии и давления знаменатель один. В обычном диапазоне
     // плотности вычисляем его обратное значение один раз. У пределов double оставляем
     // прямое деление, чтобы промежуточное 1/ρ не переполнилось и не стало субнормальным.
@@ -146,13 +150,23 @@ KOKKOS_FORCEINLINE_FUNCTION EulerStatus decode_state(unsigned dimension, const d
         return EulerStatus::InvalidPressure;
     const double pressure_per_mass = per_mass(state.pressure);
     const double sound2 = gamma * pressure_per_mass;
-    state.sound_speed = ::sqrt(sound2);
+    // Положительность и конечность sqrt(c²) равносильны тем же условиям
+    // для c². Временная строка до поглощения нигде не использует сам корень.
+    const double sound = check_finite_row_only ? sound2 : ::sqrt(sound2);
+    if (!check_finite_row_only) state.sound_speed = sound;
     state.enthalpy = per_mass(u[dimension + 1]) + pressure_per_mass;
-    if (!euler_detail::finite(state.sound_speed) || !euler_detail::finite(state.enthalpy))
+    if (!euler_detail::finite(sound) || !euler_detail::finite(state.enthalpy))
         return EulerStatus::NonFinite;
-    if (!(state.sound_speed > 0))
+    if (!(sound > 0))
         return EulerStatus::InvalidPressure;
     return EulerStatus::Success;
+}
+
+// Вызывается сразу после advance_component, который уже отверг NaN и бесконечности.
+// Временные физические величины наружу не выдаём.
+KOKKOS_FORCEINLINE_FUNCTION bool admissible_finite_row(unsigned dimension,const double* u,double gamma) {
+    EulerState temporary;
+    return decode_state<true>(dimension,u,gamma,temporary)==EulerStatus::Success;
 }
 }
 

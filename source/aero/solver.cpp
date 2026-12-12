@@ -543,13 +543,15 @@ private:
         return step.reporting;
     }
 
-    // Единственная точка релаксации для всех схем. До неё пройдены все проверки
-    // отката, после неё отчёт, диагностика и recovery видят одно и то же поле.
+    // Отдельный проход нужен после Ньютона и проверки отката. На совмещённой
+    // последней стадии поле уже готово для отчёта, диагностики и recovery.
     void finish_step(const TimeStep& step, SolverTimings& timing) {
 #ifdef AERO_HAS_SPONGE
         if (!run_.sponge.profiles.empty()) {
-            WallTimer timer(timing.counter(SolverTimings::Update));
-            op_.apply_sponge(fields_.current, fields_.initial, step.dt);
+            if (op_.separate_sponge()) {
+                WallTimer timer(timing.counter(SolverTimings::Update));
+                op_.apply_sponge(fields_.current, step.dt);
+            }
             // У BDF в памяти остались потоки последней итерации до релаксации.
             accepted_fluxes_ = false;
         }
@@ -666,7 +668,7 @@ private:
         // все три стадии; отчёт по-прежнему использует только свой рабочий вектор.
         auto& start = host_stages_use_backup() ? backup_ : owned_state_;
         op_.update_owned(stage.formula, start, step.dt, fields_.current, stage.save_start_for_later(),
-                         run_.stabilization.active() ? &backup_ : nullptr);
+                         run_.stabilization.active() ? &backup_ : nullptr, stage.last());
     }
 
     PartitionOperator& op_;              // Потоки, обновление узлов и обмен с соседями.

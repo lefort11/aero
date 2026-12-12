@@ -156,6 +156,19 @@ def check_volume(case, args):
         other = solve(case, args, "parallel", args.gpu, args.mpi and (not args.gpu or "," in args.devices), options)
         assert measurements.error_below(max_difference(result, other), 2.e-11)
 
+    # При включённом откате гашение ждёт подтверждения шага. На том же dt
+    # результат отдельного прохода должен совпадать с совмещённой стадией.
+    (case / "cfl.txt").write_text("cfl_num_steps=10\ncfl_coeff=2\ncfl_max=1\ncfl_init=.45\ncfl_min=.001\n")
+    # Четыре из 14² узлов каждого сечения попадают в узкий цилиндр.
+    # Здесь хранить список дешевле, чем маску всей сетки.
+    sparse = (*options, "sponge:start=0", "sponge:thickness=.08")
+    for gpu in ((False, True) if args.gpu else (False,)):
+        fused = solve(case, args, "combined-gpu", gpu, options=options) if gpu else result
+        separate = solve(case, args, f"separate-{gpu}", gpu, options=(*options, "main:stabilization=cfl"))
+        assert max_difference(fused, separate) == 0.
+        narrow = solve(case, args, f"sparse-{gpu}", gpu, options=sparse)
+        check_formula(coords, raw, initial, narrow, lambda x, y, z: math.hypot(y - .5, z - .5), width=.08)
+
 
 if __name__ == "__main__":
     arguments = backend_parser(__doc__).parse_args()
