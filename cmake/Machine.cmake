@@ -28,6 +28,7 @@ aero_default(AERO_MSYS_ROOT "${msys_default}")
 aero_default(AERO_CC "")                     # Пустое значение использует CC или системный C
 aero_default(AERO_CXX "")                    # CXX или системный C++
 aero_default(AERO_GPU_COMPILER "")           # clang++, nvcc или hipcc
+aero_default(AERO_CUDA_HOST_COMPILER "")     # Linux, только для nvcc. Пусто — автоматический выбор
 aero_default(AERO_CUDA_ROOT "")              # CUDA Toolkit, в Windows по умолчанию CUDA 12
 aero_default(AERO_CUDA_ARCHITECTURES "86;89")
 aero_default(AERO_HIP_ARCH gfx906)
@@ -35,6 +36,7 @@ aero_default(AERO_HIP_ARCH gfx906)
 # Оптимизация CPU в Release. С AERO_NATIVE=OFF сборку можно перенести на другой CPU.
 aero_default(AERO_NATIVE ON)
 aero_default(AERO_LTO AUTO)                  # AUTO, ON, OFF
+aero_default(AERO_MINGW_LTO_FLAGS "-flto-partition=none")
 aero_default(AERO_RELEASE_FLAGS "-O3")
 aero_default(AERO_NATIVE_FLAGS "-march=native;-ffp-contract=on")
 aero_default(AERO_DEBUG_FLAGS "-O0;-g")

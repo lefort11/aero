@@ -28,6 +28,41 @@ ctest --preset machine
 
 Значения `-D` и параметры именованных пресетов имеют приоритет над файлом. Параметр из `-D` сохраняется в каталоге сборки. Например, чтобы вернуть выбор MPI файлу, выполните `cmake --preset machine -UAERO_MPI`.
 
+## Компилятор для CUDA в Linux
+
+При сборке через nvcc CMake сначала проверяет основной компилятор C++ на небольшом CUDA-файле. Если проверка не проходит, CMake ищет другие установленные версии G++ рядом с основным компилятором и в `PATH`. Выбранный путь виден в строке `Aero nvcc host compiler`. Он используется в проверках Kokkos и при компиляции CUDA-файлов. Компиляторы обычного кода C и C++ остаются прежними.
+
+Например, CUDA 12.4 отклоняет GCC 15. Если в системе установлен G++ 13, достаточно повторить `cmake --workflow --preset linux-cuda-release`. Для явного выбора выполните
+
+```sh
+cmake --preset linux-cuda-release -DAERO_CUDA_HOST_COMPILER=/usr/bin/g++-13
+cmake --workflow --preset linux-cuda-release
+```
+
+Для постоянной настройки в `cmake/Machine.local.cmake` используйте `aero_default(AERO_CUDA_HOST_COMPILER "/usr/bin/g++-13")`. Чтобы снять переопределение из командной строки, выполните `cmake --preset linux-cuda-release -UAERO_CUDA_HOST_COMPILER`. При пустом значении также учитываются `CMAKE_CUDA_HOST_COMPILER` и переменная окружения `CUDAHOSTCXX`. Если явно заданный компилятор несовместим, настройка прерывается.
+
+Журнал проверок находится в `CMakeFiles/AeroNvccHost.log` внутри каталога сборки. Если nvcc обнаружил конфликт объявлений `sinpi`, `cospi` или `rsqrt` с glibc, CMake повторяет проверку с исправленными копиями заголовков в `device/cuda-compat`. Системные файлы CUDA остаются без изменений.
+
+### Ubuntu 26.04 с GCC 15
+
+Если установлен только GCC 15, можно использовать [CUDA Toolkit 13.1 из репозитория Ubuntu multiverse](https://packages.ubuntu.com/resolute/amd64/libs/cuda-toolkit-13-1). [CUDA 13.1 поддерживает GCC 15](https://docs.nvidia.com/cuda/archive/13.1.1/cuda-installation-guide-linux/index.html). Проверьте драйвер командой `nvidia-smi` и сверьтесь с [требованиями NVIDIA](https://docs.nvidia.com/cuda/archive/13.1.1/cuda-toolkit-release-notes/index.html).
+
+```sh
+sudo apt update
+sudo apt install cuda-toolkit-13-1
+export PATH="/usr/local/cuda-13.1/bin:$PATH"
+nvcc --version
+```
+
+Для переключения существующей сборки на новый Toolkit выполните из корня проекта
+
+```sh
+cmake --fresh --preset linux-cuda-release -DAERO_CUDA_ROOT=/usr/local/cuda-13.1
+cmake --build --preset linux-cuda-release
+```
+
+При нескольких версиях CUDA путь можно сохранить в `cmake/Machine.local.cmake` через `aero_default(AERO_CUDA_ROOT "/usr/local/cuda-13.1")`. Для сборки только под GeForce RTX 3080 Ti подходит `aero_default(AERO_CUDA_ARCHITECTURES "86")`.
+
 ## Выбор MPI
 
 | AERO_MPI | Поведение |
@@ -174,11 +209,28 @@ ctest --preset machine -R '^converter$' -V
 
 ## Оптимизация
 
-В Release режим `AERO_LTO AUTO` проверяет поддержку межмодульной оптимизации. В Windows CUDA использует LLD, поэтому LTO для объектов GCC отключается. Для переноса на другой процессор задайте `AERO_NATIVE OFF`. Параметр `AERO_MIXED_LINEAR` должен совпадать у решателя и библиотеки GPU. Если задаёте готовую `AERO_DEVICE_LIBRARY`, проверьте совместимость её параметров с текущей конфигурацией.
+В Release режим `AERO_LTO AUTO` проверяет поддержку межмодульной оптимизации. В Windows при сборке CPU с MinGW параметр `AERO_MINGW_LTO_FLAGS` по умолчанию задаёт `-flto-partition=none`. Это сохраняет LTO и позволяет Ninja параллельно линковать разные программы без последовательной обработки частей каждой программы. В Windows CUDA использует LLD, поэтому LTO для объектов GCC отключается.
+
+Для переноса на другой процессор задайте `AERO_NATIVE OFF`. Параметр `AERO_MIXED_LINEAR` должен совпадать у решателя и библиотеки GPU. Если задаёте готовую `AERO_DEVICE_LIBRARY`, проверьте совместимость её параметров с текущей конфигурацией.
 
 ## Проверки CTest
 
-При `BUILD_TESTING ON` нужен Python 3.8 или новее. Для сборки всех программ и тестов используйте `cmake --workflow --preset machine`. Если ранее собирали только цель `programs`, выполните `cmake --build --preset machine --target all`.
+По умолчанию `cmake --workflow --preset machine` собирает все программы и тесты. Запуск тестов выполняется отдельно, через CTest. Это относится и к именованным пресетам, например `linux-cuda-release`. Для сборки с тестами нужен Python 3.8 или новее.
+
+Чтобы один раз собрать только программы, выполните `cmake --preset machine` и `cmake --build --preset machine --target programs`. Чтобы исключить тесты из последующих сборок, отключите `BUILD_TESTING` в каталоге выбранного пресета.
+
+```sh
+cmake --preset machine -DBUILD_TESTING=OFF
+cmake --workflow --preset machine
+```
+
+Для возврата к сборке с тестами и запуска только модульных тестов выполните
+
+```sh
+cmake --preset machine -DBUILD_TESTING=ON
+cmake --workflow --preset machine
+ctest --preset machine -L '^unit$'
+```
 
 Из корня проекта можно запустить весь набор, отдельную группу или один сценарий
 

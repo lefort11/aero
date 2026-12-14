@@ -232,11 +232,9 @@ struct Transport {
             if (!reuse_gas && !from_node_filter && edge)
                 for (unsigned n=0;n<dim;++n) jump_u[n]=gas_nodes[j].velocity[n]-gas.velocity[n];
             // На осевой площадке ненулевая только одна колонка градиента.
-            const unsigned first=axial ? compact.side_axis%4 : 0;
-            const unsigned end=axial ? first+1 : dim;
             // Индексы трёх мест постоянны. Активный диапазон задаёт геометрия грани.
             for (unsigned m=0;m<3;++m) {
-                if (m<first || m>=end) continue;
+                if (axial ? m != compact.side_axis%4 : m >= dim) continue;
                 const double area=axial ? compact.area : face->area[m];
                 dw[m]+=area*jump;
                 if (!reuse_gas && !from_node_filter && edge)

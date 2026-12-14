@@ -19,4 +19,7 @@ if(BUILD_TESTING)
     enable_testing()
     include(cmake/Tests.cmake)
     include(cmake/TestTargets.cmake)
+else()
+    # При переходе с ON на OFF CTest иначе продолжит запускать тесты прошлой сборки.
+    file(REMOVE "${CMAKE_CURRENT_BINARY_DIR}/CTestTestfile.cmake")
 endif()

@@ -688,6 +688,7 @@ Result reference(const Mesh& mesh, CvView cv, const ReconstructionStencil& stenc
         EulerRoeBasis basis;
         require(euler_roe_basis(1, &u[i * 3], &u[j * 3], normal, options.gamma, &basis) == EulerStatus::Success,
                 "reference basis");
+        require(basis.dimension == 1, "reference requires a 1D Roe basis");
         Values q = u;
         for (MeshIndex k = 0; k < m.node_count; ++k) {
             double speed;
@@ -727,8 +728,9 @@ Result reference(const Mesh& mesh, CvView cv, const ReconstructionStencil& stenc
         double ul[3], ur[3], fl[3], fr[3];
         pair(options.variables == ResidualVariables::Flux ? u : q, ul, ur);
         if (options.variables == ResidualVariables::Characteristic) {
-            characteristic_to_conservative(basis, ul, ul);
-            characteristic_to_conservative(basis, ur, ur);
+            require(characteristic_to_conservative(basis, ul, ul) == EulerStatus::Success &&
+                    characteristic_to_conservative(basis, ur, ur) == EulerStatus::Success,
+                    "reference characteristic traces");
         }
         double speed_left, speed_right;
         require(euler_flux(1, ul, normal, options.gamma, fl, &speed_left) == EulerStatus::Success &&

@@ -186,14 +186,14 @@ public:
         if (text_)
             return string();
         unsigned char data[32];
-        bytes(reinterpret_cast<char*>(data), 32);
+        bytes(reinterpret_cast<char*>(data), sizeof data);
         const char* digits = "0123456789abcdef";
-        std::string result;
-        for (unsigned char c : data) {
-            result += digits[c >> 4];
-            result += digits[c & 15];
+        char hex[2 * sizeof data];
+        for (std::size_t i = 0; i < sizeof data; ++i) {
+            hex[2*i] = digits[data[i] >> 4];
+            hex[2*i+1] = digits[data[i] & 15];
         }
-        return result;
+        return std::string(hex, sizeof hex);
     }
     // Читает или записывает обозначение размещения поля на сущностях сетки.
     FieldLocation location() {

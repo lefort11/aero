@@ -134,7 +134,7 @@ ctest --preset machine
 
 Для переносимой постановки задайте `backend=gpu` в `main.txt` и `devices=0` в `gpu.txt`. Тип GPU определяется сборкой, номер устройства выбирается при запуске. Для явного выбора HIP поддерживается `backend=hip` с тем же файлом `gpu.txt`. Существующие постановки с `backend=cuda` читают список карт из `cuda.txt`.
 
-В Linux командой `cmake --workflow --preset linux-cuda-release` можно собрать решатель для CPU и NVIDIA. Если CMake не находит CUDA Toolkit, задайте `AERO_CUDA_ROOT` в файле машины.
+В Linux командой `cmake --workflow --preset linux-cuda-release` можно собрать решатель для CPU и NVIDIA. Если CMake не находит CUDA Toolkit, задайте `AERO_CUDA_ROOT` в файле машины. Если nvcc отклоняет системный GCC, CMake [подбирает совместимый компилятор G++](cmake/README.md#компилятор-для-cuda-в-linux) для CUDA.
 
 В неявном газовом решателе по умолчанию включён режим `AERO_MIXED_LINEAR ON`. В этом режиме внедиагональные блоки якобиана хранятся в `float`. Диагональные блоки, LU-разложение, векторы BiCGSTAB, суммы при умножении на матрицу и нормы вычисляются в `double`. Критерий остановки проверяет фактическую невязку записанной матрицы. Параметр `compact_jacobian` в `implicit.txt` независимо задаёт набор связей между узлами.
 

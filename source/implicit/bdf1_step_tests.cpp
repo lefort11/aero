@@ -113,7 +113,7 @@ void test_bdf1_step(int device) {
     using aero_test::require;
     check_time_prediction();
     check_local_prediction();
-    const Surface edges[] = {{0,1,0,{1.,0.,0.},1.,true}, {1,0,0,{1.,0.,0.},1.,true}};
+    const Surface edges[] = {{0,1,0,{1.,0.,0.},1.,true,0}, {1,0,0,{1.,0.,0.},1.,true,0}};
     const Index offsets[] = {0,2,4};
     const OrientedFace incidence[] = {OrientedFace::outward(0),OrientedFace::inward(1),
                                       OrientedFace::inward(0),OrientedFace::outward(1)};

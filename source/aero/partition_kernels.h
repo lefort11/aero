@@ -65,7 +65,7 @@ struct PressureRate {
     // Вычисляет производную давления одного собственного узла из собранной невязки.
     AERO_HOST_DEVICE void operator()(Index row) const {
         const Index node = owned ? owned[row] : row;
-        double residual[5];
+        double residual[5]{};
         if (!residual_detail::assemble_node_residual(geometry, node, flux, residual)) {
             values[row] = HUGE_VAL; // Процесс сообщит номер недопустимого узла до обмена.
             return;

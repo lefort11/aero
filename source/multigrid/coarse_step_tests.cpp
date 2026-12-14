@@ -94,7 +94,7 @@ void test_steady_multigrid(int device) {
     // Четыре периодических объёма, два агрегата. При постоянном газе матрица LF
     // имеет ненулевую диффузию неоднородной плотности даже при нулевой скорости.
     std::vector<Surface> edges;
-    for (MeshIndex i = 0; i < 4; ++i) edges.push_back({i,(i+1)%4,0,{1.,0.,0.},1.,0});
+    for (MeshIndex i = 0; i < 4; ++i) edges.push_back({i,(i+1)%4,0,{1.,0.,0.},1.,0,0});
     std::vector<Index> offsets;
     std::vector<OrientedFace> incidence;
     build_incidence(4,4,edges,offsets,incidence);

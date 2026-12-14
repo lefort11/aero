@@ -488,7 +488,7 @@ KOKKOS_FORCEINLINE_FUNCTION bool reconstruct_edge_traces(const FieldReader& read
         const Index node = side ? reader.surface.end : reader.surface.begin;
         const double* u = reader.field + node * width;
         double* dst = side ? traces.right : traces.left;
-        double physical_flux[5], increment[5];
+        double physical_flux[5], increment[5]{};
         const double* own = u;
         if (reader.variables == ResidualVariables::Flux) {
             if (reader.physical_flux(node, u, physical_flux) != EulerStatus::Success)

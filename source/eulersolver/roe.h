@@ -11,7 +11,7 @@ struct RoeFlux {
                                                 const euler_detail::InterfaceGas& gas, const double* fl,
                                                 const double* fr, double speed, EulerFluxResult* result, double entropy_fix=0.) {
         const unsigned dimension = face.dimension;
-        euler_detail::RoeAverage average;
+        euler_detail::RoeAverage average{};
         const auto status = euler_detail::average_roe_state(dimension, gas.left, gas.right, gas.normal, face.gamma, average);
         if (status != EulerStatus::Success) return status;
         return combine_waves(face, gas.normal, average, fl, fr, speed, result, entropy_fix);
