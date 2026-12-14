@@ -31,7 +31,7 @@ aero_default(AERO_GPU_COMPILER "")           # clang++, nvcc или hipcc
 aero_default(AERO_CUDA_HOST_COMPILER "")     # Linux, только для nvcc. Пусто — автоматический выбор
 aero_default(AERO_CUDA_ROOT "")              # CUDA Toolkit, в Windows по умолчанию CUDA 12
 aero_default(AERO_CUDA_ARCHITECTURES AUTO)  # AUTO, "86" или список, например "86;89"
-aero_default(AERO_HIP_ARCH gfx906)
+aero_default(AERO_HIP_ARCH AUTO)            # AUTO, "gfx90a" или список, например "gfx906;gfx90a"
 
 # Оптимизация CPU в Release. С AERO_NATIVE=OFF сборку можно перенести на другой CPU.
 aero_default(AERO_NATIVE ON)

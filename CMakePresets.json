@@ -85,7 +85,33 @@
     { "name": "linux-cuda-release", "configurePreset": "linux-cuda-release" },
     { "name": "linux-cuda-debug", "configurePreset": "linux-cuda-debug" },
     { "name": "linux-hip-release", "configurePreset": "linux-hip-release" },
-    { "name": "linux-hip-debug", "configurePreset": "linux-hip-debug" }
+    { "name": "linux-hip-debug", "configurePreset": "linux-hip-debug" },
+
+    { "name": "machine-programs", "inherits": "machine", "targets": ["programs"] },
+    { "name": "machine-debug-programs", "inherits": "machine-debug", "targets": ["programs"] },
+    { "name": "windows-cpu-release-programs", "inherits": "windows-cpu-release", "targets": ["programs"] },
+    { "name": "windows-cpu-debug-programs", "inherits": "windows-cpu-debug", "targets": ["programs"] },
+    { "name": "windows-cuda-release-programs", "inherits": "windows-cuda-release", "targets": ["programs"] },
+    { "name": "windows-cuda-debug-programs", "inherits": "windows-cuda-debug", "targets": ["programs"] },
+    { "name": "linux-cpu-release-programs", "inherits": "linux-cpu-release", "targets": ["programs"] },
+    { "name": "linux-cpu-debug-programs", "inherits": "linux-cpu-debug", "targets": ["programs"] },
+    { "name": "linux-cuda-release-programs", "inherits": "linux-cuda-release", "targets": ["programs"] },
+    { "name": "linux-cuda-debug-programs", "inherits": "linux-cuda-debug", "targets": ["programs"] },
+    { "name": "linux-hip-release-programs", "inherits": "linux-hip-release", "targets": ["programs"] },
+    { "name": "linux-hip-debug-programs", "inherits": "linux-hip-debug", "targets": ["programs"] },
+
+    { "name": "machine-clean", "inherits": "machine", "targets": ["clean"] },
+    { "name": "machine-debug-clean", "inherits": "machine-debug", "targets": ["clean"] },
+    { "name": "windows-cpu-release-clean", "inherits": "windows-cpu-release", "targets": ["clean"] },
+    { "name": "windows-cpu-debug-clean", "inherits": "windows-cpu-debug", "targets": ["clean"] },
+    { "name": "windows-cuda-release-clean", "inherits": "windows-cuda-release", "targets": ["clean"] },
+    { "name": "windows-cuda-debug-clean", "inherits": "windows-cuda-debug", "targets": ["clean"] },
+    { "name": "linux-cpu-release-clean", "inherits": "linux-cpu-release", "targets": ["clean"] },
+    { "name": "linux-cpu-debug-clean", "inherits": "linux-cpu-debug", "targets": ["clean"] },
+    { "name": "linux-cuda-release-clean", "inherits": "linux-cuda-release", "targets": ["clean"] },
+    { "name": "linux-cuda-debug-clean", "inherits": "linux-cuda-debug", "targets": ["clean"] },
+    { "name": "linux-hip-release-clean", "inherits": "linux-hip-release", "targets": ["clean"] },
+    { "name": "linux-hip-debug-clean", "inherits": "linux-hip-debug", "targets": ["clean"] }
   ],
   "testPresets": [
     { "name": "machine", "configurePreset": "machine", "output": { "outputOnFailure": true } },
@@ -146,6 +172,297 @@
     {
       "name": "linux-hip-debug",
       "steps": [{ "type": "configure", "name": "linux-hip-debug" }, { "type": "build", "name": "linux-hip-debug" }]
+    },
+
+    {
+      "name": "machine-programs",
+      "steps": [{ "type": "configure", "name": "machine" }, { "type": "build", "name": "machine-programs" }]
+    },
+    {
+      "name": "machine-debug-programs",
+      "steps": [{ "type": "configure", "name": "machine-debug" }, { "type": "build", "name": "machine-debug-programs" }]
+    },
+    {
+      "name": "windows-cpu-release-programs",
+      "steps": [{ "type": "configure", "name": "windows-cpu-release" }, { "type": "build", "name": "windows-cpu-release-programs" }]
+    },
+    {
+      "name": "windows-cpu-debug-programs",
+      "steps": [{ "type": "configure", "name": "windows-cpu-debug" }, { "type": "build", "name": "windows-cpu-debug-programs" }]
+    },
+    {
+      "name": "windows-cuda-release-programs",
+      "steps": [{ "type": "configure", "name": "windows-cuda-release" }, { "type": "build", "name": "windows-cuda-release-programs" }]
+    },
+    {
+      "name": "windows-cuda-debug-programs",
+      "steps": [{ "type": "configure", "name": "windows-cuda-debug" }, { "type": "build", "name": "windows-cuda-debug-programs" }]
+    },
+    {
+      "name": "linux-cpu-release-programs",
+      "steps": [{ "type": "configure", "name": "linux-cpu-release" }, { "type": "build", "name": "linux-cpu-release-programs" }]
+    },
+    {
+      "name": "linux-cpu-debug-programs",
+      "steps": [{ "type": "configure", "name": "linux-cpu-debug" }, { "type": "build", "name": "linux-cpu-debug-programs" }]
+    },
+    {
+      "name": "linux-cuda-release-programs",
+      "steps": [{ "type": "configure", "name": "linux-cuda-release" }, { "type": "build", "name": "linux-cuda-release-programs" }]
+    },
+    {
+      "name": "linux-cuda-debug-programs",
+      "steps": [{ "type": "configure", "name": "linux-cuda-debug" }, { "type": "build", "name": "linux-cuda-debug-programs" }]
+    },
+    {
+      "name": "linux-hip-release-programs",
+      "steps": [{ "type": "configure", "name": "linux-hip-release" }, { "type": "build", "name": "linux-hip-release-programs" }]
+    },
+    {
+      "name": "linux-hip-debug-programs",
+      "steps": [{ "type": "configure", "name": "linux-hip-debug" }, { "type": "build", "name": "linux-hip-debug-programs" }]
+    },
+
+    {
+      "name": "machine-clean",
+      "steps": [{ "type": "configure", "name": "machine" }, { "type": "build", "name": "machine-clean" }]
+    },
+    {
+      "name": "machine-rebuild",
+      "steps": [
+        { "type": "configure", "name": "machine" },
+        { "type": "build", "name": "machine-clean" },
+        { "type": "build", "name": "machine" }
+      ]
+    },
+    {
+      "name": "machine-debug-clean",
+      "steps": [{ "type": "configure", "name": "machine-debug" }, { "type": "build", "name": "machine-debug-clean" }]
+    },
+    {
+      "name": "machine-debug-rebuild",
+      "steps": [
+        { "type": "configure", "name": "machine-debug" },
+        { "type": "build", "name": "machine-debug-clean" },
+        { "type": "build", "name": "machine-debug" }
+      ]
+    },
+    {
+      "name": "windows-cpu-release-clean",
+      "steps": [{ "type": "configure", "name": "windows-cpu-release" }, { "type": "build", "name": "windows-cpu-release-clean" }]
+    },
+    {
+      "name": "windows-cpu-release-rebuild",
+      "steps": [
+        { "type": "configure", "name": "windows-cpu-release" },
+        { "type": "build", "name": "windows-cpu-release-clean" },
+        { "type": "build", "name": "windows-cpu-release" }
+      ]
+    },
+    {
+      "name": "windows-cpu-debug-clean",
+      "steps": [{ "type": "configure", "name": "windows-cpu-debug" }, { "type": "build", "name": "windows-cpu-debug-clean" }]
+    },
+    {
+      "name": "windows-cpu-debug-rebuild",
+      "steps": [
+        { "type": "configure", "name": "windows-cpu-debug" },
+        { "type": "build", "name": "windows-cpu-debug-clean" },
+        { "type": "build", "name": "windows-cpu-debug" }
+      ]
+    },
+    {
+      "name": "windows-cuda-release-clean",
+      "steps": [{ "type": "configure", "name": "windows-cuda-release" }, { "type": "build", "name": "windows-cuda-release-clean" }]
+    },
+    {
+      "name": "windows-cuda-release-rebuild",
+      "steps": [
+        { "type": "configure", "name": "windows-cuda-release" },
+        { "type": "build", "name": "windows-cuda-release-clean" },
+        { "type": "build", "name": "windows-cuda-release" }
+      ]
+    },
+    {
+      "name": "windows-cuda-debug-clean",
+      "steps": [{ "type": "configure", "name": "windows-cuda-debug" }, { "type": "build", "name": "windows-cuda-debug-clean" }]
+    },
+    {
+      "name": "windows-cuda-debug-rebuild",
+      "steps": [
+        { "type": "configure", "name": "windows-cuda-debug" },
+        { "type": "build", "name": "windows-cuda-debug-clean" },
+        { "type": "build", "name": "windows-cuda-debug" }
+      ]
+    },
+    {
+      "name": "linux-cpu-release-clean",
+      "steps": [{ "type": "configure", "name": "linux-cpu-release" }, { "type": "build", "name": "linux-cpu-release-clean" }]
+    },
+    {
+      "name": "linux-cpu-release-rebuild",
+      "steps": [
+        { "type": "configure", "name": "linux-cpu-release" },
+        { "type": "build", "name": "linux-cpu-release-clean" },
+        { "type": "build", "name": "linux-cpu-release" }
+      ]
+    },
+    {
+      "name": "linux-cpu-debug-clean",
+      "steps": [{ "type": "configure", "name": "linux-cpu-debug" }, { "type": "build", "name": "linux-cpu-debug-clean" }]
+    },
+    {
+      "name": "linux-cpu-debug-rebuild",
+      "steps": [
+        { "type": "configure", "name": "linux-cpu-debug" },
+        { "type": "build", "name": "linux-cpu-debug-clean" },
+        { "type": "build", "name": "linux-cpu-debug" }
+      ]
+    },
+    {
+      "name": "linux-cuda-release-clean",
+      "steps": [{ "type": "configure", "name": "linux-cuda-release" }, { "type": "build", "name": "linux-cuda-release-clean" }]
+    },
+    {
+      "name": "linux-cuda-release-rebuild",
+      "steps": [
+        { "type": "configure", "name": "linux-cuda-release" },
+        { "type": "build", "name": "linux-cuda-release-clean" },
+        { "type": "build", "name": "linux-cuda-release" }
+      ]
+    },
+    {
+      "name": "linux-cuda-debug-clean",
+      "steps": [{ "type": "configure", "name": "linux-cuda-debug" }, { "type": "build", "name": "linux-cuda-debug-clean" }]
+    },
+    {
+      "name": "linux-cuda-debug-rebuild",
+      "steps": [
+        { "type": "configure", "name": "linux-cuda-debug" },
+        { "type": "build", "name": "linux-cuda-debug-clean" },
+        { "type": "build", "name": "linux-cuda-debug" }
+      ]
+    },
+    {
+      "name": "linux-hip-release-clean",
+      "steps": [{ "type": "configure", "name": "linux-hip-release" }, { "type": "build", "name": "linux-hip-release-clean" }]
+    },
+    {
+      "name": "linux-hip-release-rebuild",
+      "steps": [
+        { "type": "configure", "name": "linux-hip-release" },
+        { "type": "build", "name": "linux-hip-release-clean" },
+        { "type": "build", "name": "linux-hip-release" }
+      ]
+    },
+    {
+      "name": "linux-hip-debug-clean",
+      "steps": [{ "type": "configure", "name": "linux-hip-debug" }, { "type": "build", "name": "linux-hip-debug-clean" }]
+    },
+    {
+      "name": "linux-hip-debug-rebuild",
+      "steps": [
+        { "type": "configure", "name": "linux-hip-debug" },
+        { "type": "build", "name": "linux-hip-debug-clean" },
+        { "type": "build", "name": "linux-hip-debug" }
+      ]
+    },
+
+    {
+      "name": "machine-programs-rebuild",
+      "steps": [
+        { "type": "configure", "name": "machine" },
+        { "type": "build", "name": "machine-clean" },
+        { "type": "build", "name": "machine-programs" }
+      ]
+    },
+    {
+      "name": "machine-debug-programs-rebuild",
+      "steps": [
+        { "type": "configure", "name": "machine-debug" },
+        { "type": "build", "name": "machine-debug-clean" },
+        { "type": "build", "name": "machine-debug-programs" }
+      ]
+    },
+    {
+      "name": "windows-cpu-release-programs-rebuild",
+      "steps": [
+        { "type": "configure", "name": "windows-cpu-release" },
+        { "type": "build", "name": "windows-cpu-release-clean" },
+        { "type": "build", "name": "windows-cpu-release-programs" }
+      ]
+    },
+    {
+      "name": "windows-cpu-debug-programs-rebuild",
+      "steps": [
+        { "type": "configure", "name": "windows-cpu-debug" },
+        { "type": "build", "name": "windows-cpu-debug-clean" },
+        { "type": "build", "name": "windows-cpu-debug-programs" }
+      ]
+    },
+    {
+      "name": "windows-cuda-release-programs-rebuild",
+      "steps": [
+        { "type": "configure", "name": "windows-cuda-release" },
+        { "type": "build", "name": "windows-cuda-release-clean" },
+        { "type": "build", "name": "windows-cuda-release-programs" }
+      ]
+    },
+    {
+      "name": "windows-cuda-debug-programs-rebuild",
+      "steps": [
+        { "type": "configure", "name": "windows-cuda-debug" },
+        { "type": "build", "name": "windows-cuda-debug-clean" },
+        { "type": "build", "name": "windows-cuda-debug-programs" }
+      ]
+    },
+    {
+      "name": "linux-cpu-release-programs-rebuild",
+      "steps": [
+        { "type": "configure", "name": "linux-cpu-release" },
+        { "type": "build", "name": "linux-cpu-release-clean" },
+        { "type": "build", "name": "linux-cpu-release-programs" }
+      ]
+    },
+    {
+      "name": "linux-cpu-debug-programs-rebuild",
+      "steps": [
+        { "type": "configure", "name": "linux-cpu-debug" },
+        { "type": "build", "name": "linux-cpu-debug-clean" },
+        { "type": "build", "name": "linux-cpu-debug-programs" }
+      ]
+    },
+    {
+      "name": "linux-cuda-release-programs-rebuild",
+      "steps": [
+        { "type": "configure", "name": "linux-cuda-release" },
+        { "type": "build", "name": "linux-cuda-release-clean" },
+        { "type": "build", "name": "linux-cuda-release-programs" }
+      ]
+    },
+    {
+      "name": "linux-cuda-debug-programs-rebuild",
+      "steps": [
+        { "type": "configure", "name": "linux-cuda-debug" },
+        { "type": "build", "name": "linux-cuda-debug-clean" },
+        { "type": "build", "name": "linux-cuda-debug-programs" }
+      ]
+    },
+    {
+      "name": "linux-hip-release-programs-rebuild",
+      "steps": [
+        { "type": "configure", "name": "linux-hip-release" },
+        { "type": "build", "name": "linux-hip-release-clean" },
+        { "type": "build", "name": "linux-hip-release-programs" }
+      ]
+    },
+    {
+      "name": "linux-hip-debug-programs-rebuild",
+      "steps": [
+        { "type": "configure", "name": "linux-hip-debug" },
+        { "type": "build", "name": "linux-hip-debug-clean" },
+        { "type": "build", "name": "linux-hip-debug-programs" }
+      ]
     }
   ]
 }

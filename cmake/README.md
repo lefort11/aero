@@ -78,6 +78,25 @@ cmake --workflow --preset linux-cuda-release
 
 При сборке CUDA в Linux GNU Make может компилировать статические библиотеки CPU одновременно с ядрами GPU. В Release для `device_work_faces.cpp` в CUDA 12.4 и новее включён `--split-compile=0`. Этот флаг разрешает оптимизатору nvcc использовать все ядра процессора внутри одного задания Make. Если не хватает памяти, ограничьте число потоков, например `aero_default(AERO_NVCC_FACES_FLAGS "--split-compile=4")`. Пустая строка отключает этот флаг.
 
+### Архитектуры AMD для HIP
+
+В Linux `AERO_HIP_ARCH=AUTO` включает опрос ROCm при каждой конфигурации. CMake по очереди проверяет `rocm_agent_enumerator`, `amdgpu-arch` и `rocminfo` до первого списка GPU. Он исключает `gfx000` и повторы, затем передаёт `hipcc` по одному `--offload-arch` на архитектуру. Выбранные значения выводятся в строке `Aero HIP architectures`. При их изменении Make пересобирает объекты устройства.
+
+Входящая в проект версия Kokkos с патчем HIP поддерживает `gfx900`, `gfx906`, `gfx908`, `gfx90a` и `gfx942`. Без доступных карт и при кросс-компиляции используется прежнее значение `gfx906`. Если обнаружена неподдерживаемая архитектура, CMake сообщает об этом.
+
+```sh
+cmake --workflow --preset linux-hip-release
+```
+
+Для сборки на другой машине можно выбрать одну архитектуру или список явно. Например, для двух типов карт выполните
+
+```sh
+cmake --preset linux-hip-release "-DAERO_HIP_ARCH=gfx906;gfx90a"
+cmake --build --preset linux-hip-release
+```
+
+Для возврата к автоопределению выполните `cmake --preset linux-hip-release -DAERO_HIP_ARCH=AUTO`. При использовании старой копии `Machine.local.cmake` замените в ней `aero_default(AERO_HIP_ARCH gfx906)` на `aero_default(AERO_HIP_ARCH AUTO)`.
+
 ## Выбор MPI
 
 | AERO_MPI | Поведение |
@@ -121,12 +140,13 @@ cmake --workflow --preset linux-cpu-release
 CMAKE_BUILD_PARALLEL_LEVEL=8 cmake --workflow --preset linux-cpu-release
 ```
 
-Чтобы собрать только семь программ, выполните
+Чтобы собрать только семь программ и их зависимости, добавьте `-programs` к имени любого обычного workflow. Например, для Linux с CUDA выполните
 
 ```sh
-cmake --preset linux-cpu-release
-cmake --build --preset linux-cpu-release --target programs
+cmake --workflow --preset linux-cuda-release-programs
 ```
+
+Так же работают `machine-programs`, `linux-cpu-release-programs`, `linux-hip-release-programs` и отладочные варианты. Используется тот же каталог сборки и то же значение `BUILD_TESTING`. Тестовые программы не собираются. Чтобы достроить их при включённом `BUILD_TESTING`, запустите обычный workflow без суффикса.
 
 Цель `programs` включает `aero`, `mesh_converter`, `meshdec`, `mesh_slice`, `visfield`, `fwh` и `fwh_combine`. Для одного решателя укажите `--target aero`. Для ограничения числа заданий добавьте `-j8` к `cmake --build`. У каждого пресета свой каталог сборки.
 
@@ -146,6 +166,33 @@ cmake --build --preset linux-cpu-release --target programs
 | `linux-cpu-debug` | `build/cmake/linux-cpu-debug/bin` |
 | `linux-cuda-debug` | `build/cmake/linux-cuda-debug/bin` |
 | `linux-hip-debug` | `build/cmake/linux-hip-debug/bin` |
+
+## Очистка сборки
+
+Для полной пересборки только семи программ и их зависимостей добавьте `-programs-rebuild` к имени основного пресета. Например, для Linux с CUDA выполните
+
+```sh
+cmake --workflow --preset linux-cuda-release-programs-rebuild
+```
+
+Все варианты используют каталог исходного пресета и сохраняют кэш CMake, включая `BUILD_TESTING`.
+
+| Суффикс workflow | Действие после конфигурации |
+|---|---|
+| `-programs` | Собрать только программы и их зависимости без очистки |
+| `-clean` | Очистить результаты сборки, сохранив копии программ в `./bin` |
+| `-programs-rebuild` | Выполнить `clean`, затем собрать цель `programs` и обновить `./bin` |
+| `-rebuild` | Выполнить `clean`, затем собрать все цели по умолчанию, включая тесты при `BUILD_TESTING=ON` |
+
+После `-programs-rebuild` ранее собранные тестовые программы удалены. Чтобы снова собрать их при включённом `BUILD_TESTING`, запустите обычный workflow без суффикса.
+
+В уже настроенном каталоге те же операции доступны через `--build`
+
+```sh
+cmake --build --preset linux-hip-release --target clean
+cmake --build --preset linux-cuda-release --clean-first --target programs
+cmake --build --preset linux-cuda-release --clean-first
+```
 
 ## Отладочные сборки
 
@@ -234,7 +281,7 @@ ctest --preset machine -R '^converter$' -V
 
 По умолчанию `cmake --workflow --preset machine` собирает все программы и тесты. Запуск тестов выполняется отдельно, через CTest. Это относится и к именованным пресетам, например `linux-cuda-release`. Для сборки с тестами нужен Python 3.8 или новее.
 
-Чтобы один раз собрать только программы, выполните `cmake --preset machine` и `cmake --build --preset machine --target programs`. Чтобы исключить тесты из последующих сборок, отключите `BUILD_TESTING` в каталоге выбранного пресета.
+Чтобы один раз собрать только программы, выполните `cmake --workflow --preset machine-programs`. Чтобы исключить тесты из последующих сборок, отключите `BUILD_TESTING` в каталоге выбранного пресета.
 
 ```sh
 cmake --preset machine -DBUILD_TESTING=OFF

@@ -1,0 +1,120 @@
+--- a/core/src/Cuda/Kokkos_Cuda_KernelLaunch.hpp
++++ b/core/src/Cuda/Kokkos_Cuda_KernelLaunch.hpp
+@@ -305,1 +305,6 @@
+-  static cudaFuncAttributes get_cuda_func_attributes() {
++  static const void* kernel() {
++    return reinterpret_cast<const void*>(
++        cuda_parallel_launch_constant_memory<DriverType, MaxThreadsPerBlock, MinBlocksPerSM>);
++  }
++
++  static cudaFuncAttributes get_cuda_func_attributes() {
+@@ -312,4 +317,1 @@
+-      CUDA_SAFE_CALL(cudaFuncGetAttributes(
+-          &attr_tmp,
+-          cuda_parallel_launch_constant_memory<DriverType, MaxThreadsPerBlock,
+-                                               MinBlocksPerSM>));
++      CUDA_SAFE_CALL(cudaFuncGetAttributes(&attr_tmp, kernel()));
+@@ -387,1 +389,6 @@
+-  static cudaFuncAttributes get_cuda_func_attributes() {
++  static const void* kernel() {
++    return reinterpret_cast<const void*>(
++        cuda_parallel_launch_constant_memory<DriverType>);
++  }
++
++  static cudaFuncAttributes get_cuda_func_attributes() {
+@@ -394,2 +401,1 @@
+-      CUDA_SAFE_CALL(cudaFuncGetAttributes(
+-          &attr_tmp, cuda_parallel_launch_constant_memory<DriverType>));
++      CUDA_SAFE_CALL(cudaFuncGetAttributes(&attr_tmp, kernel()));
+@@ -451,1 +457,6 @@
+-  static cudaFuncAttributes get_cuda_func_attributes() {
++  static const void* kernel() {
++    return reinterpret_cast<const void*>(
++        cuda_parallel_launch_local_memory<DriverType, MaxThreadsPerBlock, MinBlocksPerSM>);
++  }
++
++  static cudaFuncAttributes get_cuda_func_attributes() {
+@@ -458,4 +469,1 @@
+-      CUDA_SAFE_CALL(cudaFuncGetAttributes(
+-          &attr_tmp,
+-          cuda_parallel_launch_local_memory<DriverType, MaxThreadsPerBlock,
+-                                            MinBlocksPerSM>));
++      CUDA_SAFE_CALL(cudaFuncGetAttributes(&attr_tmp, kernel()));
+@@ -513,1 +521,6 @@
+-  static cudaFuncAttributes get_cuda_func_attributes() {
++  static const void* kernel() {
++    return reinterpret_cast<const void*>(
++        cuda_parallel_launch_local_memory<DriverType>);
++  }
++
++  static cudaFuncAttributes get_cuda_func_attributes() {
+@@ -520,2 +533,1 @@
+-      CUDA_SAFE_CALL(cudaFuncGetAttributes(
+-          &attr_tmp, cuda_parallel_launch_local_memory<DriverType>));
++      CUDA_SAFE_CALL(cudaFuncGetAttributes(&attr_tmp, kernel()));
+@@ -579,1 +591,6 @@
+-  static cudaFuncAttributes get_cuda_func_attributes() {
++  static const void* kernel() {
++    return reinterpret_cast<const void*>(
++        cuda_parallel_launch_global_memory<DriverType, MaxThreadsPerBlock, MinBlocksPerSM>);
++  }
++
++  static cudaFuncAttributes get_cuda_func_attributes() {
+@@ -586,4 +603,1 @@
+-      CUDA_SAFE_CALL(cudaFuncGetAttributes(
+-          &attr_tmp,
+-          cuda_parallel_launch_global_memory<DriverType, MaxThreadsPerBlock,
+-                                             MinBlocksPerSM>));
++      CUDA_SAFE_CALL(cudaFuncGetAttributes(&attr_tmp, kernel()));
+@@ -643,1 +657,6 @@
+-  static cudaFuncAttributes get_cuda_func_attributes() {
++  static const void* kernel() {
++    return reinterpret_cast<const void*>(
++        cuda_parallel_launch_global_memory<DriverType>);
++  }
++
++  static cudaFuncAttributes get_cuda_func_attributes() {
+@@ -650,2 +669,1 @@
+-      CUDA_SAFE_CALL(cudaFuncGetAttributes(
+-          &attr_tmp, cuda_parallel_launch_global_memory<DriverType>));
++      CUDA_SAFE_CALL(cudaFuncGetAttributes(&attr_tmp, kernel()));
+--- a/core/src/Cuda/Kokkos_Cuda_Parallel.hpp
++++ b/core/src/Cuda/Kokkos_Cuda_Parallel.hpp
+@@ -438,2 +438,17 @@
+-template <class FunctorType, class... Traits>
+-class ParallelFor<FunctorType, Kokkos::RangePolicy<Traits...>, Kokkos::Cuda> {
++// RangePolicy uses no dynamic shared memory. If the Kokkos estimate
++// fails, ask CUDA about the actual kernel on the current device.
++inline int cuda_range_block_size_fallback(const void* kernel, int limit,
++                                          int min_blocks) {
++  const int warp = CudaTraits::WarpSize;
++  for (int threads = limit > 0 ? limit : warp; threads > 0; threads -= warp) {
++    int active = 0;
++    CUDA_SAFE_CALL(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
++        &active, kernel, threads, 0));
++    if (active >= std::max(1, min_blocks)) return threads;
++  }
++  throw_runtime_exception("CUDA RangePolicy: no feasible block size for parallel_for");
++  return 0;
++}
++
++template <class FunctorType, class... Traits>
++class ParallelFor<FunctorType, Kokkos::RangePolicy<Traits...>, Kokkos::Cuda> {
+@@ -487,8 +502,9 @@
+-    cudaFuncAttributes attr =
+-        CudaParallelLaunch<ParallelFor,
+-                           LaunchBounds>::get_cuda_func_attributes();
+-    const int block_size =
+-        Kokkos::Impl::cuda_get_opt_block_size<FunctorType, LaunchBounds>(
+-            m_policy.space().impl_internal_space_instance(), attr, m_functor, 1,
+-            0, 0);
+-    KOKKOS_ASSERT(block_size > 0);
++    using Launch = CudaParallelLaunch<ParallelFor, LaunchBounds>;
++    const cudaFuncAttributes attr = Launch::get_cuda_func_attributes();
++    int block_size = 0;
++    if (attr.numRegs > 0)
++      block_size = Kokkos::Impl::cuda_get_opt_block_size<FunctorType, LaunchBounds>(
++          m_policy.space().impl_internal_space_instance(), attr, m_functor, 1, 0, 0);
++    if (block_size <= 0)
++      block_size = cuda_range_block_size_fallback(
++          Launch::kernel(), LaunchBounds::maxTperB, LaunchBounds::minBperSM);
