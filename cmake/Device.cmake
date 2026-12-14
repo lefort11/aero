@@ -236,10 +236,23 @@ if(WIN32)
     target_link_libraries(aero_device INTERFACE CUDA::cudart_static vcruntime ${crt} ucrtbase dxgi)
 elseif(AERO_BACKEND STREQUAL "HIP")
     set(gpu_runtime hip::host)
-elseif(AERO_STATIC)
-    set(gpu_runtime CUDA::cudart_static)
 else()
-    set(gpu_runtime CUDA::cudart)
+    set(cudart_name cudart)
+    if(AERO_STATIC)
+        set(cudart_name cudart_static)
+    endif()
+    set(gpu_runtime CUDA::${cudart_name})
+    # FindCUDAToolkit может выбрать системную libcudart от другой версии CUDA.
+    # Ищем рядом с nvcc даже при повторной конфигурации со старым кэшем.
+    find_library(aero_cudart NAMES "${cudart_name}"
+        PATHS "${CUDAToolkit_TARGET_DIR}" "${cuda_dir}"
+        PATH_SUFFIXES lib64 "lib/${CMAKE_LIBRARY_ARCHITECTURE}" lib
+        NO_DEFAULT_PATH NO_CACHE)
+    if(aero_cudart)
+        set_property(TARGET ${gpu_runtime} PROPERTY IMPORTED_LOCATION "${aero_cudart}")
+    endif()
+    get_target_property(cudart_path ${gpu_runtime} IMPORTED_LOCATION)
+    message(STATUS "Aero CUDA ${CUDAToolkit_VERSION} runtime: ${cudart_path}")
 endif()
 if(NOT WIN32)
     if(AERO_DEVICE_LIBRARY OR AERO_STATIC)

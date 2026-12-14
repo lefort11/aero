@@ -63,6 +63,8 @@ cmake --build --preset linux-cuda-release
 
 При нескольких версиях CUDA путь можно сохранить в `cmake/Machine.local.cmake` через `aero_default(AERO_CUDA_ROOT "/usr/local/cuda-13.1")`. Для сборки только под GeForce RTX 3080 Ti подходит `aero_default(AERO_CUDA_ARCHITECTURES "86")`.
 
+В Linux строка `Aero CUDA … runtime` при конфигурации показывает библиотеку, выбранную для линковки. Для статической сборки это `libcudart_static.a`, для динамической — `libcudart.so`. Aero сначала ищет её в выбранном Toolkit, даже если в кэше CMake остался путь к системной библиотеке. При ошибке `CUDA version mismatch` проверьте этот путь и повторите конфигурацию с `--fresh` и явным `AERO_CUDA_ROOT`. Для динамической сборки проверьте также `LD_LIBRARY_PATH`.
+
 ### Выбор архитектуры и время сборки CUDA
 
 По умолчанию `AERO_CUDA_ARCHITECTURES=AUTO`. При каждой конфигурации CMake запрашивает у `nvidia-smi` вычислительные возможности установленных карт. Для одной RTX 3080 Ti результат равен `86`. Для нескольких GPU каждая архитектура компилируется один раз. В Linux nvcc также сохраняет PTX для старшей архитектуры из списка.

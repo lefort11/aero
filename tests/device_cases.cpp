@@ -54,24 +54,12 @@ const char* frozen_roe_batch(const Case* input,EulerFluxResult* flux,MeshIndex c
     });
 }
 #ifdef AERO_HAS_TURBULENCE
-struct SaGradientRows {
-    unsigned mode, dimension;
-    turbulence::test::GradientSample* output;
-#ifdef KOKKOS_ENABLE_CUDA
-    // В Kokkos 3.2 оценка блока учитывает память команды даже для RangePolicy.
-    // Завышаем её для первого прохода, чтобы оценка дала ноль. Само ядро
-    // не использует shared memory. Второй проход проверяет обычный выбор блока.
-    size_t team_shmem_size(int) const { return mode == 0 ? 1024 * 1024 : 0; }
-#endif
-    KOKKOS_INLINE_FUNCTION void operator()(MeshIndex k) const {
-        output[k]=turbulence::test::evaluate_gradient(mode,dimension,static_cast<unsigned>(k));
-    }
-};
-
 // Каждый вариант вычисления читает собственные исходные данные в отдельном ядре.
 const char* sa_gradient_rows(unsigned mode,unsigned dimension,unsigned count,turbulence::test::GradientSample* output) {
     return device_work::on_device(nullptr,[&](const device_work::Execution& exec) {
-        device_work::for_indices(exec,"Aero test: SA gradient",count,SaGradientRows{mode,dimension,output});
+        device_work::for_indices(exec,"Aero test: SA gradient",count,KOKKOS_LAMBDA(MeshIndex k) {
+            output[k]=turbulence::test::evaluate_gradient(mode,dimension,static_cast<unsigned>(k));
+        });
     });
 }
 #endif

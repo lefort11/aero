@@ -30,6 +30,18 @@ class DeviceRuntime {
 public:
     // Инициализирует Kokkos и контексты выполнения на заданной карте.
     explicit DeviceRuntime(int device) : primary_(device) {
+#ifdef KOKKOS_ENABLE_CUDA
+        // У разных поколений CUDA один символ cudaGetDeviceProperties может
+        // соответствовать разным раскладкам cudaDeviceProp. Проверяем до Kokkos.
+        int runtime = 0;
+        const auto status = cudaRuntimeGetVersion(&runtime);
+        if (status != cudaSuccess)
+            throw std::runtime_error(cudaGetErrorString(status));
+        if (runtime / 1000 != CUDART_VERSION / 1000)
+            throw std::runtime_error("CUDA version mismatch: headers " + std::to_string(CUDART_VERSION) +
+                                     ", libcudart " + std::to_string(runtime) +
+                                     ". Rebuild with nvcc and libcudart from the same CUDA Toolkit.");
+#endif
         Kokkos::InitArguments args;
         args.device_id = device;
         args.disable_warnings = true;
@@ -68,21 +80,19 @@ std::unique_ptr<DeviceRuntime>& runtime_holder() {
     static std::unique_ptr<DeviceRuntime> holder;
     return holder;
 }
-// Выбирает устройство и соответствующий контекст выполнения ядра.
-Execution select_execution(int device, gpu::native::Stream stream) {
+// Создаём среду при первом обращении. При ошибке инициализации исключение
+// должно дойти до обработчика GPU без раскрутки стека через pthread_once.
+std::unique_ptr<DeviceRuntime>& initialize_runtime(int device) {
     auto& runtime = runtime_holder();
-    static std::once_flag initialized;
-    std::call_once(initialized, [&] {
-        runtime.reset(new DeviceRuntime(device));
-        // Копирование полей может быть единственной операцией на GPU. В этом
-        // случае host-обёртки вычислительных ядер вообще не вызываются. Регистрируем
-        // завершение после инициализации внутренних объектов Kokkos, пока они ещё живы.
-        if (std::atexit(aero_device_shutdown)) {
-            runtime.reset();
-            throw std::runtime_error("Unable to register Kokkos finalizer");
-        }
-    });
-    return runtime->execution(device, stream);
+    runtime.reset(new DeviceRuntime(device));
+    // Копирование полей может быть единственной операцией на GPU. В этом
+    // случае host-обёртки вычислительных ядер вообще не вызываются. Регистрируем
+    // завершение после инициализации внутренних объектов Kokkos, пока они ещё живы.
+    if (std::atexit(aero_device_shutdown)) {
+        runtime.reset();
+        throw std::runtime_error("Unable to register Kokkos finalizer");
+    }
+    return runtime;
 }
 }
 
@@ -93,7 +103,8 @@ Execution current_execution(void* stream) {
     const auto status = gpu::native::get_device(&device);
     if (status != gpu::native::success)
         throw std::runtime_error(gpu::native::error_string(status));
-    return select_execution(device, static_cast<gpu::native::Stream>(stream));
+    static auto& runtime = initialize_runtime(device);
+    return runtime->execution(device, static_cast<gpu::native::Stream>(stream));
 }
 // Завершает среду выполнения вычислительных ядер GPU.
 void aero_device_shutdown() {
