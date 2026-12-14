@@ -55,6 +55,9 @@ turbulence::Step PartitionOperator::sa_step() const {
 #endif
     t.sa = aes.sa;
     t.node_frequency = aes.explicit_ddes_frequency();
+    // На каждой явной стадии, включая повтор после отката, сборка AES
+    // предшествует переносу SA и заполняет обе частичные суммы заново.
+    t.tiled_diffusion = aes.stages_sa_diffusion();
     t.filter = aes.nodal_filter();
     t.gas_nodes = aes.gas;
     t.cells = aes.cells;
@@ -168,7 +171,7 @@ void PartitionOperator::prepare_sa_convection(const turbulence::Step& step) cons
     if (!sa_high_order_ || first_order_start) return;
     // Список начинается со своих внутренних рёбер. Физические границы в конце
     // списка сохраняют заданный входной профиль и узловое значение на выходе.
-    const auto count = compute_.size() - (grid_.faces - grid_.edges);
+    const auto count = computed_edges();
     world_.local([&] {
         const auto* geometry = &grid_;
         const auto* computed = world_.size == 1 ? nullptr : compute_.data();

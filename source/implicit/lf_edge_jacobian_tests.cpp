@@ -36,7 +36,7 @@ aero::EulerFluxResult flux(const Case& test, double area, double upwind, bool ro
     if (frozen) require(interface_speed(test.dimension,frozen->left,frozen->right,test.direction,
                                         test.gamma,gas,speed)==EulerStatus::Success,"bad frozen state");
     const auto states=face(test,upwind);
-    const auto status=roe ? roe_detail::RoeFlux::combine(states,gas,fl,fr,speed,&value)
+    const auto status=roe ? roe_detail::RoeFlux::combine(states,gas,fl,fr,speed,&value,test.entropy_fix)
                           : RusanovFlux::combine(states,gas,fl,fr,speed,&value);
     require(status==EulerStatus::Success,"invalid reference flux");
     for (unsigned k = 0; k < value.components; ++k)
@@ -61,7 +61,7 @@ EdgeFluxJacobian jacobian(const Case& test, double area, double upwind, int devi
     (void)device;
 #endif
     const auto states=face(test,upwind);
-    require(roe ? aero::implicit::roe_edge_jacobian(states,area,blocks,simplified)
+    require(roe ? aero::implicit::roe_edge_jacobian(states,area,blocks,simplified,test.entropy_fix)
                 : aero::implicit::lf_edge_jacobian(states,area,blocks,simplified), "invalid edge Jacobian");
     return blocks;
 }
@@ -164,6 +164,12 @@ void test_lf_edge_jacobian(int device) {
         std::fill_n(stagnant.left+1,dim,0.);
         std::fill_n(stagnant.right+1,dim,0.);
         check_columns(stagnant,1.,1.,device,3.e-6,false,true);
+        // Внутри полосы Хартена проверяем производные и по u_n, и по ширине delta = entropy_fix*c.
+        auto slow = test;
+        slow.entropy_fix = stagnant.entropy_fix = .2;
+        check_columns(stagnant,1.,1.,device,2.e-8,false,true);
+        check_columns(slow,1.,1.,device,2.e-8,false,true);
+        check_columns(slow,1.,1.,device,2.e-8,true,true);
         // Удвоение всех консервативных переменных сохраняет скорость и скорость
         // звука. Получаем точное равенство аргументов max при ненулевом скачке U.
         for (unsigned k = 0; k < dim + 2; ++k)

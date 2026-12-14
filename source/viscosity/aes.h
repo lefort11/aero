@@ -1,6 +1,5 @@
 #pragma once
 #include "transport.h"
-#include "pair_metric_storage.h"
 #include "settings.h"
 #include "../aero/mpi_periodic.h"
 #include "../residual/residual.h"
@@ -86,12 +85,11 @@ public:
         turbulence_field.prepare(op_.sa,settings,1./op_.law.inverse_reynolds,op_.law.prandtl,host,implicit);
     }
 #endif
-    // Для резервного размещения сохраняем геометрию на хосте до проверки свободной памяти.
+    // До оценки бюджета GPU сохраняем исходные координаты для резервной раскладки.
     void prepare_device_geometry() {
         keep_affine_input_=true;
-        metrics_.enable_page_release();
     }
-    // Переключает вычисление на компактное представление аффинных гексаэдров.
+    // Подготавливает плитки GPU для компактного представления гексаэдров.
     bool use_affine_geometry();
     // Исходная нумерация вершин повторяется на многих элементах. Только список из
     // тетраэдров общий для такой нумерации, координаты каждой ячейки индивидуальны.
@@ -128,12 +126,11 @@ public:
     }
     // Проверяет использование координатной геометрии в неявном вязком операторе.
     bool uses_implicit_coordinates() const { return implicit_coordinates_; }
-    // Проверяет выбор компактного представления геометрии AES.
-    bool uses_compact_geometry() const { return compact_geometry_; }
+    // Для поэлементного обхода GPU может собрать неявные столбцы по основной связности.
+    bool uses_device_cell_gradients() const { return device_cell_gradients_; }
     // Невязка и якобиан одного процесса по очереди занимают один буфер градиентов.
     bool has_gradient_tiles() const { return !gradient_tiles_.empty(); }
-    // Завершает подготовку выбранной GPU-геометрии. Для компактной раскладки
-    // полные метрики остаются только у оператора с рабочими полями CPU.
+    // После выбора раскладки освобождает исходные координаты, не нужные устройству.
     void finish_device_geometry();
     // Освобождает исходные CPU-данные после подготовки геометрии устройства.
     void release_device_geometry_input() {
@@ -143,8 +140,8 @@ public:
             std::vector<VolumeCellNodes>().swap(tetra_cells_);
         }
     }
-    // Выделяет рабочие массивы вязкого оператора на CPU.
-    void allocate_host(MeshIndex state_nodes);
+    // Для неявного шага сохраняет производные между итерациями при фиксированном газе.
+    void allocate_host(MeshIndex state_nodes, bool implicit=false);
     // После явной стадии на одном процессе узловая вязкость уже готова.
     // В остальных случаях пересчитываем её по текущему полю, включая узлы соседей.
     void evaluate(const double* state, const EulerState* cached = nullptr, bool gas_is_current = false,
@@ -159,10 +156,11 @@ public:
         Operator g = op_;
         g.node_count = state_nodes;
         g.cells = upload_records<Cell32>(storage,cells_.size(),cells_.data());
-        // При подсчёте памяти известен размер таблицы. Заполняем её на CPU
-        // только после выбора размещения, если она действительно нужна карте.
-        g.affine_cells=compact_geometry_ && !coordinate_geometry_ ? g.cell_count : affine_prefix_;
-        g.affine=storage.template allocate<AffineHex>(g.affine_cells,affine_.data());
+        // Координатная схема может использовать готовые формы для первых плиток.
+        g.affine_cells = coordinate_geometry_ ? affine_prefix_ : (op_.affine ? g.cell_count : 0);
+        // Одна форма может использоваться несколькими элементами одной плитки.
+        const auto shapes = affine_shapes(g.affine_cells);
+        g.affine = storage.template allocate<AffineHex>(shapes, affine_.data());
         if (uses_filter_coordinates() && !coordinate_geometry_)
             g.tetra.position=storage.upload(tetra_position_);
         if (coordinate_geometry_) {
@@ -183,13 +181,11 @@ public:
             g.tetra.volume_factors=storage.template allocate<double>(24*g.tetra.cached_cells);
 #endif
         }
-        g.stencil.pairs=compact_geometry_ ? nullptr : storage.allocate(metrics_.size(),metrics_.data());
-        // При подборе раскладки известна длина таблицы. Сами коэффициенты
-        // заполняются при окончательной сборке компактной геометрии.
-        const auto heat_count=pair_heat_.empty() ? metrics_.size() : pair_heat_.size();
-        g.stencil.pair_heat=compact_geometry_ ? storage.template allocate<double>(heat_count,pair_heat_.data()) : nullptr;
+        g.stencil.coefficients = coordinate_geometry_ ? nullptr : storage.upload(coefficients_);
+        g.stencil.pair_heat = storage.upload(pair_heat_);
         g.offsets = upload_indices(storage,offsets_.size(),offsets_.data());
-        g.incidence = upload_indices(storage,incidence_.size(),incidence_.data());
+        g.incidence = short_incidence_.empty() ? upload_indices(storage,incidence_.size(),incidence_.data())
+                                               : IndexArray<MeshIndex>(storage.upload(short_incidence_));
         g.gas = scratch ? scratch->gas : storage.template allocate<Gas>(state_nodes);
         g.material = storage.template allocate<Material>(g.cell_count);
         g.rows = scratch ? scratch->rows : storage.template allocate<Row>(g.row_count);
@@ -202,8 +198,8 @@ public:
             g.box_nodes=storage.upload(box_nodes_);
             // Координатный фильтр берёт узлы из основной связности. Плитку номеров
             // оставляем, только если её использует упакованный фильтр или явный перенос SA.
-            const bool need_filter_nodes=!compact_geometry_ || packed_material_;
-            g.hex_filter={need_filter_nodes ? storage.upload(hex_nodes_) : nullptr,compact_geometry_ ? nullptr : storage.upload(hex_coefficients_),
+            const bool need_filter_nodes=!device_cell_gradients_ || packed_material_;
+            g.hex_filter={need_filter_nodes ? storage.upload(hex_nodes_) : nullptr,device_cell_gradients_ ? nullptr : storage.upload(hex_coefficients_),
                           op_.hex_filter.lanes};
             // Если градиенты уже упакованы, загружаем только геометрию, нужную
             // при уточнении диаметра. На смешанной сетке используется полная запись.
@@ -239,11 +235,17 @@ public:
                                 hex_nodes_.empty() ? storage.upload(material_vertices_) : g.hex_filter.nodes;
             g.material_nodes=storage.template allocate<Operator::NodalMaterial>(state_nodes);
         }
-        if (g.sa.active) turbulence_field.upload(g.sa,storage,compact_geometry_);
+        if (g.sa.active) turbulence_field.upload(g.sa,storage,device_cell_gradients_);
+        // Только на цельной явной сетке есть по своей свободной строке на каждый
+        // узел. Число и типы вершин элементов на возможность переиспользования не влияют.
+        g.material_in_rows=cache_material_ && !packed_material_ && !scratch && g.sa.active &&
+                           g.c_des>0. && g.row_count==state_nodes && g.node_count==state_nodes;
 #endif
         if (!gradient_tiles_.empty()) {
             // Одна рабочая область для всех групп. Первый диапазон имеет максимальную длину.
-            g.gradient_slices=upload_records<GradientSlice32>(storage,gradient_slices_.size(),gradient_slices_.data());
+            g.gradient_slices=short_slices_.empty()
+                ? upload_records<GradientSlice32>(storage,gradient_slices_.size(),gradient_slices_.data())
+                : CompactTable<GradientSlice,GradientSlice32>(storage.upload(short_slices_));
             g.host_gradient_tiles=gradient_tiles_.data();
             g.gradient_tile_count=gradient_tiles_.size();
             g.gradient_cache=storage.template allocate<Gradient>(8*gradient_tiles_.front().cells);
@@ -264,24 +266,27 @@ private:
     void prepare_local_cells(const MeshPartition&, const PeriodicPartition*, const ResidualFrame&, const Locate&);
     // Собирает список вязких вкладов каждого узла в исходном порядке элементов.
     void index_local_vertices();
-    // Исходные координаты и средние градиенты аффинного элемента.
+    // Временные координаты и рёбра элемента для фильтра и расчёта по координатам.
     struct AffineInput {
         Coordinate position[8]; // Исходные координаты до подготовки фильтра DDES.
-        MeanGradient mean;      // Интегралы базисных функций штатной схемы AES.
         std::uint64_t adjacency; // Восемь битовых масок рёбер локальных вершин.
     };
-    // Сохраняет исходные данные для выбора аффинного представления.
+    // Признак подготовки резервного размещения на устройстве.
     bool keep_affine_input_=false;
-    // Исходная геометрия кандидатов на аффинную упаковку.
+    // Исходная геометрия до окончательного выбора размещения на GPU.
     std::vector<AffineInput> affine_input_;
     // Метрики аффинных гексаэдров.
     std::vector<AffineHex> affine_;
     MeshIndex affine_prefix_=0; // Число ячеек начальных плиток с готовыми коэффициентами.
-    bool compact_geometry_=false; // Выбирает раскладку до выделения таблицы на CPU.
-    // Коэффициенты тепла нужны газу и SA при обоих способах хранения геометрии.
-    void prepare_compact_geometry();
-    // Дописывает тепловые коэффициенты до end и при необходимости возвращает страницы полных метрик.
-    void copy_pair_heat(MeshIndex end,bool release_metrics);
+    bool device_cell_gradients_=false; // GPU вычисляет градиенты сразу для всего элемента.
+    // Готовит общие для аффинной и координатной схем плитки устройства.
+    void prepare_device_cell_gradients();
+    // Считает число различных форм в начальном отрезке сетки по границам плиток.
+    MeshIndex affine_shapes(MeshIndex cells) const;
+    // Считает объём скалярных весов и дополнительного адреса смешанной формы.
+    MeshIndex heat_words(const Element& e) const { return e.pair_count() + !hex_mesh_; }
+    // Записывает одну уникальную геометрию в выделенные заранее диапазоны.
+    void build_shape(const Element&, Cell&, MeanGradient&, MeshIndex first, MeshIndex block);
     // Используется координатная геометрия и выполнено ли условие однородной гексаэдральной сетки.
     bool coordinate_geometry_=false, coordinate_all_hex_=false;
     bool implicit_coordinates_=false; // При BDF рабочее место приоритетно отдаём якобиану и предобуславливателю.
@@ -305,12 +310,17 @@ private:
     std::vector<GradientTile> gradient_tiles_;
     // Участки плиток для накопления узловых вкладов.
     std::vector<GradientSlice> gradient_slices_;
+    // Упакованные номера и срезы на CPU замещают исходные массивы после проверки диапазонов.
+    std::vector<std::uint32_t> short_incidence_; // Номер ячейки и её локальной вершины.
+    std::vector<GradientSlice32> short_slices_; // Участки узловых строк внутри групп.
+    // Ограничивает память временных градиентов на явной стадии CPU.
+    void prepare_host_tiles();
     // Градиенты газа нужны, пока суммируются вклады в узлы. Обрабатываем одну группу
     // элементов и затем отдаём ту же рабочую память следующей группе. При склейке MPI
     // несколько локальных вершин могут обозначать один узел, поэтому используем готовую incidence_.
     void prepare_gradient_tiles(MeshIndex capacity=65536);
     // Сохраняет исходную аффинную геометрию для последующего фильтра LES/DDES.
-    void remember_affine_input(MeshIndex cell,const Element&,const MeanGradient&);
+    void remember_affine_input(MeshIndex cell,const Element&);
     // Представление геометрии и полей, передаваемое вычислительным ядрам.
     Operator op_{};
     bool store_iteration_gradients_=false; // Для BDF с переносом SA можно повторно использовать неизменное поле газа.
@@ -361,7 +371,8 @@ private:
 #endif
     // Метрики и связность ячеек на CPU.
     std::vector<Cell> cells_;
-    PairMetricStorage metrics_; // Различающиеся геометрические коэффициенты.
+    bool hex_mesh_=false; // Все ячейки раздела являются трёхмерными гексаэдрами.
+    std::vector<double> coefficients_; // Активные части аффинных форм остальных сеток.
     std::vector<MeshIndex> offsets_, incidence_; // Строка узла содержит номера элементов и местные номера вершин.
     // Узловые примитивные величины для вязкого оператора.
     std::vector<Gas> gas_;

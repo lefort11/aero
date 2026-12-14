@@ -1,0 +1,151 @@
+{
+  "version": 9,
+  "cmakeMinimumRequired": { "major": 3, "minor": 30, "patch": 0 },
+  "include": ["cmake/presets/${hostSystemName}.json"],
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "inherits": "host",
+      "binaryDir": "${sourceDir}/build/cmake/${presetName}",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "windows",
+      "hidden": true,
+      "inherits": "base",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" }
+    },
+    {
+      "name": "linux",
+      "hidden": true,
+      "inherits": "base",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" }
+    },
+    { "name": "machine", "inherits": "host", "binaryDir": "${sourceDir}/build/cmake/machine" },
+    {
+      "name": "machine-debug",
+      "inherits": "machine",
+      "binaryDir": "${sourceDir}/build/cmake/${presetName}",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    {
+      "name": "windows-cpu-release",
+      "inherits": "windows",
+      "binaryDir": "${sourceDir}/build/cmake/cpu",
+      "cacheVariables": { "AERO_BACKEND": "CPU" }
+    },
+    {
+      "name": "windows-cpu-debug",
+      "inherits": "windows",
+      "cacheVariables": { "AERO_BACKEND": "CPU", "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    {
+      "name": "windows-cuda-release",
+      "inherits": "windows",
+      "binaryDir": "${sourceDir}/build/cmake/cuda",
+      "cacheVariables": { "AERO_BACKEND": "CUDA" }
+    },
+    {
+      "name": "windows-cuda-debug",
+      "inherits": "windows-cuda-release",
+      "binaryDir": "${sourceDir}/build/cmake/${presetName}",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    { "name": "linux-cpu-release", "inherits": "linux", "cacheVariables": { "AERO_BACKEND": "CPU" } },
+    {
+      "name": "linux-cpu-debug",
+      "inherits": "linux",
+      "cacheVariables": { "AERO_BACKEND": "CPU", "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    { "name": "linux-cuda-release", "inherits": "linux", "cacheVariables": { "AERO_BACKEND": "CUDA" } },
+    {
+      "name": "linux-cuda-debug",
+      "inherits": "linux-cuda-release",
+      "binaryDir": "${sourceDir}/build/cmake/${presetName}",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    { "name": "linux-hip-release", "inherits": "linux", "cacheVariables": { "AERO_BACKEND": "HIP" } },
+    {
+      "name": "linux-hip-debug",
+      "inherits": "linux-hip-release",
+      "binaryDir": "${sourceDir}/build/cmake/${presetName}",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "machine", "configurePreset": "machine" },
+    { "name": "machine-debug", "configurePreset": "machine-debug" },
+    { "name": "windows-cpu-release", "configurePreset": "windows-cpu-release" },
+    { "name": "windows-cpu-debug", "configurePreset": "windows-cpu-debug" },
+    { "name": "windows-cuda-release", "configurePreset": "windows-cuda-release" },
+    { "name": "windows-cuda-debug", "configurePreset": "windows-cuda-debug" },
+    { "name": "linux-cpu-release", "configurePreset": "linux-cpu-release" },
+    { "name": "linux-cpu-debug", "configurePreset": "linux-cpu-debug" },
+    { "name": "linux-cuda-release", "configurePreset": "linux-cuda-release" },
+    { "name": "linux-cuda-debug", "configurePreset": "linux-cuda-debug" },
+    { "name": "linux-hip-release", "configurePreset": "linux-hip-release" },
+    { "name": "linux-hip-debug", "configurePreset": "linux-hip-debug" }
+  ],
+  "testPresets": [
+    { "name": "machine", "configurePreset": "machine", "output": { "outputOnFailure": true } },
+    { "name": "machine-debug", "configurePreset": "machine-debug", "output": { "outputOnFailure": true } },
+    { "name": "windows-cpu-release", "configurePreset": "windows-cpu-release", "output": { "outputOnFailure": true } },
+    { "name": "windows-cpu-debug", "configurePreset": "windows-cpu-debug", "output": { "outputOnFailure": true } },
+    { "name": "windows-cuda-release", "configurePreset": "windows-cuda-release", "output": { "outputOnFailure": true } },
+    { "name": "windows-cuda-debug", "configurePreset": "windows-cuda-debug", "output": { "outputOnFailure": true } },
+    { "name": "linux-cpu-release", "configurePreset": "linux-cpu-release", "output": { "outputOnFailure": true } },
+    { "name": "linux-cpu-debug", "configurePreset": "linux-cpu-debug", "output": { "outputOnFailure": true } },
+    { "name": "linux-cuda-release", "configurePreset": "linux-cuda-release", "output": { "outputOnFailure": true } },
+    { "name": "linux-cuda-debug", "configurePreset": "linux-cuda-debug", "output": { "outputOnFailure": true } },
+    { "name": "linux-hip-release", "configurePreset": "linux-hip-release", "output": { "outputOnFailure": true } },
+    { "name": "linux-hip-debug", "configurePreset": "linux-hip-debug", "output": { "outputOnFailure": true } }
+  ],
+  "workflowPresets": [
+    { "name": "machine", "steps": [{ "type": "configure", "name": "machine" }, { "type": "build", "name": "machine" }] },
+    {
+      "name": "machine-debug",
+      "steps": [{ "type": "configure", "name": "machine-debug" }, { "type": "build", "name": "machine-debug" }]
+    },
+    {
+      "name": "windows-cpu-release",
+      "steps": [{ "type": "configure", "name": "windows-cpu-release" }, { "type": "build", "name": "windows-cpu-release" }]
+    },
+    {
+      "name": "windows-cpu-debug",
+      "steps": [{ "type": "configure", "name": "windows-cpu-debug" }, { "type": "build", "name": "windows-cpu-debug" }]
+    },
+    {
+      "name": "windows-cuda-release",
+      "steps": [{ "type": "configure", "name": "windows-cuda-release" }, { "type": "build", "name": "windows-cuda-release" }]
+    },
+    {
+      "name": "windows-cuda-debug",
+      "steps": [{ "type": "configure", "name": "windows-cuda-debug" }, { "type": "build", "name": "windows-cuda-debug" }]
+    },
+    {
+      "name": "linux-cpu-release",
+      "steps": [{ "type": "configure", "name": "linux-cpu-release" }, { "type": "build", "name": "linux-cpu-release" }]
+    },
+    {
+      "name": "linux-cpu-debug",
+      "steps": [{ "type": "configure", "name": "linux-cpu-debug" }, { "type": "build", "name": "linux-cpu-debug" }]
+    },
+    {
+      "name": "linux-cuda-release",
+      "steps": [{ "type": "configure", "name": "linux-cuda-release" }, { "type": "build", "name": "linux-cuda-release" }]
+    },
+    {
+      "name": "linux-cuda-debug",
+      "steps": [{ "type": "configure", "name": "linux-cuda-debug" }, { "type": "build", "name": "linux-cuda-debug" }]
+    },
+    {
+      "name": "linux-hip-release",
+      "steps": [{ "type": "configure", "name": "linux-hip-release" }, { "type": "build", "name": "linux-hip-release" }]
+    },
+    {
+      "name": "linux-hip-debug",
+      "steps": [{ "type": "configure", "name": "linux-hip-debug" }, { "type": "build", "name": "linux-hip-debug" }]
+    }
+  ]
+}

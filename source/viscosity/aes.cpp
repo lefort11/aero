@@ -43,21 +43,32 @@ Element describe(const MeshPartition& part, const PeriodicPartition* seam, const
     return e;
 }
 
-// Подготавливает геометрию и коэффициенты одного элемента AES.
-Cell prepare_cell(GradientBuilder& gradients, const Element& e, unsigned dim, double gamma, double prandtl,
-                  PairMetricStorage& metrics, MeanGradient* mean = nullptr) {
-    Cell cell{};
-    cell.count = e.count;
-    cell.inverse_count = 1. / e.count;
-    gradients.prepare(e, dim, gamma, prandtl, cell, metrics, mean);
-    return cell;
-}
-
 // Столько независимых диапазонов ячеек обрабатываем при сборке и упаковке метрик.
 MeshIndex metric_blocks(MeshIndex cells) {
     return std::min<MeshIndex>(64,(cells+511)/512);
 }
 
+}
+
+// Все блоки одной ячейки помещаются в локальный буфер. После вычисления
+// исходных оценок CFL сохраняем только аффинную форму и тепловые веса.
+void Aes::build_shape(const Element& e, Cell& cell, MeanGradient& mean, MeshIndex first, MeshIndex block) {
+    cell.count = e.count;
+    cell.inverse_count = 1. / e.count;
+    cell.first_pair = 0;
+    std::array<PairMetric,28> pairs;
+    GradientBuilder::build_metrics(e, op_.dim, op_.law.gamma, op_.law.prandtl,
+                                   pairs.data(), cell.diffusion, &mean);
+    const auto shape = make_affine_hex(e, cell, mean, pairs.data(), op_.dim);
+    cell.first_pair = first;
+    for (unsigned p = 0; p < e.pair_count(); ++p) pair_heat_[first+p] = pairs[p].heat;
+    if (hex_mesh_) {
+        affine_[first / 28] = shape;
+    } else {
+        // Адрес в словах double представим точно для любого доступного объёма памяти.
+        pair_heat_[first + e.pair_count()] = static_cast<double>(block);
+        pack_affine(shape, op_.dim, e.count, coefficients_.data()+block);
+    }
 }
 
 // Обрабатываем независимые диапазоны элементов. Ограничение в 64 блока
@@ -75,7 +86,7 @@ void Aes::prepare_local_cells(const MeshPartition& part, const PeriodicPartition
     const MeshIndex blocks = metric_blocks(mesh.cell_count);
     // Каждой форме нужен один верхний треугольник. Сначала находим повторы
     // внутри блока и точную длину его диапазона в общей таблице.
-    std::vector<MeshIndex> source_cell(mesh.cell_count), offsets(blocks+1);
+    std::vector<MeshIndex> source_cell(mesh.cell_count), offsets(blocks+1), words(blocks+1);
     parallel_for(blocks, [&](MeshIndex b) {
         std::map<GradientBuilder::ShapeKey,MeshIndex> cache;
         MeshIndex count = 0;
@@ -90,34 +101,33 @@ void Aes::prepare_local_cells(const MeshPartition& part, const PeriodicPartition
             if (cache.size() >= GradientBuilder::cache_limit) cache.clear();
             cache.emplace(key,c);
             source_cell[c] = c;
-            count += e.pair_count();
+            count += heat_words(e);
+            if (!hex_mesh_) words[b+1] += AffineView::words(op_.dim, e.count);
         }
         offsets[b+1] = count;
     }, 2);
     std::partial_sum(offsets.begin(),offsets.end(),offsets.begin());
-    metrics_.resize(offsets.back());
+    std::partial_sum(words.begin(), words.end(), words.begin());
+    pair_heat_.resize(offsets.back());
+    if (hex_mesh_) affine_.resize(offsets.back()/28);
+    else coefficients_.resize(words.back());
     cells_.resize(mesh.cell_count);
     if (keep_affine_input_) affine_input_.resize(mesh.cell_count);
     parallel_for(blocks, [&](MeshIndex b) {
-        MeshIndex next_pair = offsets[b];
+        MeshIndex next_pair = offsets[b], block = words[b];
         for (MeshIndex c = mesh.cell_count*b/blocks; c < mesh.cell_count*(b+1)/blocks; ++c) {
             const Element e = describe(part,seam,frame,c);
             auto& cell = cells_[c];
-            MeanGradient mean{};
             if (source_cell[c] == c) {
-                cell.count = e.count;
-                cell.inverse_count = 1. / e.count;
-                cell.first_pair = next_pair;
-                GradientBuilder::build_metrics(e,mesh.dimension,op_.law.gamma,op_.law.prandtl,
-                                               metrics_.data()+next_pair,cell.diffusion,keep_affine_input_ ? &mean : nullptr);
-                next_pair += e.pair_count();
+                MeanGradient mean{};
+                build_shape(e, cell, mean, next_pair, block);
+                next_pair += heat_words(e);
+                if (!hex_mesh_) block += AffineView::words(op_.dim, e.count);
             } else {
-                // Первая ячейка формы уже обработана тем же потоком. Номера
-                // узлов каждой копии ниже заполняются по исходной сетке.
+                // Первую ячейку с такой формой уже обработал тот же поток.
                 cell = cells_[source_cell[c]];
-                if (keep_affine_input_) mean = affine_input_[source_cell[c]].mean;
             }
-            if (keep_affine_input_) remember_affine_input(c,e,mean);
+            if (keep_affine_input_) remember_affine_input(c,e);
             const auto nodes = mesh.cell_nodes(c);
             for (unsigned i = 0; i < cell.count; ++i) cell.node[i] = slots[nodes[i]];
         }
@@ -125,25 +135,19 @@ void Aes::prepare_local_cells(const MeshPartition& part, const PeriodicPartition
 }
 
 // Сохраняет исходную аффинную геометрию для последующего фильтра LES/DDES.
-void Aes::remember_affine_input(MeshIndex cell,const Element& element,const MeanGradient& mean) {
+void Aes::remember_affine_input(MeshIndex cell,const Element& element) {
     auto& input=affine_input_[cell];
     std::copy_n(element.position,element.count,input.position);
-    input.mean=mean;
     input.adjacency=0;
     for (unsigned i=0;i<element.count;++i)
         input.adjacency |= std::uint64_t(element.neighbours[i])<<(8*i);
 }
 
-// Переключает вычисление на компактное представление аффинных гексаэдров.
+// Геометрия уже упакована на этапе прохода по формам. На GPU остаётся
+// ограничить объём промежуточного поля градиентов размером одной плитки.
 bool Aes::use_affine_geometry() {
-    // На смешанной сетке сохраняется общий оператор AES для всех типов элементов.
-    // Этот исполнитель обрабатывает произвольные гексаэдры, включая криволинейные сетки.
-    if (!op_.element_order || compact_geometry_ || affine_input_.size()!=cells_.size() ||
-        cells_.size()>static_cast<size_t>(std::numeric_limits<int>::max())) return false;
-    const size_t dense=metrics_.size()*sizeof(PairMetric);
-    const size_t reduced=cells_.size()*sizeof(AffineHex)+metrics_.size()*sizeof(double);
-    if (reduced>=dense) return false;
-    prepare_compact_geometry();
+    if (!op_.affine || device_cell_gradients_) return false;
+    prepare_device_cell_gradients();
 #ifdef AERO_HAS_TURBULENCE
     prepare_affine_filter_coordinates();
 #endif
@@ -178,66 +182,26 @@ void Aes::prepare_affine_filter_coordinates() {
 }
 #endif
 
-// Тепловой коэффициент извлекается до возврата страницы с исходной парой.
-void Aes::copy_pair_heat(MeshIndex end,bool release_metrics) {
-    // У координатной раскладки весь хвост может освободиться сразу. Копируем
-    // его частями, чтобы исходная таблица и весь массив тепла не жили одновременно.
-    while (pair_heat_.size()<end) {
-        const MeshIndex first=pair_heat_.size();
-        const MeshIndex count=std::min<MeshIndex>(end-first,1u<<20);
-        pair_heat_.resize(first+count);
-        parallel_for(count,[&](MeshIndex i) { pair_heat_[first+i]=metrics_[first+i].heat; });
-        if (release_metrics) metrics_.release_before(first+count);
-    }
+// Для координат и готовых аффинных блоков используются одни и те же срезы.
+void Aes::prepare_device_cell_gradients() {
+    device_cell_gradients_ = true;
+    // У самостоятельно подготовленного CPU-оператора уже могут быть срезы
+    // с короткими индексами. Для той же связности они пригодны и на карте.
+    if (gradient_tiles_.empty()) prepare_gradient_tiles();
 }
 
-// Коэффициенты тепла нужны газу и SA при обоих способах хранения геометрии.
-void Aes::prepare_compact_geometry() {
-    compact_geometry_=true;
-    // GPU-плану достаточно числа пар. Копируем их после выбора раскладки,
-    // когда очередная часть плотного массива уже может вернуться системе.
-    if (!gas_.empty()) {
-        pair_heat_.reserve(metrics_.size());
-        copy_pair_heat(metrics_.size(),false);
-    }
-    prepare_gradient_tiles();
+// Формы нумеруются по первому появлению. В конце плитки может стоять повтор
+// более ранней формы, поэтому для частичного кэша нужен наибольший индекс.
+MeshIndex Aes::affine_shapes(MeshIndex cells) const {
+    if (cells == cells_.size()) return affine_.size();
+    if (cells_.size() == affine_.size()) return cells;
+    MeshIndex shapes=0;
+    for (MeshIndex c=0;c<cells;++c) shapes=std::max(shapes,cells_[c].first_pair/28+1);
+    return shapes;
 }
 
-// Завершает подготовку и размещение геометрии вязкого оператора на устройстве.
+// Все нужные устройству геометрические коэффициенты уже собраны.
 void Aes::finish_device_geometry() {
-    const MeshIndex count=compact_geometry_ && !coordinate_geometry_ ? cells_.size() : affine_prefix_;
-    const bool release_metrics=compact_geometry_ && gas_.empty();
-    if (compact_geometry_) pair_heat_.reserve(metrics_.size());
-    if (count) {
-        const MeshIndex blocks=release_metrics ? metric_blocks(cells_.size()) : 1;
-        const auto boundary=[&](MeshIndex b) { return std::min<MeshIndex>(count,cells_.size()*b/blocks); };
-        // Одна форма может использоваться ячейками из разных диапазонов.
-        // Для каждого оставшегося суффикса запоминаем первую ещё нужную пару.
-        std::vector<MeshIndex> needed(blocks+1,metrics_.size());
-        for (MeshIndex b=blocks;b>1;--b) {
-            needed[b-1]=needed[b];
-            for (MeshIndex e=boundary(b-1);e<boundary(b);++e)
-                needed[b-1]=std::min(needed[b-1],cells_[e].first_pair);
-        }
-        affine_.reserve(count);
-        for (MeshIndex b=0;b<blocks && affine_.size()<count;++b) {
-            const auto first=boundary(b),end=boundary(b+1);
-            affine_.resize(end);
-            parallel_for(end-first,[&](MeshIndex i) {
-                const auto e=first+i;
-                Element element{};
-                std::copy_n(affine_input_[e].position,8,element.position);
-                affine_[e]=make_affine_hex(element,cells_[e],affine_input_[e].mean,metrics_.data());
-            });
-            if (release_metrics) copy_pair_heat(needed[b+1],true);
-        }
-    }
-    if (compact_geometry_) copy_pair_heat(metrics_.size(),release_metrics);
-    if (release_metrics) {
-        op_.stencil.pairs=nullptr;
-        op_.stencil.pair_heat=pair_heat_.data();
-        metrics_.clear_and_release();
-    }
     release_device_geometry_input();
 }
 
@@ -264,12 +228,12 @@ bool Aes::cache_affine_tiles(MeshIndex available) {
 // тетраэдров общий для такой нумерации, координаты каждой ячейки индивидуальны.
 bool Aes::use_coordinate_geometry(bool implicit) {
     if (coordinate_geometry_ || cells_.empty() || tetra_cells_.size()!=cells_.size()) return false;
-    if (!compact_geometry_) {
+    if (!device_cell_gradients_) {
         // На смешанной сетке нет промежуточной таблицы гексаэдров. Сравним размеры
         // с исходными коэффициентами перед переходом непосредственно к координатам.
         const auto raw=tetra_position_.size()*sizeof(Coordinate)+cells_.size()*sizeof(VolumeCellNodes);
-        if (raw+metrics_.size()*sizeof(double)>=metrics_.size()*sizeof(PairMetric)) return false;
-        prepare_compact_geometry();
+        if (raw >= coefficients_.size()*sizeof(double) + affine_.size()*sizeof(AffineHex)) return false;
+        prepare_device_cell_gradients();
     }
     std::map<std::uint64_t,std::uint32_t> types;
     for (MeshIndex e=0;e<cells_.size();++e) {
@@ -477,6 +441,13 @@ void Aes::prepare(const MeshPartition& part, const PeriodicPartition* seam, cons
         });
     }
     op_.dim = mesh.dimension;
+    // На целом разделе тип можно определить до выделения массивов.
+    // Для MPI итоговый набор ячеек известен после обмена.
+    hex_mesh_ = mesh.dimension == 3 && mesh.cell_count != 0;
+    if (world.size == 1) {
+        for (MeshIndex i = 0; i < mesh.cell_count && hex_mesh_; ++i)
+            hex_mesh_ = mesh.cell_nodes(i).size == 8;
+    }
     op_.row_count = rows;
     op_.law = {gamma,gamma*mach*mach,1./settings.reynolds,settings.prandtl,
                settings.law == "sutherland" ? settings.sutherland_s/settings.t_amb : 0.};
@@ -510,7 +481,9 @@ void Aes::prepare(const MeshPartition& part, const PeriodicPartition* seam, cons
     }
 #endif
     if (!parallel_cells) world.local([&] { by_node.resize(rows); });
-    GradientBuilder gradients;
+    // Сохраняем адрес уже упакованной формы и средние производные для фильтра.
+    using CachedShape = std::pair<MeshIndex, MeanGradient>;
+    std::map<GradientBuilder::ShapeKey, CachedShape> shapes;
 #ifdef AERO_HAS_TURBULENCE
     // Индекс первой геометрической пары AES уже служит точным ключом формы:
     // порядок вершин, связность и относительные координаты при совпадении одинаковы.
@@ -519,11 +492,21 @@ void Aes::prepare(const MeshPartition& part, const PeriodicPartition* seam, cons
     // Добавляет элементный вклад в строящуюся геометрию AES.
     const auto add = [&](const Element& e) {
         MeanGradient mean{};
-        MeanGradient* requested=keep_affine_input_ ? &mean : nullptr;
-#ifdef AERO_HAS_TURBULENCE
-        if (op_.computes_les() && !op_.node_scale.active) requested=&mean;
-#endif
-        Cell cell = prepare_cell(gradients,e,mesh.dimension,gamma,op_.law.prandtl,metrics_,requested);
+        Cell cell{};
+        const auto key = GradientBuilder::shape_key(e, op_.dim);
+        const auto found = shapes.find(key);
+        if (found == shapes.end()) {
+            const MeshIndex first = pair_heat_.size(), block = coefficients_.size();
+            pair_heat_.resize(first + heat_words(e));
+            if (hex_mesh_) affine_.emplace_back();
+            else coefficients_.resize(block + AffineView::words(op_.dim, e.count));
+            build_shape(e, cell, mean, first, block);
+            if (shapes.size() >= GradientBuilder::cache_limit) shapes.clear();
+            shapes.emplace(key, CachedShape{cells_.size(), mean});
+        } else {
+            cell = cells_[found->second.first];
+            mean = found->second.second;
+        }
 #ifdef AERO_HAS_TURBULENCE
         if (op_.computes_les() && !op_.node_scale.active) {
             auto shape=filter_by_shape.emplace(cell.first_pair,filters_.size());
@@ -565,7 +548,7 @@ void Aes::prepare(const MeshPartition& part, const PeriodicPartition* seam, cons
 #endif
         if (keep_affine_input_) {
             affine_input_.emplace_back();
-            remember_affine_input(cells_.size(),e,mean);
+            remember_affine_input(cells_.size(),e);
         }
         cell.first_vertex = op_.vertex_count;
         op_.vertex_count += cell.count;
@@ -610,6 +593,8 @@ void Aes::prepare(const MeshPartition& part, const PeriodicPartition* seam, cons
                     if (!sorted.emplace(e.id,e).second) throw MeshError("AES: duplicate MPI element");
                 }
             }
+            hex_mesh_ = mesh.dimension == 3 && !sorted.empty();
+            for (const auto& item : sorted) hex_mesh_ = hex_mesh_ && item.second.count == 8;
             for (const auto& item : sorted) add(item.second);
         });
     }
@@ -661,17 +646,12 @@ void Aes::prepare(const MeshPartition& part, const PeriodicPartition* seam, cons
         prepare_hex_filter();
         prepare_material_vertices();
 #endif
-        // Если геометрия повторяется, одна малая таблица коэффициентов хорошо
-        // помещается в кэш. На деформированных гексаэдрах у каждой формы своя
-        // таблица. Читаем её один раз группой соседних исполнителей элемента.
-        // Буфер из восьми производных на элемент ограничен объёмом таблицы пар.
-        const size_t pairs_per_buffer=(8*sizeof(Gradient)+sizeof(PairMetric)-1)/sizeof(PairMetric);
-        op_.element_order = op_.dim == 3 && !cells_.empty() &&
-            metrics_.size()/cells_.size() >= pairs_per_buffer &&
-            std::all_of(cells_.begin(),cells_.end(),[](const Cell& cell) { return cell.count==8; });
+        op_.element_order = hex_mesh_;
+        op_.affine = affine_.empty() ? nullptr : affine_.data();
+        op_.affine_cells = hex_mesh_ ? cells_.size() : 0;
         op_.cell_count = cells_.size();
         op_.cells = cells_.data();
-        op_.stencil.pairs = metrics_.data();
+        op_.stencil = {coefficients_.empty() ? nullptr : coefficients_.data(), pair_heat_.data()};
         op_.offsets = offsets_.data();
         op_.incidence = incidence_.data();
         wall.assign(rows,0);
@@ -752,10 +732,31 @@ void Aes::prepare_hex_filter() {
 }
 #endif
 
+// Буфер на 8192 гексаэдра занимает 2 МиБ. При точной упаковке индексов
+// используем на CPU то же представление связности, что и при загрузке на GPU.
+void Aes::prepare_host_tiles() {
+    if (op_.gradient_tile_count) return;
+    prepare_gradient_tiles(8192);
+    if (gradient_tiles_.empty()) return;
+    if (pack_indices(short_incidence_,incidence_.size(),incidence_.data())) {
+        op_.incidence=IndexArray<MeshIndex>(short_incidence_.data());
+        std::vector<MeshIndex>().swap(incidence_);
+    }
+    if (pack_records(short_slices_,gradient_slices_.size(),gradient_slices_.data())) {
+        op_.gradient_slices=CompactTable<GradientSlice,GradientSlice32>(short_slices_.data());
+        std::vector<GradientSlice>().swap(gradient_slices_);
+    } else op_.gradient_slices=gradient_slices_.data();
+    op_.host_gradient_tiles=gradient_tiles_.data();
+    op_.gradient_tile_count=gradient_tiles_.size();
+}
+
 // Выделяет рабочие массивы вязкого оператора на CPU.
-void Aes::allocate_host(MeshIndex nodes) {
+void Aes::allocate_host(MeshIndex nodes, bool implicit) {
     if (op_.element_order) {
-        gradient_cache_.resize(op_.vertex_count);
+        // На неявном шаге производные нужны повторно. При подготовке карты
+        // размер групп выберет планировщик устройства.
+        if (!implicit && !keep_affine_input_) prepare_host_tiles();
+        gradient_cache_.resize(op_.gradient_tile_count ? 8*gradient_tiles_.front().cells : op_.vertex_count);
         op_.gradient_cache=gradient_cache_.data();
     }
 #ifdef AERO_HAS_TURBULENCE

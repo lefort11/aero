@@ -204,17 +204,19 @@ struct NodeScale {
     template<class Gas>
     AERO_HOST_DEVICE double gradient(MeshIndex n,unsigned dim,const Gas* gas,VelocityGradient& grad,
                                      double* stage_frequency=nullptr) const {
+        // Размерность определяется сеткой. Границы циклов заданы вместимостью
+        // тензора, чтобы каждое слагаемое на GPU попадало в свой регистр.
         const auto row=graph.row(n);
         double speed=0.,area=0.;
         for (auto k=row.first;k<row.end;++k) {
             const auto side=graph.incidence[k];
             if (side.face()>=edges) continue;
             const auto term=graph.read(n,k,edges,dim);
-            for (unsigned j=0;j<dim;++j) area+=::fabs(term.area[j]);
-            for (unsigned i=0;i<dim;++i) {
+            for (unsigned j=0;j<3;++j) if (j<dim) area+=::fabs(term.area[j]);
+            for (unsigned i=0;i<3;++i) if (i<dim) {
                 const double value=gas[term.neighbour].velocity[i];
                 speed=::fmax(speed,::fmax(::fabs(value),::fabs(gas[n].velocity[i])));
-                for (unsigned j=0;j<dim;++j)
+                for (unsigned j=0;j<3;++j) if (j<dim)
                     grad(i,j)+=(value-gas[n].velocity[i])*term.area[j];
             }
         }
@@ -226,9 +228,11 @@ struct NodeScale {
         // масштабирования тензора точно с тем же множителем, что и в строке переноса.
         if (stage_frequency) stage_frequency[n]=production_frequency(dim,grad,inverse);
         if (scale_by_inverse) {
-            for (unsigned i=0;i<dim;++i) for(unsigned j=0;j<dim;++j) grad(i,j)*=inverse;
+            for (unsigned i=0;i<3;++i) if (i<dim)
+                for (unsigned j=0;j<3;++j) if (j<dim) grad(i,j)*=inverse;
         } else {
-            for (unsigned i=0;i<dim;++i) for(unsigned j=0;j<dim;++j) grad(i,j)/=volume[n];
+            for (unsigned i=0;i<3;++i) if (i<dim)
+                for (unsigned j=0;j<3;++j) if (j<dim) grad(i,j)/=volume[n];
         }
         return (16.*DBL_EPSILON*speed)*(area/volume[n]);
     }

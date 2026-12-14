@@ -4,17 +4,17 @@
 
 ## Сборка и запуск
 
-Из корня проекта выполните `make fwh_combine`. Для этой цели нужна поддержка C++17
+Из корня проекта выполните `cmake --preset machine` и `cmake --build --preset machine --target fwh_combine`. Для этой цели нужна поддержка C++17
 с `std::from_chars` и `std::to_chars` для double. Все пути внутри инпутника
 считаются от каталога самого инпутника.
 
 В PowerShell запуск с восемью потоками выглядит так.
 
 ```powershell
-.\bin\fwh_combine.exe --threads 8 .\case\combine.txt
+.\build\cmake\machine\bin\fwh_combine.exe --threads 8 .\case\combine.txt
 ```
 
-В Linux эквивалентная команда — `./bin/fwh_combine ./case/combine.txt -j 8`.
+В Linux эквивалентная команда — `./build/cmake/machine/bin/fwh_combine ./case/combine.txt -j 8`.
 Параметр `--threads N` или `-j N` можно указать до или после пути. Без параметра
 используется один поток. Значение должно быть положительным целым числом.
 Для нескольких потоков нужна сборка с OpenMP. Размер команды ограничен количеством

@@ -6,6 +6,11 @@ SpatialResidual собирает сумму выходящих интеграл�
 Геометрия, правила границ и шаблон копируются при подготовке. При каждом вызове
 состояния берутся из текущей стадии интегратора.
 
+В assemble_node_residual каждая грань добавляет вклад в локальную сумму.
+Порядок граней задаёт инцидентность. Цикл по пяти местам локального массива
+проверяет ширину d+2 до чтения компоненты. При развёртке цикла компилятор
+может держать суммы в регистрах при неизвестной заранее размерности.
+
 При использовании SEM вызывайте set_boundary_time(t) перед сборкой очередной
 стадии. Изначально t = 0. Обновление профиля исполняется перед потоками
 в той же очереди, что и assemble, assemble_rhs или assemble_cfl. Общий код
@@ -117,9 +122,19 @@ device = -1 выбирает CPU. Для GPU передайте номер ус�
 Один экземпляр рассчитан на последовательные вызовы. Независимые одновременные
 сборки используют разные экземпляры.
 
-Проверка: make residual-test, make residual-debug-test, make residual-cuda-test.
+Из корня проекта выполните
+  cmake --preset machine
+  cmake --build --preset machine --target residual-test
 
-Проект residual_tests в msvs/aero.sln вызывает GNU Make. Для GPU укажите /p:KokkosBackend=cuda. Команда make residual-cuda-test требует хотя бы одну доступную видеокарту.
+В Debug доступны дополнительные проверки стандартной библиотеки. Например, в Linux
+  cmake --preset linux-cpu-debug
+  cmake --build --preset linux-cpu-debug --target residual-debug-test
+В Windows используйте пресет windows-cpu-debug.
+
+Для обязательной проверки на NVIDIA выполните
+  cmake --preset windows-cuda-release
+  cmake --build --preset windows-cuda-release --target residual-cuda-test
+В Linux используйте linux-cuda-release. Для AMD выберите linux-hip-release и цель residual-hip-test.
 
 step_execution.h содержит запуски collect_local_steps, cap_local_steps и sweep_neighbour_steps.
 Вызывающая сторона передаёт Range с исполнителем CPU или потоком GPU. Имена в профиле,

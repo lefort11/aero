@@ -9,6 +9,12 @@ from tempfile import TemporaryDirectory
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def program(name):
+    """По умолчанию используем сборку machine, для другого пресета задайте AERO_BIN."""
+    directory = Path(os.environ.get("AERO_BIN", ROOT / "build/cmake/machine/bin"))
+    return directory.resolve() / (name + (".exe" if os.name == "nt" else ""))
+
+
 def report_rows(log, pattern):
     """Сопоставляет строку внутри каждого блока с номером принятого шага."""
     headers = list(re.finditer(r"(?m)^STEP (\d+)  \|", log))
@@ -22,10 +28,9 @@ def report_rows(log, pattern):
 def mpi_parser(description, *, require_programs=False):
     """Добавляет пути к солверу, декомпозеру и программе запуска MPI."""
     parser = argparse.ArgumentParser(description=description)
-    suffix = ".exe" if os.name == "nt" else ""
     for name in ("aero", "meshdec"):
         # Часть сценариев требует явно выбрать сборку, например при проверке нескольких GPU.
-        default = None if require_programs else ROOT / "bin" / (name + suffix)
+        default = None if require_programs else program(name)
         parser.add_argument("--" + name, type=Path, required=require_programs, default=default)
     parser.add_argument("--mpiexec", default="mpiexec")
     return parser

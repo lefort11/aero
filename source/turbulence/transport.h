@@ -12,6 +12,7 @@ namespace turbulence {
 // Все индексы и указатели относятся к одной подобласти и одному исполнителю.
 struct Transport {
     bool collect_cfl=true; // Внутренней явной стадии нужен только остаток при известном dt.
+    bool tiled_diffusion=false; // Явная стадия уже собрала диффузию в rate и diagonal на плитках AES.
     const double* node_frequency=nullptr; // Частота из узлового фильтра текущей явной стадии DDES.
     // Узловая оценка масштаба турбулентности.
     NodalFilter filter;
@@ -158,16 +159,6 @@ struct Transport {
             add_pairs(stencil.terms,row,stride,base_element,base_node,w,diffusion,diagonal);
         }
     }
-    // Обходит вершины элемента в порядке сетки, включая его периодические копии.
-    AERO_HOST_DEVICE void diffuse_cell(const viscosity::CellView& cell,unsigned local,double w,
-                                       double& jump,double& absolute_sum) const {
-        for (unsigned j=0;j<cell.count;++j) {
-            const double weight=diffusion_weight(shared_geometry,cell,local,j,heat_to_diffusion);
-            if (weight==0.) continue;
-            jump+=weight*(sa.w[cell.node[j]]-w);
-            if (collect_cfl) absolute_sum+=::fabs(weight);
-        }
-    }
     // Обход соответствует порядку заполнения плиток: сначала элементы узла,
     // внутри элемента — вершины по исходному номеру. Множитель вязкости
     // применяем к сумме по элементу один раз, как и при чтении готовой плитки.
@@ -176,16 +167,14 @@ struct Transport {
             const auto entry=filter.incidence[p], e=entry/8;
             const unsigned local=static_cast<unsigned>(entry%8);
             const auto& cell=cells[e];
-            double jump=0., absolute_sum=0.;
-            diffuse_cell(cell,local,w,jump,absolute_sum);
-            const double mean=sa.diffusion.element_mean[e];
-            rate+=mean*jump;
-            if (collect_cfl) diagonal+=::fabs(mean)*absolute_sum;
+            const auto term=vertex_diffusion<false>(shared_geometry,cell,local,heat_to_diffusion,sa.w,w,collect_cfl);
+            add_diffusion(term,sa.diffusion.element_mean[e],collect_cfl,rate,diagonal);
         }
     }
     // Схема первого порядка по потоку массы сохраняет постоянное nu_tilde и при
     // переменной плотности. На втекании используем набегающий поток, на вытекании — значение узла.
-    template <bool reuse_gas, bool host, bool axial,bool shared=false,bool from_node_filter=false>
+    template <bool reuse_gas, bool host, bool axial,bool shared=false,bool from_node_filter=false,
+              bool staged=false>
     AERO_HOST_DEVICE void assemble_sa_row(MeshIndex k, bool save_rotation) const {
         const auto i = node(k);
         // Первый обход на новом газе собирает длину DDES в том же узле, где
@@ -245,7 +234,9 @@ struct Transport {
             // На осевой площадке ненулевая только одна колонка градиента.
             const unsigned first=axial ? compact.side_axis%4 : 0;
             const unsigned end=axial ? first+1 : dim;
-            for (unsigned m=first;m<end;++m) {
+            // Индексы трёх мест постоянны. Активный диапазон задаёт геометрия грани.
+            for (unsigned m=0;m<3;++m) {
+                if (m<first || m>=end) continue;
                 const double area=axial ? compact.area : face->area[m];
                 dw[m]+=area*jump;
                 if (!reuse_gas && !from_node_filter && edge)
@@ -254,14 +245,19 @@ struct Transport {
         }
         const double inv_volume = reciprocal(volume[i]);
         double grad2 = 0.;
-        for (unsigned m = 0; m < dim; ++m) {
+        for (unsigned m=0;m<3;++m) if (m<dim) {
             const double derivative = dw[m] * inv_volume;
             grad2 += derivative * derivative;
         }
         // Динамический коэффициент находится под дивергенцией (А.3).
         // На плотность узла делятся только диффузионная строка и её оценка CFL.
         double diffusion_diagonal=0.;
-        add_volume_diffusion<host>(i,w,diffusion,diffusion_diagonal);
+        // В явном DDES при наличии плиток сначала читаем промежуточную
+        // сумму. Ниже эта же строка получит полную невязку и оценку шага.
+        if (staged) {
+            diffusion=sa.rate[i];
+            diffusion_diagonal=sa.diagonal[i];
+        } else add_volume_diffusion<host>(i,w,diffusion,diffusion_diagonal);
         diffusion*=inverse_density;
         diagonal+=diffusion_diagonal*inverse_density;
         // Пока Ньютон уточняет только рабочую вязкость, поле скорости неизменно.

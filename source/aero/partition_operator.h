@@ -121,9 +121,8 @@ public:
     void upload_state(const std::vector<double>& state, const std::vector<double>& initial);
     void prepare_surface_readback(std::vector<Id> slots);
 #endif
-    // Обновляет порядок со стороны отмеченных узлов после согласования маски по MPI.
     bool first_order_start = false; // На текущем шаге все рёбра используют узловые состояния до t_fo.
-    // Подключает метки принудительного первого порядка.
+    // Согласует метки по MPI и включает первый порядок на обеих сторонах рёбер отмеченных узлов.
     void set_low_order(std::vector<double>& marks);
     // Пересобираем матрицу только при ручном изменении потока. Для BDF2 переносим предыдущий слой.
     void set_flux_weights(double upwind, double hybrid);
@@ -231,6 +230,9 @@ public:
 
     std::vector<MeshIndex> owned; // Локальные номера узлов, которые обновляет этот процесс.
 private:
+    // В начале compute_ идут рёбра, поток которых вычисляет этот процесс.
+    // Физические граничные площадки в конце списка обрабатываются отдельно.
+    Id computed_edges() const { return compute_.size() - (grid_.faces - grid_.edges); }
 #ifdef AERO_HAS_SPONGE
     std::unique_ptr<sponge::Storage> sponge_; // Отсутствует при выключенном слое.
 #endif

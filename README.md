@@ -6,7 +6,7 @@ Aero решает уравнения Эйлера на узлах одномер
 
 Задайте `sponge = on` в [main.txt](templates/main.txt) и выберите `flat`, `cylinder` или `axicone` в [sponge.txt](templates/sponge.txt). После каждого физического шага Euler, SSPRK3, BDF1 или BDF2 слой ослабляет отклонение от исходного поля или отдельного снимка `.fields`. У конуса толщина задаётся по нормали к образующей либо по радиусу. [Формула, геометрия и примеры](source/sponge/README.md).
 
-Make подключает модуль при наличии `source/sponge/settings.h`. Без каталога `source/sponge` сохраняется обычная команда сборки. По умолчанию слой выключен и файл его настроек не читается. Для явных схем решатель по возможности совмещает гашение с последней стадией. Команда `make sponge-test` проверяет поля, а `make sponge-benchmark` сравнивает время отдельного и совмещённого проходов.
+CMake подключает модуль при наличии `source/sponge/settings.h`. Без каталога `source/sponge` сохраняется обычная команда сборки. По умолчанию слой выключен и файл его настроек не читается. Для явных схем решатель по возможности совмещает гашение с последней стадией. Команда `cmake --build --preset machine --target sponge-test` проверяет поля, а `cmake --build --preset machine --target sponge-benchmark` сравнивает время отдельного и совмещённого проходов.
 
 ## Турбулентность RANS, LES и DDES
 
@@ -18,7 +18,7 @@ zone = X>-0.02&&X<60&&sqrt(Y*Y+Z*Z)<8+8*X/35
 
 Снаружи вместо направленного масштаба используется `vol`. Гибридизация разрешена на рёбрах с обоими концами внутри. Без `zone` и в RANS действуют обычные настройки на всей сетке. [Правила для узлов и рёбер](source/turbulence/README.md#зона-les-и-ddes).
 
-Make определяет состав решателя по каталогам исходников. При наличии только `source/viscosity` доступны ламинарные вязкие потоки AES. Для RANS, LES и DDES нужны оба каталога, `source/viscosity` и `source/turbulence`. Без `source/viscosity` собирается невязкий решатель, в том числе когда в дереве остался каталог `source/turbulence`.
+CMake определяет состав решателя по каталогам исходников. При наличии только `source/viscosity` доступны ламинарные вязкие потоки AES. Для RANS, LES и DDES нужны оба каталога, `source/viscosity` и `source/turbulence`. Без `source/viscosity` собирается невязкий решатель, в том числе когда в дереве остался каталог `source/turbulence`.
 
 В `main.txt` задайте `Turbulence = On`, `Equations = Euler` и молекулярную вязкость `normal` или `sutherland`. По умолчанию действует `Off`. Необязательный модуль находится в `source/turbulence` и использует вязкий оператор AES. При выключении модели файл её настроек не читается.
 
@@ -111,31 +111,38 @@ aero main:Equations=Linear linear:ux0=-10
 
 Для готовой визуализации добавьте `visualization = tecplot, vtk` в нужную зону [output.txt](templates/output.txt). Можно выбрать одно имя формата. Решатель запишет файлы рядом со снимком полей. Команда `visfield grid.mesh result.fields` создаёт рядом `result.plt`. В Tecplot каждая зона и её копия имеют отдельную строку в Zone Style. Для временной серии добавьте `--transient`. Для VTK укажите выходной путь явно, например `visfield grid.mesh result.fields result.vtk`.
 
-## Сборка Kokkos для NVIDIA в один EXE
+## Сборка через CMake
 
-На Windows откройте терминал MSYS2 MinGW64. Для сборки нужны GCC, CMake, Python, Clang с поддержкой CUDA, компоновщик LLD, CUDA Toolkit 12 и инструменты C++ Visual Studio x64. Команда использует локальную копию Kokkos 3.2.01 и стандарт C++11.
+Для пресетов нужен CMake 3.30 или новее. Для сборки всех семи программ в Linux выполните `cmake --workflow --preset linux-cpu-release`. GNU Make автоматически использует все доступные логические ядра. Для CUDA используйте `linux-cuda-release`, для HIP — `linux-hip-release`. В Windows пресеты `windows-cpu-release` и `windows-cuda-release` используют Ninja. У каждого варианта CPU, CUDA и HIP есть [отладочная конфигурация](cmake/README.md#отладочные-сборки) с суффиксом `-debug` вместо `-release`.
 
-В Windows обычный `make` собирает `bin/aero.exe` в Release с Kokkos CUDA, MPI и статической линковкой. Make использует Clang и LLD из PATH, если они установлены. При необходимости он распаковывает комплект из `third_party/mingw-llvm` в `tools/mingw-llvm`. После удаления `build` комплект остаётся на месте, а Kokkos собирается заново из архива в `third_party`.
+Для настройки под свою машину скопируйте [cmake/Machine.cmake](cmake/Machine.cmake) в `cmake/Machine.local.cmake` и выполните `cmake --workflow --preset machine`. Программы появятся в `build/cmake/machine/bin`. Для отладки используйте `cmake --workflow --preset machine-debug` и `ctest --preset machine-debug -L unit`. По умолчанию CMake ищет MPI автоматически. [Настройка компиляторов, MPI и запуск тестов](cmake/README.md).
+
+## Сборка для CPU и GPU
+
+Пресет `machine` по умолчанию собирает CPU-версию. Из корня проекта выполните
 
 ```sh
-make -j"$(nproc)"
+cmake --workflow --preset machine
+ctest --preset machine
 ```
 
-Для сборки солвера только под CPU используйте `make aero KOKKOS_BACKEND=cpu`. В Linux по умолчанию выбирается CPU. Сборка с `KOKKOS_BACKEND=cuda` поддерживает CPU и GPU NVIDIA. Для AMD в Linux выполните `make -j aero BUILD_TYPE=Release KOKKOS_BACKEND=hip HIP_ARCH=gfx90a`. Параметр `HIP_ARCH` задаёт цель компилятора hipcc (gfx900, gfx906, gfx908, gfx90a или gfx942). При нестандартной установке ROCm укажите `HIPCC=/путь/к/hipcc ROCM_PATH=/путь/к/rocm`. Исполняемый файл HIP также может работать на CPU.
+В Windows для CUDA используйте `cmake --workflow --preset windows-cuda-release`. Нужны MSYS2 MinGW64, Ninja, CUDA Toolkit 12 и инструменты Visual C++ x64. CMake распаковывает Clang и LLD из `third_party/mingw-llvm` в каталог сборки. Готовый решатель находится в `build/cmake/cuda/bin/aero.exe`. В Linux для NVIDIA нужен nvcc, для AMD нужны hipcc и ROCm.
+
+Список `AERO_CUDA_ARCHITECTURES` по умолчанию равен `"86;89"`. Для одной архитектуры укажите, например, `aero_default(AERO_CUDA_ARCHITECTURES "89")` в `cmake/Machine.local.cmake`. Для HIP предусмотрен параметр `AERO_HIP_ARCH`.
+
+В Release код CPU собирается с `-O3 -march=native -ffp-contract=on`. Для переноса сборки на другой процессор задайте `AERO_NATIVE OFF`. Режим `AERO_LTO AUTO` включает межмодульную оптимизацию при поддержке компилятором и компоновщиком. В Windows CUDA с LLD она отключена.
 
 Для переносимой постановки задайте `backend=gpu` в `main.txt` и `devices=0` в `gpu.txt`. Тип GPU определяется сборкой, номер устройства выбирается при запуске. Для явного выбора HIP поддерживается `backend=hip` с тем же файлом `gpu.txt`. Существующие постановки с `backend=cuda` читают список карт из `cuda.txt`.
 
-В Ubuntu проверьте `command -v nvcc` и `nvcc --version`, затем запустите `make -j"$(nproc)" aero BUILD_TYPE=Release KOKKOS_BACKEND=cuda`. Make определяет каталог CUDA Toolkit по выбранному `nvcc` и передаёт его CMake при настройке Kokkos. Для пакетной установки с `/usr/bin/nvcc` корнем обычно служит `/usr`. При нескольких версиях Toolkit можно добавить к команде `CUDA_HOME=/путь/к/toolkit` или `CUDAToolkit_ROOT=/путь/к/toolkit`. Строка `GPU` в начале сборки показывает фактический выбор.
+В Linux командой `cmake --workflow --preset linux-cuda-release` можно собрать решатель для CPU и NVIDIA. Если CMake не находит CUDA Toolkit, задайте `AERO_CUDA_ROOT` в файле машины.
 
-В неявном газовом решателе `make aero` по умолчанию использует `MIXED_LINEAR=1`. В этом режиме внедиагональные блоки якобиана хранятся в `float`. Диагональные блоки, LU-разложение, векторы BiCGSTAB, суммы при умножении на матрицу и нормы вычисляются в `double`. Критерий остановки проверяет фактическую невязку записанной матрицы. Параметр `compact_jacobian` в `implicit.txt` независимо задаёт набор связей между узлами.
+В неявном газовом решателе по умолчанию включён режим `AERO_MIXED_LINEAR ON`. В этом режиме внедиагональные блоки якобиана хранятся в `float`. Диагональные блоки, LU-разложение, векторы BiCGSTAB, суммы при умножении на матрицу и нормы вычисляются в `double`. Критерий остановки проверяет фактическую невязку записанной матрицы. Параметр `compact_jacobian` в `implicit.txt` независимо задаёт набор связей между узлами.
 
-Для полностью двойной точности линейного решателя соберите `make aero MIXED_LINEAR=0`. Режим отображается в строке `Linear solve` при сборке. На явное интегрирование этот флаг не влияет.
+Для двойной точности всех коэффициентов задайте `aero_default(AERO_MIXED_LINEAR OFF)`. На явное интегрирование этот флаг не влияет. Посмотреть команды компиляции и линковки можно с помощью `cmake --build --preset machine --verbose`.
 
-В начале сборки Make печатает выбранный исполнитель Kokkos, настройки MPI, OpenMP, CGNS и статической линковки, затем фактические флаги компилятора и компоновщика. Дальше каждая строка показывает действие и файл, например `Compiling    source/aero/solver.cpp`. Чтобы увидеть также полные команды, добавьте `V=1` к обычному вызову Make. Предупреждения и ошибки видны в обоих режимах.
+При статической сборке в Windows Kokkos, среда выполнения CUDA и OpenMP входят в EXE. Для GPU нужен драйвер NVIDIA. В `main.txt` задайте `backend = cuda` или `backend = cpu` для запуска того же файла на соответствующем устройстве.
 
-Для переноса расчёта достаточно файла `bin/aero.exe`. Код Kokkos, среда выполнения CUDA и OpenMP включены в EXE. На машине для расчёта нужен драйвер NVIDIA. В `main.txt` параметр `backend = cuda` выбирает GPU, а `backend = cpu` запускает тот же файл на процессоре. Если Clang установлен отдельно, его путь для сборки задаёт `KOKKOS_GPU_CXX`.
-
-Один и тот же EXE запускается напрямую и через `mpiexec`. Сборка по умолчанию включает MPI. На Windows нужен установленный MS-MPI, на Linux — компилятор MPI и его среда выполнения.
+CMake автоматически ищет MPI. Чтобы потребовать его наличие, задайте `AERO_MPI ON`. В Windows для MS-MPI нужны SDK и среда выполнения, в Linux установите Open MPI или Intel MPI. Один и тот же решатель можно запускать напрямую и через `mpiexec`.
 
 `aero --help` выводит краткую справку. Пустой запуск или пропущенный аргумент также выводит справку и возвращает код ошибки. Для обычного расчёта в текущем каталоге со значениями из файлов запустите `aero --input=. --output=.`.
 
@@ -190,31 +197,29 @@ BiCGSTAB принимает `preconditioner = BJ` или `CSGS`. CSGS испол
 
 ## Как проверить изменение
 
-`make -j32 test` собирает и запускает модульные проверки. Для сборки и проверки MPI укажите `WITH_MPI=1`. Число после `-j` задаёт число одновременно выполняемых заданий сборки. Число вычислительных потоков задают `omp_threads` в постановке или `OMP_NUM_THREADS`.
+Соберите проект командой `cmake --workflow --preset machine`. Затем выполните `ctest --preset machine` для всего набора или `ctest --preset machine -L unit` для модульных тестов. Параметр `-j4` у CTest разрешает четыре параллельных задания. Число потоков внутри расчёта задают `omp_threads` и `OMP_NUM_THREADS`.
 
-Решение Visual Studio [aero.sln](msvs/aero.sln) собирает проекты тем же GNU Make. По умолчанию все проекты используют CUDA, OpenMP и MPI со статической линковкой CUDA Runtime. Для CPU передайте MSBuild параметр `/p:KokkosBackend=cpu`. Если MSYS2 установлен вне C:\msys64, задайте его корневой каталог в переменной среды MSYS2_ROOT.
+В Visual Studio Code откройте [aero.code-workspace](aero.code-workspace) и установите рекомендованное расширение [CMake Tools](https://marketplace.visualstudio.com/items?itemName=ms-vscode.cmake-tools). В палитре команд выберите **CMake: Select Configure Preset** → `machine` для локальных настроек или именованный пресет CPU, CUDA или HIP. При выборе пресетов сборки и тестирования используйте то же имя.
 
-В Visual Studio Code откройте [aero.code-workspace](aero.code-workspace). Нажмите
-`Ctrl+Shift+B` и выберите `cpu` или `cuda`. Задача собирает программы Release с MPI
-и OpenMP в `bin`, включая `aero`, `fwh`, `fwh_combine` и `visfield`.
-Команда **Tasks → Run Test Task** запускает `make test` с выбранным исполнителем.
-На Windows используется тот же `msvs/make.ps1`, что и в MSBuild. На Linux вызывается GNU Make.
+* **Ctrl+Shift+B** запускает задачу «Aero — сборка программ» и собирает цель `programs`. [Путь к программам](cmake/README.md#сборка-и-результаты) зависит от пресета.
+* **CMake: Build Target** позволяет собрать отдельную цель, например `aero` или `mesh_converter`.
+* **Tasks: Run Test Task** запускает задачу «Aero — тесты». Она собирает `all` и запускает CTest. В [набор CTest](cmake/README.md#проверки-ctest) входят модульные и сквозные проверки, включая проверки MPI и GPU для соответствующих сборок. Оставьте `BUILD_TESTING` включённым.
 
 Для Release на Ubuntu с GCC 15 и Open MPI задайте компилятор также для MPI-обёртки.
 Следующие команды собирают программы, выполняют модульные и MPI-тесты и запускают
 численную матрицу QA на CPU.
 
 ```sh
-export CC=gcc-15 OMPI_CXX=g++-15
-make -j8 CXX=g++-15 BUILD_TYPE=Release KOKKOS_BACKEND=cpu WITH_MPI=1 programs
-make -j4 CXX=g++-15 BUILD_TYPE=Release KOKKOS_BACKEND=cpu WITH_MPI=1 test
-python3 qa/run.py --backend cpu
+export CC=gcc-15 CXX=g++-15 OMPI_CXX=g++-15
+cmake --preset linux-cpu-release -DAERO_MPI=OPENMPI
+cmake --build --preset linux-cpu-release
+ctest --preset linux-cpu-release
+AERO_BIN=build/cmake/linux-cpu-release/bin python3 qa/run.py --backend cpu
 ```
 
-Для CUDA задайте `KOKKOS_BACKEND=cuda` и `CUDA_ARCH` своей карты. Для QA на
-двух устройствах передайте Make `MPI_BDF1_DEVICES=0,1`, а `qa/run.py` — `--backend cuda`.
+Для QA на двух GPU выберите CUDA-пресет и задайте `aero_default(AERO_TEST_GPU_DEVICES "0,1")` в файле машины. Для запуска `qa/run.py` укажите каталог сборки в `AERO_BIN` и передайте `--backend cuda`.
 
-`make -j32 programs` собирает программы. После этого `python qa/run.py --case sod_1d` сравнивает расчёт с точным решением задачи Сода. Команда `python qa/run.py` проходит всю матрицу. Варианты CUDA и MPI, расположение результатов и допуски описаны в [руководстве по QA](qa/README.md).
+`cmake --workflow --preset machine` собирает программы и тесты. После этого `python qa/run.py --case sod_1d` сравнивает расчёт с точным решением задачи Сода. Команда `python qa/run.py` проходит всю матрицу. Варианты CUDA и MPI, расположение результатов и допуски описаны в [руководстве по QA](qa/README.md).
 
 ## Начальный расчёт с первым порядком
 
@@ -228,7 +233,9 @@ python3 qa/run.py --backend cpu
 
 В режимах `cfl`, `low` и `on` начальное число Куранта задаёт `cfl_init` в `cfl.txt`. При неположительной плотности или давлении солвер восстанавливает принятый слой, делит CFL на `cfl_coeff` и повторяет тот же шаг. Значение ниже `cfl_min` завершает расчёт с ошибкой. После каждых `cfl_num_steps` последовательных успешных шагов CFL умножается на `cfl_coeff` до `cfl_max`. Требуются `0 < cfl_min <= cfl_init <= cfl_max`, `cfl_coeff > 1` и целое `cfl_num_steps >= 1`.
 
-В режиме `low` или `on` со стороны отказавшего узлового контрольного объёма берётся значение первого порядка. Соседняя сторона ребра сохраняет свою реконструкцию. В режиме `low` все метки сбрасываются при подъёме CFL до 99 % максимума, в режиме `on` метки сохраняются и при продолжении из контрольной точки. В режиме `cfl` меняется только число Куранта и зависящий от него коэффициент MP.
+В режимах `low` и `on` отказ узла переводит **обе стороны каждого инцидентного ребра** на первый порядок. При повторе шага поток использует значения двух концов ребра. Соседний узел не получает метку автоматически, поэтому его остальные рёбра сохраняют выбранную реконструкцию. Для газа и конвекции SA на CPU и GPU действует одно правило.
+
+В режиме `low` при подъёме CFL до 99 % от `cfl_max` снимаются временные метки. В режиме `on` они сохраняются до команды `reset_fail`. При `--recover` солвер восстанавливает действующие метки по номерам узлов. После сброса внутренние рёбра, касающиеся узлов `bc_type free`, продолжают использовать первый порядок по исходному шаблону. В режиме `cfl` меняется только число Куранта и зависящий от него коэффициент MP.
 
 В Report процесс 0 выводит `failed since last report` (различные отказавшие узлы с предыдущего отчёта) и `first-order now` (число узлов с принудительным первым порядком на отчётном шаге, либо все узлы для схемы `first_order`). При откате строка RETRY сразу показывает номер шага, прежний и новый CFL и число отказавших узлов этой попытки. Копии узлов в соседних MPI-процессах не увеличивают счётчики.
 

@@ -1,6 +1,9 @@
 #pragma once
 #include "../parallel/device_affine_aes.h"
 #include "transport.h"
+#ifdef AERO_HAS_TURBULENCE
+#include "../turbulence/diffusion_geometry.h"
+#endif
 
 namespace aero {
 namespace viscosity {
@@ -26,7 +29,7 @@ struct MatrixAssembly {
             v.assemble_column(k/width,static_cast<unsigned>(k%width));
         });
     }
-    // Использует компактные плитки, когда такое представление есть у сетки.
+    // Собирает столбцы поэлементно для гексаэдров и координатной схемы.
     bool assemble_compact(const viscosity::Jacobian& v) const {
         const auto& aes = v.aes;
         if (!aes.affine && !aes.tetra.cells) return false;
@@ -39,12 +42,12 @@ struct MatrixAssembly {
                 const auto pairs=coordinate_aes::jacobian_pair_storage(aes,tile);
                 if (pairs.pairs) {
                     // В этой же группе площадки тетраэдров идут на напряжения и на производные.
-                    coordinate_aes::apply(exec,aes,aes.gradient_cache,tile.first_cell,tile.cells,tile.first_vertex,
+                    coordinate_aes::apply(exec,aes,v.gradients,tile.first_cell,tile.cells,tile.first_vertex,
                                           coordinate_aes::JacobianPairs{pairs,v.column_graph()});
                 } else {
                     // При иной геометрии или недостатке свободных строк add_column
                     // по-прежнему получает коэффициенты из представления самой сетки.
-                    affine_aes::gradients(exec,aes,aes.gradient_cache,tile.first_cell,tile.cells,tile.first_vertex);
+                    affine_aes::gradients(exec,aes,v.gradients,tile.first_cell,tile.cells,tile.first_vertex);
                 }
                 for_indices(exec,"Aero: viscous Jacobian column slices",tile.slices*width,KOKKOS_LAMBDA(Index k) {
                     const auto slice=aes.gradient_slices[tile.first_slice+k/width];
@@ -60,6 +63,20 @@ struct MatrixAssembly {
 };
 
 #ifdef AERO_HAS_TURBULENCE
+// Снимок живёт ровно один обход элементов. Его обновляем и при повторной
+// сборке на том же газе, так как предыдущая сборка уже записала невязку.
+template<class Space>
+void material_in_rows(const Space& exec,const viscosity::Operator& g) {
+    for_indices(exec,"Aero: stage material in AES rows",g.node_count,KOKKOS_LAMBDA(Index n){
+        g.rows[n].store_material(g.dim,g.gas[n],g.sa.nodal_material[n].eddy_mu);
+    });
+    // Запуски упорядочены в одном потоке. Сборка строк начнётся только после
+    // чтения всех вершин последнего элемента, включая вершины соседних строк.
+    for_indices(exec,"Aero: material from AES rows",g.cell_count,KOKKOS_LAMBDA(Index e){
+        g.average_material<true>(e);
+    });
+}
+
 // Для всех элементов группы число вершин хранится в описании оператора.
 template<bool with_sa,class Space>
 void cell_material(const Space& exec, const viscosity::Operator& g) {
@@ -98,6 +115,37 @@ void viscous_rows(const Space& exec, const viscosity::Operator& g) {
     });
 }
 
+#ifdef AERO_HAS_TURBULENCE
+// После чтения градиентов газом в том же потоке исполнения записываем
+// диффузионные вклады SA. Сборка по узлам завершается до новой плитки AES.
+template<class Space>
+void stage_sa_diffusion(const Space& exec,const Operator& g,const GradientTile& tile) {
+    const turbulence::DiffusionTile work{g.gradient_cache,tile.first_cell};
+    const double scale=turbulence::diffusion_scale(g.law.gamma,g.law.prandtl);
+    for_indices(exec,"Aero: SA vertex diffusion",tile.cells*8,KOKKOS_LAMBDA(Index k) {
+        work.prepare(g,k,scale);
+    });
+    for_indices(exec,"Aero: SA tile rows",tile.slices,KOKKOS_LAMBDA(Index k) {
+        work.accumulate(g,g.gradient_slices[tile.first_slice+k]);
+    });
+}
+#endif
+
+// Одним и тем же обходом продолжаем вязкие суммы для всех форм элементов.
+template<class Space>
+void assemble_tiles(const Space& exec,const Operator& g) {
+    affine_aes::for_gradient_tiles(exec,g,[&](viscosity::GradientTile tile) {
+        for_indices(exec,"Aero: accumulate AES tile",tile.slices,KOKKOS_LAMBDA(Index k) {
+            // Локальное представление ссылается на прежние массивы. Частичную
+            // сумму продолжаем с той же границы, включая последнюю неполную плитку.
+            g.assemble_slice(g.gradient_slices[tile.first_slice+k],tile.first_vertex);
+        });
+#ifdef AERO_HAS_TURBULENCE
+        if (g.stages_sa_diffusion()) stage_sa_diffusion(exec,g,tile);
+#endif
+    });
+}
+
 // Выполняет фазы AES на имеющихся массивах. Подготовку газа можно пропустить после явной стадии.
 template<class Space>
 void evaluate(const Space& exec,const Operator& g,const double* state,const EulerState* cached,
@@ -122,7 +170,9 @@ void evaluate(const Space& exec,const Operator& g,const double* state,const Eule
 #endif
     }, [&] {
 #ifdef AERO_HAS_TURBULENCE
-        if (g.material_nodes) {
+        if (g.material_in_rows && work.rows) {
+            material_in_rows(exec,g);
+        } else if (g.material_nodes) {
             if (g.sa.active) cell_material<true>(exec,g);
             else cell_material<false>(exec,g);
         }
@@ -132,16 +182,10 @@ void evaluate(const Space& exec,const Operator& g,const double* state,const Eule
     }, [&](bool reuse_gradients) {
         using Mode=viscosity::Operator::Gradients;
         if (g.gradient_tile_count) {
-            affine_aes::for_gradient_tiles(exec,g,[&](viscosity::GradientTile tile) {
-                for_indices(exec,"Aero: accumulate AES tile",tile.slices,KOKKOS_LAMBDA(Index k) {
-                    g.assemble_slice(g.gradient_slices[tile.first_slice+k],tile.first_vertex);
-                });
-            });
+            assemble_tiles(exec,g);
         } else if (g.element_order) {
-            if (!reuse_gradients) {
-                if (g.affine || g.tetra.cells) affine_aes::gradients(exec,g,g.gradient_cache,0,g.cell_count,0);
-                else for_indices(exec,"Aero: AES gradients by element",g.vertex_count,KOKKOS_LAMBDA(Index k) { g.prepare_hex_gradient(k); });
-            }
+            if (!reuse_gradients)
+                affine_aes::gradients(exec,g,g.gradient_cache,0,g.cell_count,0);
             if (g.tetra.cells && !g.tetra.all_hex)
                 viscous_rows<Mode::MixedElement>(exec,g);
             else

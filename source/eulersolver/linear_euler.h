@@ -67,20 +67,22 @@ struct LinearFace {
             q[j+1] += normal[j]*(gas.sound/gas.rho)*(plus-minus);
         q[dim+1] += gas.sound*gas.sound*(minus+plus);
     }
-    // Центральная часть берётся из двух физических потоков. Для Роу транспортная
-    // скорость общая у энтропийной и касательных компонент, поправки нужны только у акустических.
+    // В диссипации Роу сначала учитываем общую скорость энтропийной и сдвиговых волн,
+    // затем заменяем её в двух акустических компонентах.
     AERO_HOST_DEVICE bool numerical(bool roe, double upwind, const double* left, const double* right,
                                     const double* fl, const double* fr, EulerFluxResult& out,double entropy_fix=0.) const {
         double jump[5], dissipation[5];
+        const double width = entropy_fix * gas.sound;
+        const double base = roe ? euler_detail::harten_modulus(transport, width) : speed();
         for (unsigned k=0; k<dim+2; ++k) {
             jump[k] = right[k]-left[k];
-            dissipation[k] = (roe ? ::fabs(transport) : speed())*jump[k];
+            dissipation[k] = base*jump[k];
         }
         if (roe) {
             double minus, plus;
             acoustic(jump, minus, plus);
-            add_acoustic((euler_detail::acoustic_modulus(transport-gas.sound,entropy_fix*gas.sound)-::fabs(transport))*minus,
-                         (euler_detail::acoustic_modulus(transport+gas.sound,entropy_fix*gas.sound)-::fabs(transport))*plus, dissipation);
+            add_acoustic((euler_detail::harten_modulus(transport-gas.sound, width)-base)*minus,
+                         (euler_detail::harten_modulus(transport+gas.sound, width)-base)*plus, dissipation);
         }
         out.components = dim+2;
         out.max_wave_speed = speed();

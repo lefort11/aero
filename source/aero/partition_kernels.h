@@ -120,7 +120,9 @@ KOKKOS_FORCEINLINE_FUNCTION bool update_node(const Grid& g, Index k, explicit_de
     if (!residual_detail::assemble_node_residual<dimension>(geometry, node, g.flux, residual))
         return false;
 
-    for (unsigned c = 0; c < width; ++c) {
+    // Обновляем только активную часть локальной строки. Та же граница цикла,
+    // что и при сборке, сохраняет компоненты невязки в регистрах до их чтения.
+    for (unsigned c=0;c<5;++c) if (c<width) {
         // В поле есть и узлы соседей. В компактном снимке позиция k считается только среди собственных узлов.
         double& current = g.state[node * width + c];
         const Index saved_entry = k * width + c;

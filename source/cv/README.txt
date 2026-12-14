@@ -67,12 +67,21 @@ boundary_flux из source/bc уже возвращает интегральны�
 При неподходящей геометрии он выбрасывает MeshError. Полигональные 2D-сетки
 предназначены для плоской области.
 
-  make cv
-  make cv-test
-  make cv-debug-test
-  make cv-cuda-test
+Из корня проекта выполните
+  cmake --preset machine
+  cmake --build --preset machine --target cv-test
 
-Проекты MSVS: aero_cv и cv_tests. CPU-тесты проверяют неравномерную линию,
+В Debug доступны дополнительные проверки стандартной библиотеки. Например, в Linux
+  cmake --preset linux-cpu-debug
+  cmake --build --preset linux-cpu-debug --target cv-debug-test
+В Windows используйте пресет windows-cpu-debug.
+
+Для обязательной проверки на NVIDIA выполните
+  cmake --preset windows-cuda-release
+  cmake --build --preset windows-cuda-release --target cv-cuda-test
+В Linux используйте linux-cuda-release. Для AMD выберите linux-hip-release и цель cv-hip-test.
+
+CPU-тесты проверяют неравномерную линию,
 косые и вогнутые полигоны, тетраэдры, призмы, гексы и невязку постоянного
 состояния. CUDA-тест читает подготовленные массивы непосредственно в ядре.
 

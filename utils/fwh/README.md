@@ -168,11 +168,13 @@ s² = β² |**r**|² + (**M**·**r**)² и T = (s − **M**·**r**)/(β² c₀)
 ## Сборка и запуск
 
 ```sh
-make KOKKOS_BACKEND=cpu WITH_MPI=1 fwh
-make KOKKOS_BACKEND=cuda WITH_MPI=1 fwh
-bin/fwh fwh.txt
-mpiexec -n 2 bin/fwh fwh.txt
+cmake --preset machine -DAERO_MPI=ON
+cmake --build --preset machine --target fwh
+build/cmake/machine/bin/fwh fwh.txt
+mpiexec -n 2 build/cmake/machine/bin/fwh fwh.txt
 ```
+
+Для CUDA при конфигурации добавьте `-DAERO_BACKEND=CUDA`.
 
 В CUDA-сборке `backend = cpu|cuda` выбирается во время запуска. `omp_ntr` задаёт
 число потоков OpenMP на процесс для чтения, распаковки, подготовки источников

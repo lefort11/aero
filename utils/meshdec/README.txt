@@ -15,8 +15,9 @@ MPI доступны first_order, ebr3, ebr5, weno3 и weno5 по простра
 Подготовка на домашнем ПК
 -------------------------
 
-  make meshdec
-  ./bin/meshdec examples/tecplot/demo_3d.mesh grid.mdec --target-ranks=32
+  cmake --preset machine
+  cmake --build --preset machine --target meshdec
+  ./build/cmake/machine/bin/meshdec examples/tecplot/demo_3d.mesh grid.mdec --target-ranks=32
 
 Утилита запускается одним процессом. В примере 32 — ожидаемое число
 MPI-процессов будущего решателя на кластере. Параметр необязателен.
@@ -52,16 +53,14 @@ MPI-процессов будущего решателя на кластере. 
 Запуск на нескольких процессах
 ------------------------------
 
-  make meshdec WITH_MPI=1
-  mpiexec -n 4 ./bin/meshdec grid.mesh grid.mdec --target-ranks=32 --temp-dir=/shared/scratch
+  cmake --preset machine -DAERO_MPI=ON
+  cmake --build --preset machine --target meshdec
+  mpiexec -n 4 ./build/cmake/machine/bin/meshdec grid.mesh grid.mdec --target-ranks=32 --temp-dir=/shared/scratch
 
 Здесь четыре процесса выполняют предобработку. Их число берётся из
 MPI_COMM_WORLD. В Linux можно так же запускать через mpirun -np 4.
-Для сборки используется MPI_CXX=mpicxx. В Windows нужны Microsoft MPI
-SDK и runtime, а также переменные MSMPI_INC и MSMPI_LIB64. Обычная сборка
-работает без MPI и CUDA. В решении msvs/aero.sln имеются проекты meshdec
-и meshdec_tests для Debug и Release, платформа x64. Для MPI-сборки MSBuild
-передайте /p:WithMPI=true. В корневом Makefile meshdec входит в programs.
+CMake автоматически ищет MPI. В Windows для MS-MPI нужны SDK и среда выполнения.
+Для сборки без MPI задайте AERO_MPI OFF. Цель programs включает meshdec.
 
 Параметры ввода и вывода
 ------------------------
@@ -217,8 +216,10 @@ i — исходный номер вершины. Непустые строки 
 Проверки
 --------
 
-  make meshdec-test
-  make meshdec-debug-test
+  cmake --build --preset machine --target meshdec-test
+  cmake --preset linux-cpu-debug
+  cmake --build --preset linux-cpu-debug --target meshdec-debug-test
+В Windows для отладки используйте windows-cpu-debug.
 
 Тесты сравнивают координаты, ориентации, граничные метки, прямые и обратные
 ссылки с исходными сетками в 1D, 2D и 3D. Проверяются внешнее слияние с

@@ -2,16 +2,16 @@ visfield — экспорт в бинарные Tecplot 360 и VTK Legacy
 ===================================================
 
 Из корня проекта:
-  bin/visfield.exe grid.mesh grid.plt
-  bin/visfield.exe grid.mesh result_000100.fields
-  bin/visfield.exe grid.mesh result_000100.fields result_000100.plt
-  bin/visfield.exe grid.mesh result_000100.fields --transient
-  bin/visfield.exe grid.mesh result_000100.fields result_000100.plt --threads 4
-  bin/visfield.exe grid.mesh grid.vtk
-  bin/visfield.exe grid.mesh result_000100.fields result_000100.vtk
-  bin/visfield.exe slice.submesh slice.fields slice.vtk
-  bin/visfield.exe panel.mesh history.fields frame.vtk --frame 12
-  bin/visfield.exe --help
+  build/cmake/machine/bin/visfield.exe grid.mesh grid.plt
+  build/cmake/machine/bin/visfield.exe grid.mesh result_000100.fields
+  build/cmake/machine/bin/visfield.exe grid.mesh result_000100.fields result_000100.plt
+  build/cmake/machine/bin/visfield.exe grid.mesh result_000100.fields --transient
+  build/cmake/machine/bin/visfield.exe grid.mesh result_000100.fields result_000100.plt --threads 4
+  build/cmake/machine/bin/visfield.exe grid.mesh grid.vtk
+  build/cmake/machine/bin/visfield.exe grid.mesh result_000100.fields result_000100.vtk
+  build/cmake/machine/bin/visfield.exe slice.submesh slice.fields slice.vtk
+  build/cmake/machine/bin/visfield.exe panel.mesh history.fields frame.vtk --frame 12
+  build/cmake/machine/bin/visfield.exe --help
 
 Аргументы командной строки:
   MESH        внутренняя сетка AEROMESH v2/v3 или файл среза .submesh
@@ -119,24 +119,17 @@ OpenMP
 SHA-256 и LZMA остаются последовательными. Для малых массивов работает один поток.
 Порядок данных не зависит от числа потоков. GPU для экспорта не требуется.
 
-Сборка GNU Make (из корня, C++11):
-  make visfield
-  make visfield-test
-  make visfield-debug-test
-  make visfield WITH_OPENMP=0
-  make visfield-test WITH_OPENMP=0
+Сборка из корня проекта
+  cmake --preset machine
+  cmake --build --preset machine --target visfield visfield-test
+  cmake --build --preset machine --target generate-tecplot-examples
 
-Без OpenMP --threads 1 разрешен, больше 1 вызывает понятную ошибку.
-Цели make all/test/debug-test включают сборку и проверки утилиты.
-Из utils/visfield можно использовать локальный Makefile с целями all/test/debug-test.
+Для создания примеров укажите существующий каталог
+  ./build/cmake/machine/bin/generate_tecplot_examples КАТАЛОГ
 
-MSVS:
-  открыть msvs/aero.sln; проекты visfield и tecplot_tests.
-  OpenMP задается через msvs/openmp.props, по умолчанию включен.
-  /p:WithOpenMP=false отключает; /p:RunTecplotTests=false отключает запуск тестов.
-  Утилита и тесты публикуются в bin.
-  Сборка без OpenMP: подкаталог serial внутри соответствующей конфигурации.
-  Разные каталоги исключают использование устаревшего файла при смене варианта.
+Для проверки в Debug используйте пресет windows-cpu-debug или linux-cpu-debug
+и цель visfield-debug-test. OpenMP включён по умолчанию. Для последовательной
+сборки задайте AERO_OPENMP OFF в cmake/Machine.local.cmake.
 
 Тесты
 -----

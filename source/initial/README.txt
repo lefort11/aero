@@ -122,11 +122,14 @@ read_initial_file ищет относительный путь к снимку �
 Сборка и проверка
 -----------------
 
-  make initial
-  make initial-test
-  make initial-debug-test
+Из корня проекта выполните
+  cmake --preset machine
+  cmake --build --preset machine --target initial-test
 
-MSVS: aero_initial и initial_tests, решение msvs/aero.sln.
+В Debug доступны дополнительные проверки стандартной библиотеки. Например, в Linux
+  cmake --preset linux-cpu-debug
+  cmake --build --preset linux-cpu-debug --target initial-debug-test
+В Windows используйте пресет windows-cpu-debug.
 Тесты проверяют условные формулы и приоритет операций, начальные поля
 в 1D/2D/3D, периодический шов, все три кодировки снимка, порядок компонент
 и отказ при несовпадающей сетке или физически недопустимом состоянии.

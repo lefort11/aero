@@ -164,12 +164,19 @@ area — ориентированный суммарный вектор, origina
 Сборка и тесты
 --------------
 
-  make bc
-  make bc-test
-  make bc-debug-test
-  make bc-cuda-test
+Из корня проекта выполните
+  cmake --preset machine
+  cmake --build --preset machine --target bc-test
 
-Проект bc_tests в msvs/aero.sln вызывает GNU Make. Для GPU укажите /p:KokkosBackend=cuda. Команда make bc-cuda-test требует хотя бы одну доступную видеокарту.
+В Debug доступны дополнительные проверки стандартной библиотеки. Например, в Linux
+  cmake --preset linux-cpu-debug
+  cmake --build --preset linux-cpu-debug --target bc-debug-test
+В Windows используйте пресет windows-cpu-debug.
+
+Для обязательной проверки на NVIDIA выполните
+  cmake --preset windows-cuda-release
+  cmake --build --preset windows-cuda-release --target bc-cuda-test
+В Linux используйте linux-cuda-release. Для AMD выберите linux-hip-release и цель bc-hip-test.
 
 bc_tests.cpp и bc_gpu_tests.cpp проверяют физические потоки на CPU и GPU.
 periodic_tests.cpp сравнивает реконструкции и невязку переноса на периодической

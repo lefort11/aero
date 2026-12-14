@@ -1,0 +1,10 @@
+{
+  "version": 9,
+  "configurePresets": [
+    {
+      "name": "host",
+      "hidden": true,
+      "generator": "Ninja"
+    }
+  ]
+}

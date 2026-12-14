@@ -15,7 +15,8 @@ AERO_HOST_DEVICE inline FaceTerm make_face_term(const residual_detail::Surface &
     const auto neighbour = interior ? (face.begin == node ? face.end : face.begin) : node;
     FaceTerm term{side.encoded, neighbour, {}};
     const double weight = side.outward_flux(interior ? .5 : 1.);
-    for (unsigned axis = 0; axis < dim; ++axis)
+    // Неактивные компоненты площади остаются нулевыми.
+    for (unsigned axis=0;axis<3;++axis) if (axis<dim)
         term.area[axis] = weight * face.area[axis];
     return term;
 }

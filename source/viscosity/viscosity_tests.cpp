@@ -40,6 +40,88 @@ void near(double value, double expected, const char* reason) {
     aero_test::require(std::abs(value-expected) <= 2.e-12*(1.+std::abs(expected)),reason);
 }
 
+// Смена размерности переносит энергию в другую позицию строки. Проверяем
+// продолжение суммы по двум плиткам, включая неизменность неактивных компонент.
+void check_row_components() {
+    using namespace viscosity;
+    viscosity::Operator op{};
+    const MeshIndex entries[]={0,8};
+    Material material[2]{};
+    Gradient gradients[]={{{.25,-.5,.75},.125},{{-.5,.75,1.},.25}};
+    op.incidence=entries;
+    op.material=material;
+    op.collect_cfl=false;
+    for (unsigned e=0;e<2;++e) {
+        material[e].mu=.125*(e+1);
+        for (unsigned m=0;m<3;++m) material[e].mu_velocity[m]=.25*(e+1)*(m+1);
+    }
+    for (unsigned dim : {1u,2u,3u}) {
+        op.dim=dim;
+        Row row{{9.,1.,2.,3.,4.},7.};
+        Row reference=row;
+        for (unsigned e=0;e<2;++e) {
+            material[e].add_flux(dim,gradients[e],reference.residual);
+            op.gradient_cache=gradients+e;
+            op.add_row_range<viscosity::Operator::Gradients::Element>(row,e,e+1,8*e);
+            aero_test::require(std::memcmp(reference.residual,row.residual,sizeof(row.residual))==0 &&
+                               row.cfl_rate==reference.cfl_rate,"partial AES momentum and energy");
+        }
+    }
+}
+
+#ifdef AERO_HAS_TURBULENCE
+// Проверяет на смешанном наборе элементов все выходы осреднения. Между
+// проходами меняем поле и затираем строки так же, как при новой стадии.
+void check_material_in_rows() {
+    using namespace viscosity;
+    Cell cells[6]{};
+    Gas gas[8]{};
+    Row rows[8]{};
+    turbulence::View::Material properties[8]{};
+    Material means[6]{};
+    double working[8],molecular[6],scalar[6];
+    viscosity::Operator op{};
+    op.cells=cells;
+    op.gas=gas;
+    op.rows=rows;
+    op.material=means;
+    op.sa.active=true;
+    op.sa.w=working;
+    op.sa.pr_ratio=.73/.91;
+    op.sa.nodal_material=properties;
+    op.sa.diffusion.molecular_mean=molecular;
+    op.sa.diffusion.element_mean=scalar;
+    const unsigned counts[]={2,3,4,5,6,8};
+    for (unsigned e=0;e<6;++e) {
+        cells[e].count=counts[e];
+        cells[e].inverse_count=1./counts[e];
+        for (unsigned k=0;k<counts[e];++k) cells[e].node[k]=(5*k+e)%8;
+    }
+    for (unsigned dim : {1u,2u,3u}) {
+        op.dim=dim;
+        for (unsigned n=0;n<8;++n) {
+            gas[n].density=1.03+.086*n;
+            gas[n].mu=.013/(n+1);
+            working[n]=.00051*(dim+n);
+            properties[n].eddy_mu=.017/(dim+2*n);
+            for (unsigned m=0;m<dim;++m) gas[n].velocity[m]=std::sin(.177*(m+1)*(n+1));
+            rows[n]=Row{};
+            rows[n].store_material(dim,gas[n],properties[n].eddy_mu);
+        }
+        for (unsigned e=0;e<6;++e) {
+            op.average_material(e);
+            const auto reference=means[e];
+            const double mu=molecular[e], diffusion=scalar[e];
+            means[e]=Material{};
+            molecular[e]=scalar[e]=0.;
+            op.average_material<true>(e);
+            aero_test::require(std::memcmp(&reference,&means[e],sizeof(Material))==0 &&
+                               mu==molecular[e] && diffusion==scalar[e],"staged DDES material");
+        }
+    }
+}
+#endif
+
 // Создаёт локальное представление подобласти для проверки вязкого оператора.
 MeshPartition local_partition(Mesh mesh) {
     const auto nodes=mesh.view().node_count;
@@ -82,12 +164,12 @@ void check_jacobian(viscosity::Aes&,const Mesh&,const std::vector<double>&,int,b
 // Получаем те же указатели на постоянную геометрию, которые при обычной загрузке
 // указывают на GPU. Проверка только читает их и не запрашивает рабочей памяти.
 struct GeometryProbe {
-    std::vector<std::shared_ptr<void>> geometry; // Owns packed records until comparisons finish.
-    // Копирует исходные тестовые данные с CPU на GPU.
+    std::vector<std::shared_ptr<void>> geometry; // Удерживает упакованные записи до конца сверки.
+    // Предоставляет тесту исходный массив без копирования.
     template<class T> T* upload(const std::vector<T>& values) { return const_cast<T*>(values.data()); }
-    // Выделяет рабочий массив GPU для проверки численного ядра.
+    // Имитирует размещение геометрии, пропуская ненужные тесту рабочие поля.
     template<class T> T* allocate(std::size_t n,const T* source = nullptr) {
-        if (!n || !source) return nullptr; // No working fields are needed for geometry inspection.
+        if (!n || !source) return nullptr;
         T* copy=new T[n];
         geometry.emplace_back(copy,[](void* p) { delete[] static_cast<T*>(p); });
         std::copy_n(source,n,copy);
@@ -106,7 +188,7 @@ void check_coordinate_pairs(const viscosity::Aes& aes,MeshIndex nodes,bool share
         const auto& cell=cpu.cells[e];
         for (unsigned i=0;i<cell.count;++i) for (unsigned j=i+1;j<cell.count;++j) {
             const auto stress=direct.get(geometry,e,i,j);
-            const auto& table=cpu.stencil.metric(cell,i,j);
+            const auto& table=cpu.pair_metric(cell,i,j);
             for (unsigned m=0;m<3;++m) for (unsigned n=0;n<3;++n)
                 near(stress(m,n),table.stress(m,n),"mixed AES pair stress from coordinates");
         }
@@ -169,8 +251,8 @@ void check_parallel_metrics(const Processes& world) {
             aero_test::require(dst.node[i]==shift+src.node[i] && dst.diffusion[i]==src.diffusion[i],
                                "parallel AES node and diffusion");
             for (unsigned j=i+1;j<dst.count;++j) {
-                const auto& a = one.stencil.metric(src,i,j);
-                const auto& b = many.stencil.metric(dst,i,j);
+                const auto& a = one.pair_metric(src,i,j);
+                const auto& b = many.pair_metric(dst,i,j);
                 aero_test::require(!std::memcmp(&a,&b,sizeof(a)),"parallel AES pair");
             }
         }
@@ -330,15 +412,22 @@ void check_affine_hex(double thickness) {
     const double gas_gamma=1.4,prandtl=.73;
     Cell cell{}; cell.count=8;
     MeanGradient mean{};
-    std::vector<PairMetric> pairs;
-    GradientBuilder builder;
-    builder.prepare(e,3,gas_gamma,prandtl,cell,pairs,&mean);
+    std::array<PairMetric,28> pairs{};
+    GradientBuilder::build_metrics(e,3,gas_gamma,prandtl,pairs.data(),cell.diffusion,&mean);
     const auto reduced=make_affine_hex(e,cell,mean,pairs.data());
+    // Та же форма в смешанном разделе хранится без выравнивания до размера AffineHex.
+    std::vector<double> packed(AffineView::words(3,8));
+    pack_affine(reduced,3,8,packed.data());
+    const AffineView mixed{packed.data(),3,8};
     for(unsigned i=0;i<8;++i) for(unsigned j=0;j<8;++j) if(i!=j) {
         const auto& full=pairs[cell.pair_index(i,j)];
         const auto compact=reduced.metric(i,j,full.heat);
-        for(unsigned m=0;m<3;++m) for(unsigned d=0;d<3;++d)
-            near(compact.stress(m, d),i<j ? full.stress(m, d) : full.stress(d, m),"affine AES pair");
+        const auto variable=affine_pair(mixed,3,8,i,j,full.heat);
+        for(unsigned m=0;m<3;++m) for(unsigned d=0;d<3;++d) {
+            const auto expected=i<j ? full.stress(m,d) : full.stress(d,m);
+            near(compact.stress(m,d),expected,"affine AES pair");
+            near(variable.stress(m,d),expected,"packed AES pair");
+        }
     }
 }
 
@@ -355,7 +444,29 @@ MeshPartition deformed_hex_copies(const MeshPartition& hex) {
     return local_partition(Mesh(std::move(data)));
 }
 
-// Сверяет загруженные коэффициенты с полной таблицей CPU на одной ячейке и на нескольких блоках.
+// Неполная последняя группа должна вернуть те же потоки и CFL, что и обход
+// с одним буфером для всех вершин. Поле меняется между соседними ячейками.
+void check_host_tiles(viscosity::Aes& tiled,viscosity::Aes& single,MeshIndex nodes) {
+    tiled.allocate_host(nodes);
+    const auto& op=tiled.view();
+    aero_test::require(op.gradient_tile_count>1 && op.gradient_slices.narrow && op.incidence.narrow,
+                       "packed CPU gradient slices");
+    std::vector<double> field(nodes*5);
+    for (MeshIndex n=0;n<nodes;++n) {
+        field[5*n]=1.;
+        for (unsigned m=1;m<=3;++m) field[5*n+m]=.12*std::sin(double(n+1)*m);
+        field[5*n+4]=3.;
+    }
+    tiled.evaluate(field.data());
+    single.evaluate(field.data());
+    for (MeshIndex n=0;n<nodes;++n) {
+        const auto& row=single.view().rows[n];
+        for (unsigned m=0;m<5;++m) near(op.rows[n].residual[m],row.residual[m],"CPU gradient slice");
+        near(op.rows[n].cfl_rate,row.cfl_rate,"CPU slice diffusion rate");
+    }
+}
+
+// Сверяет загрузку компактных форм на одной ячейке и на нескольких блоках с повторами.
 void check_device_metric_storage(const Processes& world,const MeshPartition& part) {
     const auto nodes=part.nodes.size();
     ViscositySettings settings;
@@ -371,44 +482,37 @@ void check_device_metric_storage(const Processes& world,const MeshPartition& par
     if (cpu.cell_count>5)
         aero_test::require(cpu.cells[5].first_pair==cpu.cells[0].first_pair &&
                            cpu.cells[5].first_pair<cpu.cells[4].first_pair,"reused AES pair range");
-    const auto check=[&](bool compact,bool keep_host) {
+    // С подготовленными рабочими полями CPU и без них адреса форм должны совпадать.
+    for (bool keep_host : {false,true}) {
         viscosity::Aes aes;
         aes.prepare_device_geometry();
         prepare(aes);
-        if (keep_host) aes.allocate_host(nodes);
-        if (compact) aero_test::require(aes.use_affine_geometry(),"compact AES on deformed hexahedra");
+        if (keep_host) {
+            aes.allocate_host(nodes);
+            if (cpu.cell_count>1) check_host_tiles(reference,aes,nodes);
+        }
+        aero_test::require(aes.use_affine_geometry(),"compact AES on hexahedra");
         aes.finish_device_geometry();
         const auto& host=aes.view();
-        aero_test::require((host.stencil.pairs!=nullptr)==(!compact || keep_host),"host AES metric storage");
         GeometryProbe probe;
         const auto uploaded=aes.upload(probe,nodes);
-        aero_test::require(uploaded.cell_count==cpu.cell_count && (uploaded.affine!=nullptr)==compact,"uploaded AES layout");
+        aero_test::require(uploaded.cell_count==cpu.cell_count && uploaded.affine &&
+                           uploaded.stencil.pair_heat && !uploaded.stencil.coefficients,"compact-only AES upload");
         for (MeshIndex c=0;c<cpu.cell_count;++c) {
             const auto src=cpu.cells[c], dst=uploaded.cells[c];
+            aero_test::require(src.first_pair==dst.first_pair,"shared AES geometry index");
             for (unsigned i=0;i<8;++i) {
                 aero_test::require(dst.node[i]==src.node[i],"uploaded AES vertex");
                 for (unsigned j=i+1;j<8;++j) {
-                    const auto& expected=cpu.stencil.metric(src,i,j);
-                    if (host.stencil.pairs)
-                        aero_test::require(!std::memcmp(&host.stencil.metric(host.cells[c],i,j),&expected,sizeof(expected)),
-                                           "retained host AES metric");
-                    const double heat=uploaded.stencil.heat(dst,i,j);
-                    aero_test::require(heat==expected.heat && host.stencil.heat(host.cells[c],i,j)==heat,"AES pair heat");
-                    if (compact) {
-                        const auto pair=uploaded.affine[c].metric(i,j,heat);
-                        for (unsigned m=0;m<3;++m) for (unsigned n=0;n<3;++n)
-                            near(pair.stress(m,n),expected.stress(m,n),"compact AES stress");
-                    } else {
-                        aero_test::require(!std::memcmp(&uploaded.stencil.metric(dst,i,j),&expected,sizeof(expected)),
-                                           "dense AES upload");
-                    }
+                    const auto expected=cpu.pair_metric(src,i,j);
+                    const auto retained=host.pair_metric(host.cells[c],i,j);
+                    const auto actual=uploaded.pair_metric(dst,i,j);
+                    aero_test::require(!std::memcmp(&retained,&expected,sizeof(expected)),"retained compact AES metric");
+                    aero_test::require(!std::memcmp(&actual,&expected,sizeof(expected)),"uploaded compact AES metric");
                 }
             }
         }
-    };
-    check(false,false);
-    check(true,false);
-    check(true,true);
+    }
 }
 
 // При x = X + s*Y на квадрате вклад противоположной вершины в лапласиан равен s
@@ -537,6 +641,19 @@ void check_jacobian(viscosity::Aes& aes, const Mesh& mesh, const std::vector<dou
         }
     }
 }
+// Проверяем на каждой топологии, что в постоянной памяти осталась только одна
+// форма и что вместе с тепловыми весами она занимает меньше исходных интегралов.
+void check_shape_storage(const viscosity::Operator& op) {
+    const auto n=op.cells[0].count;
+    const bool hex=op.dim==3 && n==8;
+    aero_test::require(op.stencil.pair_heat && bool(op.affine)==hex &&
+                       bool(op.stencil.coefficients)==!hex,"single compact AES representation");
+    const auto pairs=n*(n-1)/2;
+    const auto bytes=hex ? sizeof(viscosity::AffineHex)
+                         : (viscosity::AffineView::words(op.dim,n)+1)*sizeof(double);
+    aero_test::require(bytes+pairs*sizeof(double)<pairs*sizeof(viscosity::PairMetric),"compact AES size");
+}
+
 // Проверяет вязкие градиенты, невязку и производные для заданного элемента.
 void check_element(const Processes& world, const MeshPartition& part, double volume, bool sutherland = true) {
     const auto mesh = part.mesh.view();
@@ -552,6 +669,7 @@ void check_element(const Processes& world, const MeshPartition& part, double vol
     aes.prepare(part,nullptr,{},world,settings,gamma,mach,mesh.node_count,[](MeshIndex id,int) { return id; });
     aes.allocate_host(mesh.node_count);
     const auto view = aes.view();
+    check_shape_storage(view);
     std::vector<double> field(mesh.node_count*width);
     for (MeshIndex node = 0; node < mesh.node_count; ++node) {
         field[node*width] = 1.;
@@ -645,6 +763,10 @@ int main(int argc, char** argv) {
         near(normal.dynamic_viscosity(1.),.02,"normal law");
         check_affine_hex(1.);
         check_affine_hex(.001);
+        check_row_components();
+#ifdef AERO_HAS_TURBULENCE
+        check_material_in_rows();
+#endif
         check_parallel_metrics(world);
         check_mixed_coordinates(world,false);
         check_mixed_coordinates(world,false,true);

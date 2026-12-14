@@ -147,7 +147,7 @@ def check_history_cache(work, args, points):
         sections.append(f"[surface {mode}]\nmesh=s0.mesh\nnormals=mesh\n"
                         f"history={mode}0.fields\nhistory={mode}1.fields\n")
     config = work/"cache.txt"
-    config.write_text("[fwh]\nc0=1\ndt=.03\nblock_mib=1\nomp_ntr=3\n" +
+    config.write_text(f"[fwh]\nc0=1\ndt=.03\nblock_mib=1\nomp_ntr={1 if args.no_openmp else 3}\n" +
                       "".join(sections) + "[microphones]\nm=1.4 .75 .9\n")
     log = run([args.fwh, config])
     assert "cache " in log, log
@@ -187,7 +187,7 @@ def check_full_flux(work, args, points):
             out.write(struct.pack("<Q",COMMIT^step))
     mic=(1.4,.75,.9)
     config=work/"flux.txt"
-    config.write_text("[fwh]\nc0=1\ndt=.07\nomp_ntr=2\n[surface flux]\nmesh=s0.mesh\n"
+    config.write_text(f"[fwh]\nc0=1\ndt=.07\nomp_ntr={1 if args.no_openmp else 2}\n[surface flux]\nmesh=s0.mesh\n"
                       "history=flux.fields\nnormals=mesh\n[microphones]\nm=1.4 .75 .9\n")
     run([args.fwh,config])
     area=.44**2/len(points)
@@ -235,7 +235,7 @@ def check(work, args, wind, linear):
     mapping = f"AEROSLICE 1\n{'0'*64} {n} {n}\n"+"".join(f"{i} {i} 0\n" for i in range(n))
     (work/"s1.submesh").write_bytes(mapping.encode()+(work/"s1.mesh").read_bytes())
     common = ("[fwh]\nc0=1\n"+"mach="+str(math.sqrt(sum(u*u for u in wind)))+"\n"
-              +"direction="+" ".join(map(str,wind))+"\ndt=.025\nomp_ntr=2\n")
+              +"direction="+" ".join(map(str,wind))+f"\ndt=.025\nomp_ntr={1 if args.no_openmp else 2}\n")
     sections = "".join(f"[surface f{k}]\nmesh=s{k}.{'submesh' if k==1 else 'mesh'}\n"
                        f"history=history/s{k}.fields\ninside=.5 .5 .5\n" for k in range(6))
     sections += "[microphones]\n"+"".join(f"m{k}="+" ".join(map(str,x))+"\n" for k,x in enumerate(MICROPHONES))
@@ -289,6 +289,7 @@ if __name__=="__main__":
     parser.add_argument("--aero",type=Path,required=True)
     parser.add_argument("--fwh",type=Path,required=True)
     parser.add_argument("--gpu-fwh",type=Path)
+    parser.add_argument("--no-openmp",action="store_true")
     parser.add_argument("--mpi",action="store_true")
     parser.add_argument("--mpiexec",default="mpiexec")
     parser.add_argument("--devices",default="0,1")

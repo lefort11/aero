@@ -115,7 +115,7 @@ void run(const Processes& world,const std::string& path,const std::string& scrat
 #if defined(AERO_WITH_KOKKOS_GPU) && !defined(AERO_WITH_HIP)
         device=select_rank_gpu(world,s.devices);
 #else
-        throw FieldError("backend = cuda requires KOKKOS_BACKEND=cuda");
+        throw FieldError("backend = cuda requires a build configured with -DAERO_BACKEND=CUDA");
 #endif
     }
     if (!world.rank) print_settings(s,world.size,device);

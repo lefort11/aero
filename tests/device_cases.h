@@ -24,6 +24,7 @@ struct Case {
     unsigned mode, dimension;
     // Основные и вспомогательные состояния с двух сторон, направление и показатель адиабаты.
     double left[5], right[5], aux_left[5], aux_right[5], direction[3], gamma;
+    double entropy_fix; // Коэффициент Хартена для проверки якобиана Роу.
 };
 // Результат и статус GPU-потока с контрольными значениями вокруг буфера.
 struct Output {

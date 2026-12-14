@@ -134,8 +134,19 @@ EulerFluxResult test_characteristic_lf(const Values& wl, const Values& wr, const
                               n.data(), gamma, &result));
     return result;
 }
+// Вызывает то же ядро Роу с заданной поправкой, что и пространственный оператор.
+EulerFluxResult roe_with_fix(const Values& l, const Values& r, const Values& n, double gamma, double fix) {
+    const unsigned d = static_cast<unsigned>(n.size());
+    euler_detail::InterfaceGas gas;
+    double fl[5], fr[5], speed;
+    ok(euler_detail::interface_fluxes(d,l.data(),r.data(),n.data(),gamma,fl,fr,gas,speed));
+    const euler_detail::FaceStates face = {d,l.data(),r.data(),n.data(),gamma,1.};
+    EulerFluxResult result{};
+    ok(roe_detail::RoeFlux::combine(face,gas,fl,fr,speed,&result,fix));
+    return result;
+}
 // Вычисляет независимый эталон потока Роу для сравнения с ядром.
-EulerFluxResult reference_roe(const Values& ul, const Values& ur, const Values& n, double gamma) {
+EulerFluxResult reference_roe(const Values& ul, const Values& ur, const Values& n, double gamma, double entropy_fix = 0.) {
     const unsigned d = static_cast<unsigned>(n.size());
     EulerRoeBasis basis;
     ok(euler_roe_basis(d, ul.data(), ur.data(), n.data(), gamma, &basis));
@@ -145,10 +156,14 @@ EulerFluxResult reference_roe(const Values& ul, const Values& ur, const Values& 
     const Values amplitudes = characteristic(basis, jump), fl = physical(ul, n, gamma),
                  fr = physical(ur, n, gamma);
     EulerFluxResult result = lax_friedrichs_conservative(ul, ur, n, gamma);
+    const double delta = entropy_fix * basis.sound_speed;
     for (unsigned r = 0; r < d + 2; ++r) {
         double dissipation = 0;
-        for (unsigned c = 0; c < d + 2; ++c)
-            dissipation += basis.right[5 * r + c] * std::abs(basis.eigenvalues[c]) * amplitudes[c];
+        for (unsigned c = 0; c < d + 2; ++c) {
+            const double a = std::abs(basis.eigenvalues[c]);
+            const double speed = a < delta ? (a*a + delta*delta)/(2*delta) : a;
+            dissipation += basis.right[5 * r + c] * speed * amplitudes[c];
+        }
         result.flux[r] = 0.5 * (fl[r] + fr[r] - dissipation);
         result.max_wave_speed = (std::max)(result.max_wave_speed, std::abs(basis.eigenvalues[r]));
     }
@@ -270,14 +285,14 @@ int main(int argc, char** argv) {
                 for (unsigned j=0; j<d; ++j) u[j] += step*q[j+1];
                 return state(gas.rho+step*q[0],u,gas.p+step*q[d+1],gamma);
             };
-            for (bool roe : {false,true}) {
+            for (double fix : {0., .3}) for (bool roe : {false,true}) {
                 EulerFluxResult expected[2], actual{};
                 for (unsigned side=0; side<2; ++side) {
                     const double step = side ? h : -h;
                     const auto l = perturbed(left,step), r = perturbed(right,step);
-                    expected[side] = roe ? roe_conservative(l,r,n,gamma) : lax_friedrichs_conservative(l,r,n,gamma);
+                    expected[side] = roe ? roe_with_fix(l,r,n,gamma,fix) : lax_friedrichs_conservative(l,r,n,gamma);
                 }
-                require(face.numerical(roe,1.,left.data(),right.data(),fl.data(),fr.data(),actual),"linear flux");
+                require(face.numerical(roe,1.,left.data(),right.data(),fl.data(),fr.data(),actual,fix),"linear flux");
                 gas.to_conservative(d,actual.flux,gamma);
                 for (unsigned k=0; k<d+2; ++k)
                     near(actual.flux[k],(expected[1].flux[k]-expected[0].flux[k])/(2*h),3.e-6);
@@ -328,6 +343,14 @@ int main(int argc, char** argv) {
             for (unsigned k = 0; k < d + 2; ++k)
                 near(r.flux[k], k == 1 ? 1 : 0);
             require(std::abs(lf.flux[0]) > 0.1, "Contact fixture must distinguish LF from Roe");
+        }
+    });
+    add("Roe entropy fix uses one width for acoustic, contact and shear waves", [] {
+        const Values n = {1., 0., 0.};
+        // Сдвигаем среднюю скорость, чтобы в полосу сглаживания попадала каждая из трёх скоростей.
+        for (double u : {-1.2, 0., .08, 1.2}) {
+            const Values l = state(1., {u, .2, -.3}, 1.), r = state(1.25, {u, -.1, .2}, 1.2);
+            same(roe_with_fix(l,r,n,1.4,.2),reference_roe(l,r,n,1.4,.2));
         }
     });
     add("Roe resolves a stationary normal shock", [] {

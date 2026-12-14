@@ -46,7 +46,7 @@ def template_case(executable, work):
     print("OK template: two selected outputs, signed sums and equal surface weights")
 
 
-def threaded(executable, work):
+def threaded(executable, work, no_openmp):
     """Сверяет исходные и промежуточные сигналы через несколько пакетов и неполный хвост."""
     config = work / "threads.txt"
     table(work / "left.tsv", ["a", "b"], [(i, i, 2*i) for i in range(531)])
@@ -57,12 +57,14 @@ def threaded(executable, work):
     paths = [work / name for name in ("x.dat", "y.dat", "short.dat")]
     run([executable, config])
     reference = [p.read_bytes() for p in paths]
-    run([executable, "--threads", "4", config])
+    if no_openmp:
+        assert "requires an OpenMP build" in run([executable, "--threads", "4", config], success=False)
+    run([executable, "--threads", "1" if no_openmp else "4", config])
     assert [p.read_bytes() for p in paths] == reference
     assert read(paths[1])[1] == [(i, 2.5*i, 4*i) for i in range(531)]
     assert read(paths[2]) == read(work / "results/inner.dat")
     table(work / "right.tsv", ["b", "a"], [(i, i, i) for i in range(256)] + [(255, 0, 0)])
-    assert "increase strictly" in run([executable, config, "-j", "2"], success=False)
+    assert "increase strictly" in run([executable, config, "-j", "1" if no_openmp else "2"], success=False)
     for bad in ("0", "-1", "1.5", "999999999999999999"):
         assert "threads" in run([executable, "--threads", bad, config], success=False)
     assert [p.read_bytes() for p in paths] == reference
@@ -133,10 +135,12 @@ def errors(executable, work):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--combine", type=Path, required=True)
-    executable = parser.parse_args().combine.resolve()
+    parser.add_argument("--no-openmp", action="store_true")
+    args = parser.parse_args()
+    executable = args.combine.resolve()
     with mpi_workspace("fwh-combine-") as directory:
         work = Path(directory)
         template_case(executable, work)
-        threaded(executable, work)
+        threaded(executable, work, args.no_openmp)
         operations(executable, work)
         errors(executable, work)

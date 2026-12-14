@@ -42,16 +42,16 @@ struct RoeFlux {
         output.components = count;
         const unsigned plus = count - 1;
         const double normal_speed = average.normal_speed;
-        const double transport = euler_detail::absolute(normal_speed);
-        const double left_speed = euler_detail::acoustic_modulus(normal_speed - average.sound_speed,entropy_fix*average.sound_speed);
-        const double right_speed = euler_detail::acoustic_modulus(normal_speed + average.sound_speed,entropy_fix*average.sound_speed);
-        // u·n лежит между u·n−c и u·n+c. Для CFL достаточно сравнить модули этих двух
-        // звуковых скоростей с оценкой по левому и правому состояниям.
+        const double width = entropy_fix * average.sound_speed;
+        const double transport = euler_detail::harten_modulus(normal_speed, width);
+        const double left_speed = euler_detail::harten_modulus(normal_speed - average.sound_speed, width);
+        const double right_speed = euler_detail::harten_modulus(normal_speed + average.sound_speed, width);
+        // С общей шириной сглаживания наибольший модуль по-прежнему у одной из звуковых волн.
         output.max_wave_speed = left_speed > speed ? left_speed : speed;
         if (right_speed > output.max_wave_speed)
             output.max_wave_speed = right_speed;
 
-        // Энтропия и поперечный импульс переносятся с одинаковой скоростью |u·n|.
+        // Энтропия и поперечный импульс имеют общий коэффициент диссипации.
         // Берём эту скорость для всего скачка. Затем доводим вклад двух звуковых волн
         // до их собственных скоростей. Это та же сумма R·|Λ|·L·ΔU в любой размерности.
         const double left_correction = (left_speed - transport) * strength[0];

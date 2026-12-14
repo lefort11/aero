@@ -4,93 +4,53 @@
       "path": "."
     }
   ],
+  "extensions": {
+    "recommendations": [
+      "ms-vscode.cmake-tools"
+    ]
+  },
+  "settings": {
+    "cmake.useCMakePresets": "always",
+    "cmake.configureOnOpen": true
+  },
   "tasks": {
     "version": "2.0.0",
-    "inputs": [
-      {
-        "id": "backend",
-        "type": "pickString",
-        "description": "Исполнитель Kokkos",
-        "options": [
-          "cuda",
-          "cpu"
-        ],
-        "default": "cuda"
-      }
-    ],
     "tasks": [
       {
-        "label": "Aero — сборка Release",
-        "type": "process",
-        "command": "make",
-        "args": [
-          "-j8",
-          "programs",
-          "BUILD_TYPE=Release",
-          "WITH_MPI=1",
-          "KOKKOS_BACKEND=${input:backend}"
-        ],
-        "windows": {
-          "command": "powershell.exe",
-          "args": [
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            "${workspaceFolder}/msvs/make.ps1",
-            "-Goal",
-            "programs",
-            "-Config",
-            "Release",
-            "-Backend",
-            "${input:backend}"
-          ]
-        },
-        "options": {
-          "cwd": "${workspaceFolder}"
-        },
-        "group": {
-          "kind": "build",
-          "isDefault": true
-        },
-        "problemMatcher": [
-          "$gcc"
-        ]
+        "label": "Aero — конфигурация",
+        "type": "cmake",
+        "command": "configure",
+        "preset": "${command:cmake.activeConfigurePresetName}",
+        "problemMatcher": []
+      },
+      {
+        "label": "Aero — сборка программ",
+        "type": "cmake",
+        "command": "build",
+        "preset": "${command:cmake.activeBuildPresetName}",
+        "targets": ["programs"],
+        "dependsOn": "Aero — конфигурация",
+        "group": { "kind": "build", "isDefault": true },
+        "problemMatcher": ["$gcc"]
+      },
+      {
+        "label": "Aero — сборка для тестов",
+        "type": "cmake",
+        "command": "build",
+        "preset": "${command:cmake.activeBuildPresetName}",
+        "targets": ["all"],
+        "dependsOn": "Aero — конфигурация",
+        "hide": true,
+        "problemMatcher": ["$gcc"]
       },
       {
         "label": "Aero — тесты",
-        "type": "process",
-        "command": "make",
-        "args": [
-          "-j8",
-          "test",
-          "BUILD_TYPE=Release",
-          "WITH_MPI=1",
-          "KOKKOS_BACKEND=${input:backend}"
-        ],
-        "windows": {
-          "command": "powershell.exe",
-          "args": [
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            "${workspaceFolder}/msvs/make.ps1",
-            "-Goal",
-            "test",
-            "-Config",
-            "Release",
-            "-Backend",
-            "${input:backend}"
-          ]
-        },
-        "options": {
-          "cwd": "${workspaceFolder}"
-        },
-        "group": "test",
-        "problemMatcher": [
-          "$gcc"
-        ]
+        "type": "cmake",
+        "command": "test",
+        "preset": "${command:cmake.activeTestPresetName}",
+        "dependsOn": "Aero — сборка для тестов",
+        "group": { "kind": "test", "isDefault": true },
+        "problemMatcher": []
       }
     ]
   }

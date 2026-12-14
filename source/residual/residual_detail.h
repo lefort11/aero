@@ -945,15 +945,18 @@ AERO_HOST_DEVICE inline bool assemble_node_residual(const Geometry& g, Index nod
                                                     const EulerFluxResult* flux, double* row) {
     const unsigned width = g.components<dimension>();
     double sum[5] = {};
+    // Пять мест в локальном массиве соответствуют максимальной ширине строки.
+    // Явная проверка ширины оставляет индексы суммы постоянными при развёртке
+    // цикла на GPU. Укороченные строки читаем только в пределах размерности сетки.
     // Обходим только смежные поверхности в зафиксированном при подготовке порядке.
     for (Index i = g.offsets[node]; i < g.offsets[node + 1]; ++i) {
         const OrientedFace entry = g.incidence[i];
         const auto& stored = flux[entry.face()];
         // Поток наружу даёт +F, противоположная нормаль даёт −F. Площадь уже учтена.
-        for (unsigned c = 0; c < width; ++c)
+        for (unsigned c=0;c<5;++c) if (c<width)
             sum[c] += entry.outward_flux(stored.flux[c]);
     }
-    for (unsigned c = 0; c < width; ++c) {
+    for (unsigned c=0;c<5;++c) if (c<width) {
 #ifdef AERO_HAS_VISCOSITY
         if (g.options.diffusion) {
             sum[c] += g.options.diffusion[node].residual[c];

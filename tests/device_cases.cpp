@@ -69,7 +69,7 @@ const char* edge_blocks(Case input, double area, double upwind, implicit::EdgeFl
         device_work::for_indices(exec, "Aero test: LF edge Jacobian", 1, KOKKOS_LAMBDA(MeshIndex) {
             const euler_detail::FaceStates face = {input.dimension, input.left, input.right,
                                                    input.direction, input.gamma, upwind};
-            if (!(roe ? implicit::roe_edge_jacobian(face, area, *output, simplified)
+            if (!(roe ? implicit::roe_edge_jacobian(face, area, *output, simplified, input.entropy_fix)
                       : implicit::lf_edge_jacobian(face, area, *output, simplified)))
                 output->width = 0;
         });

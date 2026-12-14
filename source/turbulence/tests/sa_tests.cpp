@@ -64,6 +64,82 @@ void test_node_production_frequency(bool device) {
     filter.skip_ddes_filter=true;
     aero_test::require(!filter.explicit_ddes_frequency(),"DDES skipped filter");
 }
+// Проверяет сборку одного узла по нескольким плиткам разной длины.
+// Последняя содержит один элемент. Узел встречается дважды в каждом элементе
+// с четырьмя и более вершинами, как при периодическом отождествлении.
+void test_diffusion_tiles() {
+    using namespace aero::viscosity;
+    constexpr unsigned count=6, capacity=3;
+    const unsigned sizes[count]={2,3,4,5,6,8};
+    Cell cells[count]{};
+    Cell32 packed[count]{};
+    double heat[28*count]{},working[8]{},mean[count]{};
+    aero::MeshIndex incidence[2*count]{},offsets[2]{};
+    unsigned starts[count+1]{};
+    for (unsigned e=0;e<count;++e) {
+        auto& cell=cells[e];
+        cell.count=sizes[e];
+        cell.first_pair=28*e;
+        mean[e]=.25*(e+1);
+        for (unsigned j=0;j<cell.count;++j) {
+            cell.node[j]=j==2 && cell.count>=4 ? 0u : j;
+            if (!cell.node[j]) incidence[offsets[1]++]=8*e+j;
+        }
+        for (unsigned k=0;k<cell.count*(cell.count-1)/2;++k)
+            heat[cell.first_pair+k]=.125*(static_cast<int>((k+e)%7)-3);
+        starts[e+1]=static_cast<unsigned>(offsets[1]);
+        packed[e]=Cell32::pack(cell);
+    }
+    aero::viscosity::Operator g{};
+    Gradient scratch[8*capacity]{};
+    double rate=0.,diagonal=0.,frequency=0.;
+    g.gradient_cache=scratch;
+    g.offsets=offsets;
+    g.incidence=incidence;
+    g.stencil.pair_heat=heat;
+    g.sa.w=working;
+    g.sa.rate=&rate;
+    g.sa.diagonal=&diagonal;
+    g.sa.diffusion.element_mean=mean;
+    g.c_des=.65;
+    g.node_scale.active=g.material_in_rows=g.sa.active=true;
+    g.sa.previous=&frequency;
+    g.gradient_tile_count=3;
+    aero_test::require(g.stages_sa_diffusion(),"DDES tile eligibility");
+    g.sa.frequency=&frequency;
+    aero_test::require(!g.stages_sa_diffusion(),"implicit SA must keep its own history");
+    g.sa.frequency=nullptr;
+    g.gradient_tile_count=0;
+    aero_test::require(!g.stages_sa_diffusion(),"SA without gradient tiles");
+    g.gradient_tile_count=3;
+    for (bool narrow : {false,true}) for (bool cfl : {true,false}) {
+        g.cells=narrow ? CellTable(packed) : CellTable(cells);
+        g.collect_cfl=cfl;
+        Transport direct{};
+        direct.cells=g.cells;
+        direct.shared_geometry=g.stencil;
+        direct.sa=g.sa;
+        direct.filter=g.nodal_filter();
+        direct.collect_cfl=cfl;
+        direct.heat_to_diffusion=.5;
+        // Повторная попытка меняет поле, а частичная сумма должна начаться заново.
+        for (unsigned attempt=0;attempt<2;++attempt) {
+            rate=diagonal=-99.;
+            for (unsigned i=0;i<8;++i) working[i]=.125*(i+1)*(i+1+attempt);
+            double reference=0.,limit=0.;
+            direct.diffuse_from_aes(0,working[0],reference,limit);
+            const unsigned boundary[]={0,3,5,6};
+            for (unsigned t=0;t<3;++t) {
+                const DiffusionTile tile{scratch,boundary[t]};
+                for (unsigned k=0;k<8*(boundary[t+1]-boundary[t]);++k)
+                    tile.prepare(g,k,direct.heat_to_diffusion);
+                tile.accumulate(g,{0,starts[boundary[t]],starts[boundary[t+1]]});
+            }
+            aero_test::require(rate==reference && diagonal==limit,"tiled SA diffusion and CFL");
+        }
+    }
+}
+
 // Вершины 0 и 2 принадлежат одному периодическому узлу. Его собственная
 // пара исключается, остальные связи имеют разные знаки или нулевой вес.
 void test_shared_diffusion() {
@@ -71,14 +147,12 @@ void test_shared_diffusion() {
     cell.count=4;
     cell.node[1]=1;
     cell.node[3]=2;
-    aero::viscosity::PairMetric pairs[6]{};
     const double heat[]={-2.,17.,1.,0.,3.,-1.};
-    for (unsigned p=0;p<6;++p) pairs[p].heat=heat[p];
     const aero::MeshIndex offsets[]={0,2}, incidence[]={0,2};
     double w[]={2.,5.,8.}, mean=2.;
     Transport t{};
     t.cells=&cell;
-    t.shared_geometry.pairs=pairs;
+    t.shared_geometry.pair_heat=heat;
     t.heat_to_diffusion=.5;
     t.filter.offsets=offsets;
     t.filter.incidence=incidence;
@@ -470,6 +544,7 @@ int main() {
         test_filtered_sa_relaxation();
         test_deferred_sa_relaxation();
         test_shared_diffusion();
+        test_diffusion_tiles();
         test_node_production_frequency(false);
 #ifdef AERO_WITH_KOKKOS_GPU
         int devices=0;

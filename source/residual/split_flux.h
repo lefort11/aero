@@ -190,9 +190,10 @@ KOKKOS_FORCEINLINE_FUNCTION bool finish_linear_split(const Geometry& g,const Sur
         double momentum[3],waves[5];
         euler_detail::project_normal_waves(g.dim,avg.velocity,gas.normal,g.options.gamma,avg.kinetic,
                                            avg.sound_speed,1./avg.sound_speed,diss,momentum,waves);
-        const double transport=::fabs(avg.normal_speed),entropy_width=g.options.entropy_fix*avg.sound_speed;
-        const double minus=(euler_detail::acoustic_modulus(avg.normal_speed-avg.sound_speed,entropy_width)-transport)*waves[0];
-        const double plus=(euler_detail::acoustic_modulus(avg.normal_speed+avg.sound_speed,entropy_width)-transport)*waves[width-1];
+        const double entropy_width=g.options.entropy_fix*avg.sound_speed;
+        const double transport=euler_detail::harten_modulus(avg.normal_speed,entropy_width);
+        const double minus=(euler_detail::harten_modulus(avg.normal_speed-avg.sound_speed,entropy_width)-transport)*waves[0];
+        const double plus=(euler_detail::harten_modulus(avg.normal_speed+avg.sound_speed,entropy_width)-transport)*waves[width-1];
         for (unsigned k=0;k<width;++k) {
             double lm,rp;
             avg.acoustic_row(k,g.dim,gas.normal,lm,rp);
@@ -251,12 +252,10 @@ AERO_HOST_DEVICE inline bool general_characteristic_split(const Geometry& g,Inde
     const auto mp=edge_mp5(s,st.mp5);
     for (unsigned k=0;k<width;++k) jump[k]=ur[k]-ul[k];
     if (!project(jump,wjump)) return false;
+    const double entropy_width=g.options.entropy_fix*basis.sound_speed;
     for (unsigned k=0;k<width;++k) {
-        double lambda=speed;
-        if (g.options.solver==ResidualSolver::Roe) {
-            const int acoustic=k==0 ? -1 : k==width-1 ? 1 : 0;
-            lambda=euler_detail::acoustic_modulus(basis.eigenvalues[k],acoustic ? g.options.entropy_fix*basis.sound_speed : 0.);
-        }
+        const double lambda=g.options.solver==ResidualSolver::Roe
+            ? euler_detail::harten_modulus(basis.eigenvalues[k],entropy_width) : speed;
         a[k]=lambda*upwind;
         waves[k]=-.5*a[k]*wjump[k];
     }

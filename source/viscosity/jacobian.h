@@ -147,15 +147,11 @@ struct Jacobian {
                 // Правило произведения. Меняются разности u и p/rho на паре i,j,
                 // а также усреднённые по ВСЕМ вершинам коэффициенты перед градиентами.
                 Gradient direct{};
-                if (aes.affine) {
-                    // Компактная таблица сразу выдаёт блок в направлении i -> j.
-                    const auto pair=aes.affine[element].metric(i,j,aes.stencil.heat(cell,i,j));
-                    add_gradient(dim, pair,false,derivative.primitive,direct);
-                } else if (aes.tetra.cells) {
+                if (aes.tetra.cells) {
                     const PairMetric pair{coordinate_pairs.get(aes.tetra,element,i,j),aes.stencil.heat(cell,i,j)};
                     add_gradient(dim, pair,i>j,derivative.primitive,direct);
                 } else {
-                    add_gradient(dim, aes.stencil.metric(cell,i,j),i>j,derivative.primitive,direct);
+                    add_gradient(dim, aes.pair_metric(cell,i,j),false,derivative.primitive,direct);
                 }
                 double field[5]{}, coefficient[5]{};
                 aes.material[element].add_flux(dim,direct,field);

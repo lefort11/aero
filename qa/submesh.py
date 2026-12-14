@@ -2,20 +2,16 @@
 import measurements
 import argparse
 import math
-import os
 import shutil
 from pathlib import Path
 
-from mpi_common import ROOT, mpi_workspace
+from mpi_common import ROOT, mpi_workspace, program
 from mpi_fields import binary_snapshot
 from mpi_geometry import run
 
 
 # Создаёт срез сетки и сравнивает интерполированные поля разных режимов запуска.
 def check(case, mpi):
-    # Находит утилиту, необходимую для проверки подсеток.
-    def program(name):
-        return ROOT / "bin" / (name + (".exe" if os.name == "nt" else ""))
     grid = case / "grid.mesh"
     for source in (ROOT / "qa/cases/wave_3d").iterdir():
         if source.suffix in (".txt", ".mesh"):

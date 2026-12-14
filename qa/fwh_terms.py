@@ -62,9 +62,10 @@ def check(work,args,linear):
                     for loc in ("cell","node") for key,variables in all_groups.items())
     (case/"output.txt").write_text(zones)
     history = work/"out"
+    threads = 1 if args.no_openmp else 2
     mpi = [args.mpiexec,"-n","2"] if args.mpi else []
     opts = ["main:reconstruction=first_order", "main:Equations="+("Linear" if linear else "Euler"),
-            "main:omp_threads=2"]
+            f"main:omp_threads={threads}"]
     if args.mpi:
         run([args.meshdec,case/"grid.mesh",case/"grid.mdec","--target-ranks=2"])
         opts.append("main:mesh=grid.mdec")
@@ -88,7 +89,7 @@ def check(work,args,linear):
         controls = work/"fwh.txt"
         settings = (f"[fwh]\nc0=1000\nmach={speed/1000}\ndirection=0 1 0\ndt=.0005\nterms={terms}\n"
                     + ("backend=cuda\ndevices="+args.devices+"\n" if args.gpu else "backend=cpu\n")
-                    + "omp_ntr=2\n")
+                    + f"omp_ntr={threads}\n")
         for loc in ("cell","node"):
             for key in keys:
                 label=f"{key}_{loc}"
@@ -158,6 +159,7 @@ if __name__=="__main__":
     for key in ("aero","fwh","meshdec"):
         parser.add_argument("--"+key,type=Path,required=True)
     parser.add_argument("--gpu",action="store_true")
+    parser.add_argument("--no-openmp",action="store_true")
     parser.add_argument("--mpi",action="store_true")
     parser.add_argument("--mpiexec",default="mpiexec")
     parser.add_argument("--devices")

@@ -93,7 +93,8 @@ AERO_HOST_DEVICE inline double wall_function(double g) {
 // производных по узловой ячейке; деление на объём выполняем один раз в конце.
 AERO_HOST_DEVICE inline double production_frequency(unsigned dim,const VelocityGradient& grad,double inverse_volume) {
     double strain2=0., rotation2=0.;
-    for (unsigned i=0;i<dim;++i) {
+    // Идём по активной части тензора в прежнем порядке, включая диагональ.
+    for (unsigned i=0;i<3;++i) if (i<dim) {
         strain2+=2.*grad(i,i)*grad(i,i);
         for (unsigned j=0;j<i;++j) {
             const double sum=grad(i,j)+grad(j,i), difference=grad(i,j)-grad(j,i);

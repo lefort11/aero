@@ -56,7 +56,7 @@ def reference(out,label):
     write_history64(out/f"{label}_expected.fields", original, frames32)
 
 
-def check_overlap(out, command, backend):
+def check_overlap(out, command, backend, threads):
     """Сверяет перекрывающиеся ветви и вручную обрезанный эталон в независимых запусках FW-H."""
     prefix, frames = history(out/"both_expected.fields")
     samples = [(struct.unpack("<Qd", stamp)[1], values) for stamp, values, _ in frames]
@@ -71,7 +71,7 @@ def check_overlap(out, command, backend):
     def solve(label, paths, success=True):
         """Запускает один кусок, чтобы его допустимый интервал не ограничивался временем эталона."""
         cfg = out/"overlap.txt"
-        cfg.write_text(f"[fwh]\nc0=1000\ndt=.0005\nterms=total,1/r,1/r2\nomp_ntr=2\n{backend}\n"
+        cfg.write_text(f"[fwh]\nc0=1000\ndt=.0005\nterms=total,1/r,1/r2\nomp_ntr={threads}\n{backend}\n"
                        f"[surface {label}]\nmesh=../case/side.mesh\nnormals=mesh\n"
                        + "".join(f"history={path}\n" for path in paths)
                        + "[microphones]\na=1.2 .3 .7\nb=.1 1.2 .3\n")
@@ -124,7 +124,8 @@ def check(work,args):
     cfg=case/"output.txt"
     cfg.write_text(text)
     mpi=[args.mpiexec,"-n","2"] if args.mpi else []
-    cmd=[*mpi,args.aero,f"--input={case}","main:omp_threads=2","main:reconstruction=first_order"]
+    threads = 1 if args.no_openmp else 2
+    cmd=[*mpi,args.aero,f"--input={case}",f"main:omp_threads={threads}","main:reconstruction=first_order"]
     if args.mpi:
         run([args.meshdec,case/"grid.mesh",case/"grid.mdec","--target-ranks=2"])
         cmd.append("main:mesh=grid.mdec")
@@ -147,7 +148,7 @@ def check(work,args):
         reference(out,label)
         settings=out/"fwh.txt"
         terms="1/r2" if label=="near" else "total,1/r,1/r2"
-        settings.write_text(f"[fwh]\nc0=1000\ndt=.0005\nterms={terms}\nomp_ntr=2\n{backend}\n"
+        settings.write_text(f"[fwh]\nc0=1000\ndt=.0005\nterms={terms}\nomp_ntr={threads}\n{backend}\n"
                             +"".join(f"[surface s{k}]\nmesh=../case/side.mesh\nhistory={label}_{k}.fields\nnormals=mesh\n"
                                      for k in ("32","zip","zstd","expected"))+"[microphones]\na=1.2 .3 .7\nb=.1 1.2 .3\n")
         run([*mpi,args.fwh,settings])
@@ -173,7 +174,7 @@ def check(work,args):
     prefix,head=history(split/"both_64.fields")
     write_history64(split/"reference.fields", prefix, head+tail)
     mixed=split/"mixed.txt"
-    mixed.write_text(f"[fwh]\nc0=1000\ndt=.0005\nterms=total,1/r,1/r2\nomp_ntr=2\n{backend}\n"
+    mixed.write_text(f"[fwh]\nc0=1000\ndt=.0005\nterms=total,1/r,1/r2\nomp_ntr={threads}\n{backend}\n"
                      "[surface mixed]\nmesh=../case/side.mesh\nnormals=mesh\nhistory=both_64.fields\n"
                      f"history={next_file.relative_to(split).as_posix()}\n"
                      "[surface switched]\nmesh=../case/side.mesh\nnormals=mesh\nhistory=both_zstd.fields\n"
@@ -185,7 +186,7 @@ def check(work,args):
     for suffix in ("","_1r","_1r2"):
         assert (split/f"mixed{suffix}.tsv").read_bytes()==(split/f"reference{suffix}.tsv").read_bytes()
         assert (split/f"switched{suffix}.tsv").read_bytes()==(split/f"continuous{suffix}.tsv").read_bytes()
-    check_overlap(out, [*mpi,args.fwh], backend)
+    check_overlap(out, [*mpi,args.fwh], backend, threads)
     cfg.write_text(text.replace("precision=float32","precision=float16"))
     assert "precision must be" in run([*cmd,f"--output={work/'bad'}","main:final_time=0"],success=False)
     print("OK field precision: snapshots, visualizations, histories, FW-H and recovery",flush=True)
@@ -198,6 +199,7 @@ if __name__=="__main__":
     parser.add_argument("--mpiexec",default="mpiexec")
     parser.add_argument("--mpi",action="store_true")
     parser.add_argument("--gpu",action="store_true")
+    parser.add_argument("--no-openmp",action="store_true")
     parser.add_argument("--devices")
     args=parser.parse_args()
     if not args.devices:

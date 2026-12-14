@@ -5,7 +5,6 @@ import argparse
 import itertools
 import json
 import math
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -13,9 +12,9 @@ import sys
 import tempfile
 
 from exact import CASES
+from mpi_common import program
 
 QA = Path(__file__).resolve().parent
-ROOT = QA.parent
 RECONSTRUCTIONS = ("first_order", "ebr3", "ebr5", "weno3", "weno5", "mp5", "MPWENO5")
 VARIABLES = ("characteristic", "flux")
 FLUXES = ("roe", "lf")
@@ -25,18 +24,11 @@ SCHEME_KEYS = ("reconstruction", "reconstruction_variables", "euler_solver", "ti
 
 def binary(name, override):
     """Находит исполняемый файл по явному пути или в каталогах сборки."""
-    if override:
-        paths = [Path(override)]
-    elif os.name == "nt":
-        release = ROOT / "build/msvs/x64/Release"
-        paths = [p / (name + ".exe") for p in (ROOT / "bin", release, release / "cuda-sm86")]
-    else:
-        paths = [ROOT / "bin" / name]
-    for path in paths:
-        if path.is_file():
-            return path.resolve()
+    path = Path(override) if override else program(name)
+    if path.is_file():
+        return path.resolve()
     raise ValueError(
-        f"Missing {name}. Build the project with 'make programs' or supply --{name.replace('_', '-')}."
+        f"Missing {path}. Run 'cmake --workflow --preset machine' or supply --{name.replace('_', '-')}."
     )
 
 

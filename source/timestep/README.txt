@@ -104,12 +104,19 @@ CFL и объёмы должны быть положительными и кон
 об ошибке. Некорректная геометрия, размер массива и нечисловые скорости
 также диагностируются исключениями.
 
-  make timestep
-  make timestep-test
-  make timestep-debug-test
-  make timestep-cuda-test
+Из корня проекта выполните
+  cmake --preset machine
+  cmake --build --preset machine --target timestep-test
 
-Проект timestep_tests в msvs/aero.sln вызывает GNU Make. Для GPU укажите /p:KokkosBackend=cuda. Команда make timestep-cuda-test требует хотя бы одну доступную видеокарту.
+В Debug доступны дополнительные проверки стандартной библиотеки. Например, в Linux
+  cmake --preset linux-cpu-debug
+  cmake --build --preset linux-cpu-debug --target timestep-debug-test
+В Windows используйте пресет windows-cpu-debug.
+
+Для обязательной проверки на NVIDIA выполните
+  cmake --preset windows-cuda-release
+  cmake --build --preset windows-cuda-release --target timestep-cuda-test
+В Linux используйте linux-cuda-release. Для AMD выберите linux-hip-release и цель timestep-hip-test.
 
 Тесты охватывают равномерную и неравномерную линию, физические границы,
 объединённые периодические узлы, ребро-петлю, длину наклонного вектора

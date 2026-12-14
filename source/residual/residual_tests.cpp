@@ -1235,6 +1235,28 @@ void weno_flux_dimensions() {
     }
 }
 
+// При u_n = 0 и равных давлениях весь скачок лежит в контактной и сдвиговой волнах.
+// Маска обеих сторон обнуляет наклоны и оставляет обе ветви расщепления доступными.
+void split_entropy_fix() {
+    using namespace residual_detail;
+    Surface face{0,1,0,{1.,0.,0.},1.,6,0};
+    Geometry g{};
+    g.dim=2; g.nodes=2; g.faces=g.edges=1; g.surfaces=&face;
+    g.options=ResidualOptions(ResidualVariables::CharacteristicFlux,ResidualSolver::Roe,1.4);
+    const double u[]={1.,0.,.25,2.53125, 2.,0.,-.5,2.5625};
+    EulerRoeBasis basis;
+    require(euler_roe_basis(2,u,u+4,face.area,g.options.gamma,&basis)==EulerStatus::Success,"split basis");
+    const unsigned char orders[]={3,3};
+    for (bool weno : {false,true}) for (double fix : {0.,.2}) {
+        g.stencil.weno_order=weno ? orders : nullptr;
+        g.options.entropy_fix=fix;
+        EulerFluxResult result{};
+        require(characteristic_flux(g,0,u,result),"split contact and shear");
+        for (unsigned k=0;k<4;++k)
+            near(result.flux[k],(k==1 ? 1. : 0.)-.25*fix*basis.sound_speed*(u[k+4]-u[k]));
+    }
+}
+
 // Эталон полного шаблона до объединения размерностей. Строки содержат пять
 // компонент потока (с дополнением нулями) и скорость волны на наклонном ребре.
 void full_split_flux_dimensions() {
@@ -1560,6 +1582,7 @@ int main(int argc, char** argv) {
         compact_stencil_rows();
         relative_stencil_rows();
         weno_flux_dimensions();
+        split_entropy_fix();
         full_split_flux_dimensions();
         oblique_mp_limit();
         const int devices = ReconstructionContext::cuda_device_count();

@@ -216,15 +216,14 @@ FieldReadLimits (изменяемые поля структуры):
 
 Сборка и тесты
 --------------
-  make io                   библиотека build/libaero_io.a
-  make io-fields-test          тесты модуля
-  make io-fields-debug-test    тесты с проверками стандартной библиотеки GCC
-  make test / debug-test    все тесты проекта, включая тесты полей
+  cmake --preset machine
+  cmake --build --preset machine --target aero_io io-fields-test
+  cmake --preset machine -DCMAKE_BUILD_TYPE=Debug
+  cmake --build --preset machine --target io-fields-debug-test
 
-Makefile собирает C++11. Для чтения и записи полей достаточно aero_io. Для привязки к сетке подключите также mesh.
-MSVS: msvs/aero.sln, проекты aero_io и io_fields_tests, Debug/Release x64.
-Тесты выполняются после сборки io_fields_tests. Для отключения: /p:RunOutputTests=false.
-MSVC не имеет режима C++11; совместимость проверяется строгой сборкой GCC.
+Для чтения и записи полей достаточно aero_io. Для привязки к сетке подключите aero_mesh.
+В Debug включены проверки стандартной библиотеки GCC. Для запуска всех проверок
+соберите цель all и выполните ctest --preset machine.
 Ввод-вывод выполняется на CPU. Массивы на GPU нужно предварительно скопировать
 в память CPU; модуль не требует CUDA и не управляет передачами GPU.
 

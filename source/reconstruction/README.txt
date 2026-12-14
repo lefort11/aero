@@ -439,19 +439,20 @@ reconstruct_ebr удалены. Их роль в регрессионных те
 
 Сборка и тесты
 -------------
-GNU Make (CPU; строгий -std=c++11 -pedantic-errors):
-  make reconstruction-test
-  make reconstruction-debug-test
-  make reconstruction-test WITH_OPENMP=0
-  make test
+Из корня проекта выполните
+  cmake --preset machine
+  cmake --build --preset machine --target reconstruction-test
 
-Linux CUDA, с согласованными компиляторами host C++ и nvcc:
-  make reconstruction-cuda-test CUDA_HOME=/usr/local/cuda CUDA_ARCH=86
-  make test KOKKOS_BACKEND=cuda
-В Linux необходим доступ загрузчика к lib64 CUDA. Этот путь сборки добавлен,
-но в текущей Windows-сессии Linux не проверялся.
+В Debug доступны дополнительные проверки стандартной библиотеки. Например, в Linux
+  cmake --preset linux-cpu-debug
+  cmake --build --preset linux-cpu-debug --target reconstruction-debug-test
+В Windows используйте пресет windows-cpu-debug.
 
-В MSYS2 выполните make reconstruction-cuda-test для обязательной проверки GPU. Проекты aero_reconstruction и reconstruction_tests в msvs/aero.sln используют тот же GNU Make. В MSBuild для выбора GPU укажите /p:KokkosBackend=cuda.
+Для обязательной проверки на NVIDIA выполните
+  cmake --preset windows-cuda-release
+  cmake --build --preset windows-cuda-release --target reconstruction-cuda-test
+В Linux используйте linux-cuda-release. Для AMD выберите linux-hip-release и цель reconstruction-hip-test.
+Для сборки без OpenMP задайте AERO_OPENMP OFF в cmake/Machine.local.cmake.
 
 Тесты проверяют формулу EBR на нелинейных данных, реальные виртуальные точки
 в 2D/3D, константы и аффинные поля, неравномерность, ориентацию, невыпуклые

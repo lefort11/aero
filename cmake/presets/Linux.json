@@ -1,0 +1,11 @@
+{
+  "version": 9,
+  "configurePresets": [
+    {
+      "name": "host",
+      "hidden": true,
+      "generator": "Unix Makefiles",
+      "environment": { "MAKEFILES": "aero-parallel.make $penv{MAKEFILES}" }
+    }
+  ]
+}

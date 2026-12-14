@@ -5,15 +5,15 @@
 CGNS/HDF5 подключаются только к конвертеру, не к классу сетки.
 
 Запуск из корня проекта:
-  bin/mesh_converter.exe utils/converter/examples/line.msh build/line.mesh --format text
-  bin/mesh_converter.exe input.msh output.mesh
-  bin/mesh_converter.exe input.cgns output.mesh --format binary
-  bin/mesh_converter.exe input.msh output.mesh --format lzma
-  bin/mesh_converter.exe input.cgns output.mesh --base 1 --zone 2
-  bin/mesh_converter.exe path/to/me1_ntte output.mesh
-  bin/mesh_converter.exe path/to/me1_ntte/mesh.txt output.mesh --format text
-  bin/mesh_converter.exe path/to/MESH output-bin.mesh --from another --format binary
-  bin/mesh_converter.exe --help
+  build/cmake/machine/bin/mesh_converter.exe utils/converter/examples/line.msh build/line.mesh --format text
+  build/cmake/machine/bin/mesh_converter.exe input.msh output.mesh
+  build/cmake/machine/bin/mesh_converter.exe input.cgns output.mesh --format binary
+  build/cmake/machine/bin/mesh_converter.exe input.msh output.mesh --format lzma
+  build/cmake/machine/bin/mesh_converter.exe input.cgns output.mesh --base 1 --zone 2
+  build/cmake/machine/bin/mesh_converter.exe path/to/me1_ntte output.mesh
+  build/cmake/machine/bin/mesh_converter.exe path/to/me1_ntte/mesh.txt output.mesh --format text
+  build/cmake/machine/bin/mesh_converter.exe path/to/MESH output-bin.mesh --from another --format binary
+  build/cmake/machine/bin/mesh_converter.exe --help
 
 Первые два аргумента обязательны: INPUT (входная сетка), OUTPUT (выходной путь).
 Без аргументов или при отсутствии одного из них печатается краткая справка
@@ -99,50 +99,21 @@ CGNS (через библиотеку CGNS):
   без NFACE пока отклоняются. Имена секций Elements_t не считаются BC.
   Читается исходная сетка GridCoordinates, без временных состояний решения.
 
-Сборка GNU Make из корня:
-  make converter
-  make converter-test
-  make converter-debug-test
-  make test
-  make debug-test
-Также можно запускать make / make test из utils/converter.
+Сборка через CMake 3.30+ из корня проекта с GNU Make в Linux и Ninja в Windows
+  cmake --preset machine
+  cmake --build --preset machine --target mesh_converter converter_tests
+  ctest --preset machine -R "^converter$" -V
+В Windows и Linux CMake по умолчанию собирает статические HDF5 и CGNS
+из third_party. Для своей установки задайте AERO_CGNS_PREFIX в
+cmake/Machine.local.cmake. Поддержку CGNS отключает AERO_CGNS OFF.
+Подробности в cmake/README.md.
 
-В Linux make converter и make programs по умолчанию собирают статические
-CGNS 4.4.0 и HDF5 1.14.6 из архивов в third_party, рядом с lzma.
-Нужны GNU Make, компиляторы C и C++, CMake и sha256sum. Библиотеки
-устанавливаются в build/deps/linux/install. В Windows GNU Make включает
-CGNS при наличии build/deps/install/include/cgnslib.h.
-Для своей установки:
-  make converter WITH_CGNS=1 CGNS_PREFIX=/path/to/prefix
-  make converter WITH_CGNS=1 CGNS_CPPFLAGS="-I/path/include" CGNS_LDLIBS="-L/path/lib -lcgns -lhdf5 ..."
-Зависимые системные библиотеки задаются согласно вашей сборке CGNS/HDF5.
-Без CGNS:
-  make converter WITH_CGNS=0
-Gmsh продолжает работать; попытка чтения CGNS сообщает, как включить поддержку.
-
-Сборка зависимостей на Windows (всё остаётся в build/deps):
-  powershell -File utils/converter/build_dependencies.ps1 -Toolchain MinGW
-  powershell -File utils/converter/build_dependencies.ps1 -Toolchain MSVC
-При необходимости передать -CMake, -CCompiler, -Make или -Generator.
-Для MinGW нужны gcc и mingw32-make в PATH, включая DLL среды компилятора.
-Windows и Linux используют third_party/CGNS-4.4.0.zip и
-third_party/HDF5-1.14.6.zip. Перед распаковкой проверяется SHA-256.
-CMake применяется только для сторонних библиотек; проект собирается Makefile/MSVS.
-Локальная минимальная сборка HDF5 не включает zlib/szip: сжатые этими фильтрами
-массивы потребуют другую сборку HDF5 с соответствующей поддержкой.
-
-Visual Studio:
-  Открыть msvs/aero.sln; проекты mesh_converter и converter_tests.
-  Конвертер и тесты публикуются в bin.
-  Тесты запускаются после сборки converter_tests.
-  CGNS автоматически ищется в build/deps/install-msvc-mt/<Configuration>.
-  Скрипт build_dependencies.ps1 -Toolchain MSVC собирает CGNS и HDF5
-  со статическим CRT (/MT для Release, /MTd для Debug).
-  Для своей установки передать /p:WithCGNS=true /p:CGNSRoot=...
-  При других именах библиотек: /p:HDF5Library=... или /p:CGNSLibraries=...
-  /p:WithCGNS=false отключает CGNS.
-  Заголовки/библиотеки должны соответствовать компилятору, архитектуре и
-  конфигурации. MinGW-библиотеки не используются в MSVC.
+Дополнительные цели собирают тестовую программу и запускают CTest
+  cmake --build --preset machine --target converter-test
+  cmake --preset windows-cpu-debug
+  cmake --build --preset windows-cpu-debug --target converter-debug-test
+Для Linux используйте linux-cpu-debug. Для проверки без CGNS задайте
+AERO_CGNS OFF в cmake/Machine.local.cmake и повторите конфигурацию.
 
 Разделение кода:
   converter.h      публичные функции чтения и параметры

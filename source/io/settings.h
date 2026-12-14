@@ -86,7 +86,7 @@ struct RunSettings {
     double stencil_max_angle = 36.;
     bool mpweno_ad_corr; // Антидиссипативная поправка к весам MPWENO5 из scheme.txt.
     double mp6_hybrid; // Вес связанной центральной коррекции двух следов.
-    double entropy_fix = 0.; // Ширина сглаживания акустических скоростей Роу в долях скорости звука.
+    double entropy_fix = 0.; // Ширина сглаживания всех характеристик Роу в долях скорости звука.
     double upw_coeff; // Доля диссипации LF/Roe и доля EBR при смешивании с центральной реконструкцией.
     Stabilization stabilization; // Управление откатом шага и локальным порядком.
     double cfl;                           // Число Куранта для шага по времени.

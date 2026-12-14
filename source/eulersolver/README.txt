@@ -80,9 +80,14 @@ CPU с локальными std::vector:
 Амплитуды скачка вычисляются аналитически. В режиме flux центральная
 часть использует реконструированные F_L и F_R.
 
-Реализован классический модуль lambda. Энтропийной поправки, ограничения
-положительности и автоматического переключения на ЛФ нет. В частности,
-трансзвуковое разрежение требует отдельного решения об энтропийной поправке.
+По умолчанию используется |lambda|. В main.txt параметр entropy_fix задаёт
+поправку Хартена для всех характеристик Роу в потоке и его якобиане.
+При |lambda| < delta модуль заменяется на (lambda²/delta + delta)/2.
+Ширина delta = entropy_fix*c одинакова для u_n−c, u_n и u_n+c.
+Допустимы off (0), on (0.1) и числа от 0 до 1. При u_n = 0 диссипация
+контактной и сдвиговых волн получает коэффициент delta/2. На ЛФ поправка не влияет.
+
+В самом потоке Роу нет ограничения положительности и автоматического переключения на ЛФ.
 Физичность входов проверяется, но она не гарантирует физичность всех
 промежуточных состояний классического Роу или будущего шага по времени.
 
@@ -154,16 +159,20 @@ CPU-сборка не зависит от CUDA; при отсутствии GPU 
 
 Сборка
 ------
-  make eulersolver-test
-  make eulersolver-debug-test
-  make eulersolver-test WITH_OPENMP=0
-  make eulersolver-cuda-test
-  make test
+Из корня проекта выполните
+  cmake --preset machine
+  cmake --build --preset machine --target eulersolver-test
 
-В msvs/aero.sln проекты aero_eulersolver и eulersolver_tests.
-  MSBuild msvs\aero.sln /t:eulersolver_tests /p:Configuration=Release /p:Platform=x64 /p:KokkosBackend=cuda
-В MSYS2 выполните make eulersolver-cuda-test для обязательной проверки GPU.
-Для исключения модуля из Make удаляется include source/eulersolver/eulersolver.mk.
+В Debug доступны дополнительные проверки стандартной библиотеки. Например, в Linux
+  cmake --preset linux-cpu-debug
+  cmake --build --preset linux-cpu-debug --target eulersolver-debug-test
+В Windows используйте пресет windows-cpu-debug.
+
+Для обязательной проверки на NVIDIA выполните
+  cmake --preset windows-cuda-release
+  cmake --build --preset windows-cuda-release --target eulersolver-cuda-test
+В Linux используйте linux-cuda-release. Для AMD выберите linux-hip-release и цель eulersolver-hip-test.
+Для сборки без OpenMP задайте AERO_OPENMP OFF в cmake/Machine.local.cmake.
 
 Тесты
 -----

@@ -60,14 +60,85 @@ def check_boundary_retry(args, case, mesh, archive):
         print(f"OK steady auto retries after boundary rejection, MPI={parallel}", flush=True)
 
 
-# Два отказа на первом шаге должны вернуть все компоненты U_n. Сравниваем
-# двоичный файл после ещё 15 шагов с независимым стартом с уже уменьшенным CFL.
-def check_ssprk_snapshot(args, case, mesh):
-    """Проверяет один и тот же снимок для смешивания SSPRK3 и для отката."""
+def single_backends(args):
+    """Выбирает исполнителей для проверок на одной сетке без разбиения."""
     for backend in ("cpu", "cuda") if args.devices else ("cpu",):
         opts = [f"main:backend={backend}", "main:omp_threads=3"]
         if backend == "cuda":
             opts += [f"cuda:devices={args.devices.split(',')[0]}"]
+        yield backend, opts
+
+
+def check_incident_edges(args, case, mesh):
+    """Проверяет оба следа на рёбрах отказавшего узла и сохранение MP5 за их пределами."""
+    data = case / "incident"
+    data.mkdir()
+    for path in case.glob("*.txt"):
+        shutil.copyfile(path, data / path.name)
+    # Наклоны по обе стороны разрыва отличают первый порядок от MP5 даже
+    # на гладкой стороне ребра. У кусочно-постоянного профиля следы совпадают.
+    (data / "init.txt").write_text(
+        "initial_type formula\nrho=if(x<0.5,1,0.125)+0.05*x\n"
+        "ux=0.08*sin(4*pi*x)\np=if(x<0.5,1,0.1)+0.02*x\n"
+    )
+    for backend, opts in single_backends(args):
+        def one_step(mode, scheme):
+            """Останавливает Эйлер после первого принятого шага, включая возможные откаты."""
+            dest = data / f"{backend}-{mode}-{scheme}"
+            dest.mkdir()
+            # В этой задаче две неудачные попытки при CFL 4 и 2 оставляют
+            # один отмеченный узел. Оба эталона сразу стартуют при CFL 1.
+            limits = [] if mode == "off" else ["cfl:cfl_init=4", "cfl:cfl_max=4"]
+            command = [args.aero, f"--input={data}", f"main:mesh={mesh}",
+                       *opts, *limits, "main:time_scheme=euler", "main:final_time=.012",
+                       "main:report_every=1", "main:control_every=1", "main:cfl=1",
+                       f"main:reconstruction={scheme}", f"main:stabilization={mode}"]
+            # Сразу после первого принятого шага доводим CFL до нового
+            # максимума. В low метка снимается, в on остаётся до reset_fail.
+            change = "" if mode == "off" else "cfl_max=1\ncfl=1\n"
+            (dest / "control.txt").write_text(change + "STOP\n")
+            log = run([*command, f"--output={dest}"])
+            snapshot = binary_snapshot(dest / "final.fields")
+            if mode != "off":
+                assert re.search(r"failed since last report = 1\s+first-order now = 1", log), log
+                # Сравниваем пересборку масок из recovery с непрерывным расчётом.
+                # Так обнаруживается и случай, когда флаг ребра «залип» после сброса.
+                resumed = run([*command, f"--output={dest}", "--recover"])
+                expected_marks = int(mode == "on")
+                counts = dict(report_rows(resumed, r"^Stabilization .*first-order now = (\d+)"))
+                assert int(counts["2"]) == expected_marks, resumed
+                direct = data / f"{backend}-{mode}-direct"
+                direct.mkdir()
+                (direct / "control.txt").write_text(change)
+                run([*command, f"--output={direct}"])
+                restored = next(dest.glob("resumed-*/final.fields"))
+                assert restored.read_bytes() == (direct / "final.fields").read_bytes()
+            return snapshot
+
+        stamp, first = one_step("off", "first_order")
+        other, high = one_step("off", "mp5")
+        assert stamp == other and stamp[-2] == 1
+        # На линии Сода отказывает последний узел слева от разрыва.
+        # Его невязка зависит от двух рёбер с противоположной ориентацией.
+        center = len(first["rho"]) // 2 - 1
+        assert max(abs(first[k][center] - high[k][center]) for k in first) > 1e-5
+        for mode in ("low", "on"):
+            actual, values = one_step(mode, "mp5")
+            assert actual == stamp
+            for key, row in values.items():
+                assert measurements.error_below(abs(row[center] - first[key][center]), 1e-12)
+                # У двух соседей меняется поток через общее ребро. На расстоянии
+                # двух рёбер и дальше всё поле должно остаться как в чистой MP5.
+                error = max(abs(v - high[key][i]) for i, v in enumerate(row) if abs(i - center) > 1)
+                assert measurements.error_below(error, 1e-12)
+        print(f"OK two-sided stabilization on {backend}", flush=True)
+
+
+def check_ssprk_snapshot(args, case, mesh):
+    """Проверяет один и тот же снимок для смешивания SSPRK3 и для отката."""
+    # Два отказа на первом шаге должны вернуть все компоненты U_n. Сравниваем
+    # двоичный файл после ещё 15 шагов с независимым стартом с уже уменьшенным CFL.
+    for backend, opts in single_backends(args):
         common = [args.aero, f"--input={case}", f"main:mesh={mesh}", *opts,
                   "main:time_scheme=ssprk3", "main:final_time=.04"]
         direct = case / f"ssprk-{backend}-direct"
@@ -96,6 +167,7 @@ def check(args, case):
     (case / "cuda.txt").write_text("devices=0\n")
     archive = case / "sod.mdec"
     mesh = source / "grid.mesh"
+    check_incident_edges(args, case, mesh)
     check_ssprk_snapshot(args, case, mesh)
     run([args.meshdec, mesh, archive, "--target-ranks=2", "--compress"])
     # Уменьшаем долю сетки master: узлы у разрыва обслуживает второй процесс.

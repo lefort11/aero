@@ -1,11 +1,10 @@
 """Проверяет диагностику входных файлов при запуске и в каждом отчёте."""
 import measurements
-import os
 import re
 import shutil
 from pathlib import Path
 
-from mpi_common import ROOT, mpi_workspace
+from mpi_common import ROOT, mpi_workspace, program
 from mpi_geometry import run
 
 
@@ -18,7 +17,7 @@ def check(case):
     for name in ("main", "gas", "scheme", "output", "exact", "init", "bc"):
         with (case / (name + ".txt")).open("a") as file:
             file.write(f"\ntypo_{name} = 1\n")
-    cmd = [ROOT / "bin" / ("aero.exe" if os.name == "nt" else "aero"), f"--input={case}",
+    cmd = [program("aero"), f"--input={case}",
            f"main:mesh={source / 'grid.mesh'}", "main:exact_solution=on",
            "main:report_every=1", "main:final_time=.01"]
     log = run([*cmd, f"--output={case / 'out'}"])

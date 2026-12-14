@@ -169,9 +169,7 @@ Id PartitionOperator::state_nodes() const {
 
 // Возвращает объём работы и обменов процесса для отчёта о разбиении.
 PartitionWork PartitionOperator::work(Id leaves) const {
-    // В compute_ граничные площадки идут сразу после рёбер, принадлежащих процессу.
-    const Id edges = compute_.size() - (surfaces_.size() - grid_.edges);
-    return {leaves, owned.size(), state_nodes() - owned.size(), edges, nodes_.bytes(), edges_.bytes()};
+    return {leaves, owned.size(), state_nodes() - owned.size(), computed_edges(), nodes_.bytes(), edges_.bytes()};
 }
 
 // Выделяет узловой кэш газовых параметров для расчёта потоков.
@@ -253,7 +251,7 @@ void PartitionOperator::prepare_viscosity(const MeshPartition& part, const Perio
                 aes_->wall[s.begin] = 1;
         }
         if (!run.use_cuda) {
-            aes_->allocate_host(state_nodes());
+            aes_->allocate_host(state_nodes(),run.uses_implicit_time());
             grid_.options.diffusion = aes_->view().rows;
             grid_.options.wall = aes_->wall.data();
         }
@@ -525,7 +523,7 @@ void PartitionOperator::reserve_gpu(bool compact_buffer, GpuMemoryFit& fit, cons
         if (coarse_graph_) {
             implicit::KrylovScratch scratch;
 #ifdef AERO_HAS_VISCOSITY
-            if (world_.size==1 && aes_ && aes_->uses_compact_geometry() && settings && settings->compact_jacobian)
+            if (world_.size==1 && aes_ && aes_->uses_device_cell_gradients() && settings && settings->compact_jacobian)
                 scratch=krylov_workspace(grid_,aes_->uses_implicit_coordinates());
 #endif
             coarse_bytes=multigrid::CoarseStep::storage_bytes(*coarse_graph_,owned.size(),width_,scratch,true);
@@ -537,12 +535,15 @@ void PartitionOperator::reserve_gpu(bool compact_buffer, GpuMemoryFit& fit, cons
         }
         fit.failed = !gpu_->reserve(fit, extra,coarse_bytes);
     };
-    try_layout();
-    // На тесной карте расчёт может поместиться с исходными разреженными строками, без дополнительных буферов.
-    if (fit.failed && grid_.packed.state_nodes) {
-        grid_.packed = {};
+    // Сохраняем кэш газа и нормалей, пока он помещается вместе с рабочими полями.
+    // Для остальных сеток уже выбрана короткая запись по размерности элемента.
+    const auto fit_common = [&] {
         try_layout();
-    }
+        if (fit.failed && grid_.packed.state_nodes) {
+            grid_.packed = {};
+            try_layout();
+        }
+    };
 #ifdef AERO_HAS_VISCOSITY
     // Обе компактные раскладки собирают блоки в готовом графе матрицы.
     // Выбираем их по объёму фактических таблиц после осмотра связности сетки.
@@ -565,13 +566,16 @@ void PartitionOperator::reserve_gpu(bool compact_buffer, GpuMemoryFit& fit, cons
         }
         try_layout();
     };
-    if (fit.failed && aes_ && aes_->use_affine_geometry()) {
-        const auto previous=fit.layout_bytes;
+    if (aes_ && aes_->use_affine_geometry()) {
+        // На гексаэдрах сразу считаем память аффинных блоков и плиток.
+        // Если нормали не помещаются, оставляем узловой газ отдельно.
+        try_compact_geometry();
+        if (fit.failed) grid_.packed = {};
 #ifdef AERO_HAS_TURBULENCE
         // Узловой газ обслуживает все грани и материал явной стадии. Сначала
         // пробуем сохранить его без массива нормалей, затем сверяем размер
         // той же аффинной геометрии с минимальным набором рабочих массивов.
-        compact_gas_cache=!settings && world_.size==1 && aes_->view().c_des>0.;
+        compact_gas_cache=fit.failed && !settings && world_.size==1 && aes_->view().c_des>0.;
 #endif
         // Узловой газ использует каждое ребро. Сначала пробуем сохранить его,
         // освобождая необязательные таблицы осреднения материальных коэффициентов.
@@ -583,13 +587,14 @@ void PartitionOperator::reserve_gpu(bool compact_buffer, GpuMemoryFit& fit, cons
                 if (fit.failed) aes_->restore_packed_material();
             }
         };
-        fit_material();
+        if (fit.failed) fit_material();
         if (fit.failed && compact_gas_cache) {
             compact_gas_cache=false;
             fit_material();
         }
-        std::cout << "GPU rank " << world_.rank << ": compact AES geometry, saved "
-                  << previous-fit.layout_bytes << " bytes" << std::endl;
+        std::cout << "GPU rank " << world_.rank << ": compact AES geometry, affine hexahedra" << std::endl;
+    } else {
+        fit_common();
     }
     const bool coordinate_jacobian = world_.size==1 && settings && settings->compact_jacobian;
     if (fit.failed && (!settings || coordinate_jacobian) && aes_ && aes_->use_coordinate_geometry(settings != nullptr)) {
@@ -606,6 +611,8 @@ void PartitionOperator::reserve_gpu(bool compact_buffer, GpuMemoryFit& fit, cons
         }
     }
     if (aes_ && !fit.failed) aes_->finish_device_geometry();
+#else
+    fit_common();
 #endif
 }
 
@@ -716,7 +723,8 @@ void PartitionOperator::set_courant(double previous_cfl, double cfl, bool implic
     }
 }
 
-// Подключает метки принудительного первого порядка.
+// Для low и on достаточно отказа одного конца ребра, чтобы брать оба следа из узлов.
+// Сами метки остаются узловыми, поэтому на остальные рёбра соседа отказ не распространяется.
 void PartitionOperator::set_low_order(std::vector<double>& marks) {
     // Тот же обмен, что у состояния. Отметка хранится в первом компоненте строки.
 #ifdef AERO_WITH_KOKKOS_GPU
@@ -725,12 +733,20 @@ void PartitionOperator::set_low_order(std::vector<double>& marks) {
     if (gpu_) world_.local([&] { gpu_->synchronize(); });
 #endif
     halo_host(marks);
-    for (Id e = 0; e < grid_.edges; ++e) {
+    // Обмен нужен и процессам без собственных рёбер. При глобальном первом
+    // порядке шаблона нет, а все рёбра уже используют узловые значения.
+    if (stencil_.nodal_traces.empty()) return;
+    const Id* edges = world_.size == 1 ? nullptr : compute_.data();
+    // Владелец потока заполняет общую для CPU и GPU таблицу. Значение 1
+    // пропускает реконструкцию целиком, в том числе для переноса SA.
+    parallel_for(computed_edges(), [&](Id k) {
+        const Id e = edges ? edges[k] : k;
         auto& face = surfaces_[e];
-        if (face.use_nodal_traces == 1) continue; // Постоянное условие открытой границы.
-        face.use_nodal_traces = (marks[width_ * face.begin] ? 2 : 0) |
-                                (marks[width_ * face.end] ? 4 : 0);
-    }
+        // При сбросе low берём постоянные ограничения из исходного шаблона.
+        // Текущий флаг площадки может содержать метку предыдущего отказа.
+        face.use_nodal_traces = stencil_.nodal_traces[e] ||
+                                marks[width_ * face.begin] || marks[width_ * face.end];
+    });
 #ifdef AERO_WITH_KOKKOS_GPU
     if (gpu_) gpu_->update_surfaces(surfaces_);
 #endif
@@ -1556,7 +1572,7 @@ void PartitionOperator::collect_stencil_rates(const double* sa_rate, const Euler
     // Сначала передаём результаты проверки владельцев на удалённые строки реконструкции.
     visit(StencilRates::NodeGrowth, owned.size());
     if (patch.node_exchange) patch.node_exchange->transfer(world_, {patch.stride,patch.nodes,nullptr}, device());
-    visit(StencilRates::Edges, compute_.size() - (grid_.faces-grid_.edges));
+    visit(StencilRates::Edges, computed_edges());
     if (patch.edge_exchange) patch.edge_exchange->transfer(world_, {patch.stride,patch.edges,nullptr}, device());
     // После обмена каждому владельцу доступны все внутренние рёбра его контрольного объёма.
     visit(StencilRates::Volumes, owned.size());

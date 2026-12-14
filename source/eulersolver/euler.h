@@ -303,8 +303,8 @@ struct FaceStates {
     double upw_coeff;        // Доля противопоточной поправки.
 };
 
-// Квадратическая энтропийная поправка Хартена к модулю акустической скорости.
-AERO_HOST_DEVICE inline double acoustic_modulus(double lambda,double width) {
+// Поправка Хартена к модулю любой характеристической скорости Роу.
+AERO_HOST_DEVICE inline double harten_modulus(double lambda, double width) {
     const double a = ::fabs(lambda);
     return a < width ? .5*(width+lambda*(lambda/width)) : a;
 }

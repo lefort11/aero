@@ -68,14 +68,22 @@ struct Material {
 #endif
     // Напряжения дают поток импульса, а их работа и теплопроводность — поток энергии.
     AERO_HOST_DEVICE void add_flux(unsigned dim, const Gradient& gradient, double* flux) const {
+        add_components(dim,gradient,flux+1,flux[dim+1]);
+    }
+    // Энергия накапливается в отдельной переменной, поэтому её позицию в
+    // строке определяем по сетке только на входе и на выходе из обхода.
+    AERO_HOST_DEVICE void add_components(unsigned dim,const Gradient& gradient,
+                                         double* momentum,double& energy) const {
         double heat = mu;
 #ifdef AERO_HAS_TURBULENCE
         heat += extra_heat;
 #endif
-        flux[dim+1] += heat * gradient.heat;
-        for (unsigned m = 0; m < dim; ++m) {
-            flux[1+m] += mu * gradient.stress[m];
-            flux[dim+1] += mu_velocity[m] * gradient.stress[m];
+        energy += heat * gradient.heat;
+        // Три места соответствуют вместимости вектора. Число активных
+        // компонент всегда читается из сетки, один и тот же цикл для всех задач.
+        for (unsigned m=0;m<3;++m) if (m<dim) {
+            momentum[m] += mu * gradient.stress[m];
+            energy += mu_velocity[m] * gradient.stress[m];
         }
     }
 };
@@ -83,6 +91,27 @@ struct Material {
 struct Row {
     // Вязкие вклады в уравнения газа и оценка ограничения CFL.
     double residual[5], cfl_rate;
+
+#ifdef AERO_HAS_TURBULENCE
+    // До сборки невязки строка свободна. Кладём рядом шесть исходных множителей
+    // для осреднения по элементам. Порядок операций с ними остаётся прежним.
+    AERO_HOST_DEVICE void store_material(unsigned dim,const Gas& point,double eddy_mu) {
+        for (unsigned m=0;m<3;++m) if (m<dim) residual[m]=point.velocity[m];
+        residual[3]=point.density;
+        residual[4]=point.mu;
+        cfl_rate=eddy_mu;
+    }
+    // Восстанавливает только нужные осреднению поля газа, без пересчёта вязкости.
+    AERO_HOST_DEVICE Gas material_gas(unsigned dim) const {
+        Gas point{};
+        for (unsigned m=0;m<3;++m) if (m<dim) point.velocity[m]=residual[m];
+        point.density=residual[3];
+        point.mu=residual[4];
+        return point;
+    }
+    // Временное значение до записи оценки шага в эту же строку.
+    AERO_HOST_DEVICE double material_eddy_mu() const { return cfl_rate; }
+#endif
 };
 // В компактном неявном расчёте газ и вязкие строки занимают соседние части
 // буфера потоков. Между сборками этот же участок используется решателем СЛАУ.
@@ -142,6 +171,7 @@ struct Operator {
     turbulence::LesSettings les;
     turbulence::NodeScale node_scale; // Геометрия подсеточных масштабов узлов газовой сетки.
     bool exchange_node_tilt; // На нескольких рангах перед осреднением VTM требуется обмен.
+    bool material_in_rows=false; // На явной стадии можно занять строки до начала сборки AES.
     // Проверяет, требуется ли датчик наклона вихря для выбранного масштаба.
     AERO_HOST_DEVICE bool uses_node_vtm() const {
         return les.scale==turbulence::Scale::Sla && les.switch_on_vtm;
@@ -155,6 +185,12 @@ struct Operator {
         if (!sa.active || !(c_des>0.) || !node_scale.active || skip_ddes_filter
             || sa.axis_faces || sa.frequency) return nullptr;
         return sa.previous;
+    }
+    // Сразу после чтения вязких градиентов та же плитка может принять вклады SA.
+    // Нужны полные строки владельцев, общий граф газа и свободные rate и diagonal.
+    // У неявной схемы frequency занята, а у явной без узлового фильтра нет снимка.
+    bool stages_sa_diffusion() const {
+        return material_in_rows && gradient_tile_count && !sa.face_rows && explicit_ddes_frequency();
     }
     // Предвычисленные метрики элементов для фильтра.
     const turbulence::FilterCell* filters;
@@ -312,14 +348,14 @@ struct Operator {
             const auto vertices=affine ? VolumeCellView{{cells[e].node,nullptr},0} : tetra.cells[e];
             const CoordinateFilter extent{sizes,tetra.position,vertices,sizes.vol_length};
             if (affine)
-                sample_compact_cell<ddes>(e,AffineBasis{affine[e]},extent,sizes);
+                sample_compact_cell<ddes>(e,AffineBasis{hex_geometry(cells[e])},extent,sizes);
             else if (mean_areas.forms) {
                 const MeanAreaBasis basis(mean_areas,tetra,e,cells[e].count,sizes.volume);
                 sample_compact_cell<ddes>(e,basis,extent,sizes);
             } else sample_compact_cell<ddes>(e,TetraBasis{tetra.mean[shape]},extent,sizes);
         } else {
             const auto& extent=filter_extents[shape];
-            sample_compact_cell<ddes>(e,AffineBasis{affine[e]},extent,extent);
+            sample_compact_cell<ddes>(e,AffineBasis{hex_geometry(cells[e])},extent,extent);
         }
     }
     // Для компактной таблицы известны все размеры: восемь вершин и три направления.
@@ -375,7 +411,7 @@ struct Operator {
     const GradientTile* host_gradient_tiles; // Описание запусков Kokkos читает только CPU.
     // Число плиток вычисления градиентов.
     MeshIndex gradient_tile_count;
-    const AffineHex* affine; // Сокращённый оператор по элементам, когда полная таблица не помещается на GPU.
+    const AffineHex* affine; // Компактный оператор по различным формам гексаэдров.
     MeshIndex affine_cells=0; // Число начальных ячеек с готовой аффинной геометрией.
     VolumeCoordinates tetra;    // При дефиците памяти напряжения восстанавливаются по координатам на карте.
     GradientStencil stencil; // Геометрические данные принадлежат тому же исполнителю, что и поле.
@@ -506,6 +542,9 @@ struct Operator {
 #endif
     }
     // Для работы напряжений в уравнении энергии усредняем именно произведение mu*u.
+    // В режиме staged меняются только адреса чтения. Произведения по-прежнему
+    // входят в суммы внутри цикла, в том числе при аппаратном совмещении с прибавлением.
+    template<bool staged=false>
     AERO_HOST_DEVICE void average_material(MeshIndex index) const {
         const auto& cell = cells[index];
         const unsigned vertices=cell.count;
@@ -514,25 +553,40 @@ struct Operator {
         double molecular_sum=0., working_sum=0.;
 #endif
         for (unsigned k = 0; k < vertices; ++k) {
-            const auto& point = gas[cell.node[k]];
+            const auto node=cell.node[k];
+#ifdef AERO_HAS_TURBULENCE
+            // Обе ветви возвращают ссылку. На прямом пути избегаем временной
+            // копии Gas и чтения неиспользуемых компонент в 1D и 2D.
+            Gas stored;
+            if (staged) stored=rows[node].material_gas(dim);
+            const auto& point = staged ? stored : gas[node];
+#else
+            const auto& point = gas[node];
+#endif
             double mu = point.mu;
 #ifdef AERO_HAS_TURBULENCE
             if (sa.active) {
-                const double working=sa.w[cell.node[k]];
-                const auto properties=sa.nodal_material[cell.node[k]];
+                const double working=sa.w[node];
                 molecular_sum+=point.mu;
                 working_sum+=point.density*working;
-                const double turbulent_mu=properties.eddy_mu;
+                const double turbulent_mu=staged ? rows[node].material_eddy_mu() : sa.nodal_material[node].eddy_mu;
                 mu += turbulent_mu;
-                average.extra_heat += turbulent_mu*(sa.pr_ratio-1.);
+                // На прямом пути CUDA округляет тепловой вклад до прибавления.
+                // Для снимка явно сохраняем эту границу округления: иначе при
+                // оптимизации ядра два действия могут слиться в одну инструкцию.
+                const double term=turbulent_mu*(sa.pr_ratio-1.);
+                if (staged) {
+                    const volatile double rounded=term;
+                    average.extra_heat+=rounded;
+                } else average.extra_heat+=term;
             } else if (eddy_nu) {
-                const double turbulent_mu=point.density*eddy_nu[cell.node[k]];
+                const double turbulent_mu=point.density*eddy_nu[node];
                 mu+=turbulent_mu;
                 average.extra_heat+=turbulent_mu*(les_pr_ratio-1.);
             }
 #endif
             average.mu += mu;
-            for (unsigned m = 0; m < dim; ++m) average.mu_velocity[m] += mu * point.velocity[m];
+            for (unsigned m=0;m<3;++m) if (m<dim) average.mu_velocity[m] += mu * point.velocity[m];
         }
 #ifdef AERO_HAS_TURBULENCE
         if (sa.active) {
@@ -545,7 +599,7 @@ struct Operator {
         average.extra_heat *= cell.inverse_count;
 #endif
         average.mu *= cell.inverse_count;
-        for (unsigned m = 0; m < dim; ++m) average.mu_velocity[m] *= cell.inverse_count;
+        for (unsigned m=0;m<3;++m) if (m<dim) average.mu_velocity[m] *= cell.inverse_count;
         material[index] = average;
     }
 #ifdef AERO_HAS_TURBULENCE
@@ -577,15 +631,26 @@ struct Operator {
     // Каждую строку записывает только владелец узла. Номер вхождения хранит
     // номер элемента и местный номер его вершины (не больше семи).
     enum class Gradients { Direct, Save, Reuse, Element, MixedElement };
-    // Соседние исполнители читают общие скорости и коэффициенты одного
-    // гексаэдра. Состав и порядок слагаемых совпадают со сборкой по узлам.
-    AERO_HOST_DEVICE void prepare_hex_gradient(MeshIndex entry) const {
-        const auto& cell = cells[entry/8];
-        gradient_cache[entry]=stencil.vertex_gradient(dim,cell,static_cast<unsigned>(entry%8),gas);
+    // Повторяющиеся формы используют одно смещение скалярных весов и один блок.
+    AERO_HOST_DEVICE const AffineHex& hex_geometry(const CellView& cell) const {
+        return affine[cell.first_pair / 28];
+    }
+    // Для производной по одной паре не требуется собирать остальные блоки.
+    AERO_HOST_DEVICE PairMetric pair_metric(const CellView& cell, unsigned i, unsigned j) const {
+        if (affine) return hex_geometry(cell).metric(i, j, stencil.heat(cell,i,j));
+        return stencil.metric(dim, cell, i, j);
     }
     // Добавляет вязкие вклады заданного диапазона элементных строк.
     template<Gradients mode>
     AERO_HOST_DEVICE void add_row_range(Row& result,MeshIndex first,MeshIndex end,MeshIndex first_vertex) const {
+        // Загружаем уже накопленную часть один раз, в том числе при смене плитки.
+        // Индексы хранилища идут подряд, без косвенной адресации локального
+        // массива. Энергия всегда расположена сразу за последним импульсом.
+        double momentum[3]{},energy=0.;
+        for (unsigned m=0;m<3;++m) {
+            if (m<dim) momentum[m]=result.residual[1+m];
+            if (m+1==dim) energy=result.residual[2+m];
+        }
         for (MeshIndex k=first;k<end;++k) {
             const auto entry = incidence[k];
             const auto e = entry / 8;
@@ -599,7 +664,7 @@ struct Operator {
                 mode==Gradients::MixedElement ? gradient_cache[cells[e].first_vertex+i-first_vertex] :
                 mode==Gradients::Reuse ? gradient_cache[k] : stencil.vertex_gradient(dim,cells[e],i,gas);
             if (mode==Gradients::Save) gradient_cache[k]=gradient;
-            average.add_flux(dim, gradient, result.residual);
+            average.add_components(dim,gradient,momentum,energy);
             if (collect_cfl) {
                 double diffusion_mu=average.mu;
 #ifdef AERO_HAS_TURBULENCE
@@ -607,6 +672,10 @@ struct Operator {
 #endif
                 result.cfl_rate+=diffusion_mu*cells[e].diffusion[i];
             }
+        }
+        for (unsigned m=0;m<3;++m) {
+            if (m<dim) result.residual[1+m]=momentum[m];
+            if (m+1==dim) result.residual[2+m]=energy;
         }
     }
     // Продолжаем сумму, только когда предыдущая группа уже записала часть строки.

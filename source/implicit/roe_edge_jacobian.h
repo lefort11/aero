@@ -9,7 +9,7 @@ namespace roe_jacobian_detail {
 // Производная модуля в точке излома выбирается симметрично.
 AERO_HOST_DEVICE inline int sign(double x) { return (x > 0.) - (x < 0.); }
 
-// В звуковой окрестности ширина регуляризации меняется вместе со скоростью звука.
+// Для всех волн ширина поправки Хартена меняется вместе со скоростью звука.
 AERO_HOST_DEVICE inline double modulus_derivative(double lambda,double width,double dl,double dwidth) {
     if (::fabs(lambda)>=width) return sign(lambda)*dl;
     const double q=lambda/width;
@@ -25,8 +25,10 @@ AERO_HOST_DEVICE inline bool differentiate_side(const euler_detail::FaceStates& 
     const unsigned d = face.dimension, energy = d + 1, width = d + 2;
     const double c = mean.sound_speed, un = mean.normal_speed, ic = 1. / c;
     const double side_un = euler_detail::dot(d, side.velocity, n);
-    const double transport = ::fabs(un);
-    const double acoustic[2] = {euler_detail::acoustic_modulus(un - c,entropy_fix*c) - transport, euler_detail::acoustic_modulus(un + c,entropy_fix*c) - transport};
+    const double entropy_width = entropy_fix * c;
+    const double transport = euler_detail::harten_modulus(un, entropy_width);
+    const double acoustic[2] = {euler_detail::harten_modulus(un - c, entropy_width) - transport,
+                                euler_detail::harten_modulus(un + c, entropy_width) - transport};
     const double kinetic = .5 * euler_detail::dot(d, side.velocity, side.velocity);
     for (unsigned col = 0; col < width; ++col) {
         const edge_detail::PhysicalColumn column(col, d, face.gamma, side, n, side_un, kinetic);
@@ -57,7 +59,8 @@ AERO_HOST_DEVICE inline bool differentiate_side(const euler_detail::FaceStates& 
             const double dk = euler_detail::dot(d, mean.velocity, dv);
             dc = .5 * (face.gamma - 1.) * (dh - dk) * ic;
             dun = euler_detail::dot(d, dv, n);
-            dt = sign(un) * dun;
+            const double dwidth = entropy_fix * dc;
+            dt = modulus_derivative(un, entropy_width, dun, dwidth);
             // Изменение проекции исходного скачка на акустические характеристики:
             // сумма амплитуд равна dp/c², разность — (dm_n-u_n*dρ)/c.
             const double sum =
@@ -66,8 +69,8 @@ AERO_HOST_DEVICE inline bool differentiate_side(const euler_detail::FaceStates& 
             const double diff = -ic * (dun * jump[0] + dc * (wave[energy] - wave[0]));
             strength[0] += .5 * (sum - diff);
             strength[energy] += .5 * (sum + diff);
-            dminus = modulus_derivative(un - c,entropy_fix*c,dun - dc,entropy_fix*dc) - dt;
-            dplus = modulus_derivative(un + c,entropy_fix*c,dun + dc,entropy_fix*dc) - dt;
+            dminus = modulus_derivative(un - c, entropy_width, dun - dc, dwidth) - dt;
+            dplus = modulus_derivative(un + c, entropy_width, dun + dc, dwidth) - dt;
         }
         for (unsigned row = 0; row < width; ++row) {
             double minus, plus;

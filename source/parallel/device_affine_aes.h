@@ -93,13 +93,17 @@ struct Apply {
     }
     // Коэффициенты теплопроводности нужны также уравнению SA. Берём готовые
     // значения из одной общей таблицы и суммируем в исходном порядке вершин.
+    // На CPU температуры уже расположены в этом порядке. На GPU все компоненты
+    // используют одну перестановку для совместного чтения соседними потоками.
+    template<bool original_order=false>
     KOKKOS_INLINE_FUNCTION double heat_flux(const Geometry &g, const viscosity::CellView &cell,
                                             const double *temperature, unsigned i) const {
-        const unsigned local = g.node[i];
+        const unsigned local = original_order ? i : g.node[i];
         double sum = 0.;
         for (unsigned j = 0; j < 8; ++j)
             if (j != local)
-                sum += pair_heat[cell.pair_index(local, j)] * (temperature[g.ordered[j]] - temperature[i]);
+                sum += pair_heat[cell.pair_index(local, j)] *
+                       (temperature[original_order ? j : g.ordered[j]] - temperature[i]);
         return sum;
     }
     // Совместно вычисляет градиенты одного гексаэдра потоками команды GPU.
@@ -110,8 +114,8 @@ struct Apply {
         // Неполная команда участвует во всех барьерах. Лишние исполнители читают
         // последнюю ячейку в свою часть общей памяти и пропускают запись результата.
         const MeshIndex e = first_cell + (index < cell_count ? index : cell_count - 1);
-        const auto &source = geometry[e];
         const auto &cell = cells[e];
+        const auto &source = geometry[cell.first_pair / 28];
         const auto local = source.node[i];
         auto *work = static_cast<Workspace *>(team.team_shmem().get_shmem(cells_per_team * sizeof(Workspace)));
         auto &w = work[slot];
@@ -120,7 +124,7 @@ struct Apply {
         const auto read_slot=thread/lanes;
         const auto read_index=static_cast<MeshIndex>(team.league_rank())*cells_per_team+read_slot;
         const auto read_cell=first_cell+(read_index<cell_count ? read_index : cell_count-1);
-        load_metric(geometry[read_cell],
+        load_metric(geometry[cells[read_cell].first_pair / 28],
                     work[read_slot].metric,thread%lanes);
         const auto &g=w.metric;
         const auto &point = gas[cell.node[local]];
@@ -142,6 +146,67 @@ struct Apply {
             out.stress[m] = mean_flux(g, w, m, i) + scatter(g, w.force.row(m), i);
     }
 };
+// На CPU один исполнитель обрабатывает ячейку целиком. Последовательные
+// фазы используют те же функции, что и отдельные исполнители группы GPU.
+template<class Space>
+struct CellGradient {
+    const Apply<Space> work; // Адреса таблиц, полей и рабочей плитки.
+
+    // Вычисляет средние, отклонения и результат в порядке локальных вершин.
+    KOKKOS_INLINE_FUNCTION void operator()(MeshIndex k) const {
+        const auto cell = work.cells[work.first_cell+k];
+        const auto& g = work.geometry[cell.first_pair / 28];
+        Workspace w;
+        for (unsigned i = 0; i < 8; ++i) {
+            const auto& point = work.gas[cell.node[g.node[i]]];
+            for (unsigned m = 0; m < 3; ++m) w.value(m,i) = point.velocity[m];
+            w.value(3,g.node[i]) = point.pressure_over_density;
+        }
+        for (unsigned m = 0; m < 3; ++m) {
+            for (unsigned i = 0; i < 3; ++i) w.mean(m,i) = work.mean_gradient(g,w.value.row(m),i);
+            for (unsigned r = 0; r < 4; ++r) w.departure(m,r) = work.departure(g,w.value.row(m),r);
+        }
+        // На CPU заранее известные номера строк позволяют компилятору
+        // вычислить индексы верхнего треугольника до входа в цикл по сетке.
+#if defined(__GNUC__) && __GNUC__ >= 8 && !defined(__CUDACC__)
+#pragma GCC unroll 3
+#endif
+        for (unsigned m = 0; m < 3; ++m)
+#if defined(__GNUC__) && __GNUC__ >= 8 && !defined(__CUDACC__)
+#pragma GCC unroll 4
+#endif
+            for (unsigned r = 0; r < 4; ++r) w.force(m,r) = work.force(g,w,m,r);
+        auto* output = work.gradients + (cell.first_vertex - work.first_vertex);
+        // Адреса пар температур не зависят от перестановки опорного тетраэдра.
+        // Нумерацию скоростей возвращаем к исходной при записи напряжений.
+#if defined(__GNUC__) && __GNUC__ >= 8 && !defined(__CUDACC__)
+#pragma GCC unroll 8
+#endif
+        for (unsigned i = 0; i < 8; ++i) {
+            output[i].heat = work.template heat_flux<true>(g,cell,w.value.row(3),i);
+            auto& out = output[g.node[i]];
+            for (unsigned m = 0; m < 3; ++m)
+                out.stress[m] = work.mean_flux(g,w,m,i) + work.scatter(g,w.force.row(m),i);
+        }
+    }
+};
+
+// Запускает последовательную по вершинам специализацию на CPU.
+template<class Space>
+inline void launch(const Space& exec, const Apply<Space>& kernel, std::true_type) {
+    for_indices(exec, "Aero: affine cell gradients", kernel.cell_count, CellGradient<Space>{kernel});
+}
+
+// На ускорителе соседние исполнители совместно читают один гексаэдр.
+template<class Space>
+inline void launch(const Space& exec, const Apply<Space>& kernel, std::false_type) {
+    using Kernel = Apply<Space>;
+    const auto teams = (kernel.cell_count - 1) / Kernel::cells_per_team + 1;
+    const auto policy = Kokkos::TeamPolicy<Space>(exec, static_cast<int>(teams), Kernel::lanes * Kernel::cells_per_team)
+        .set_scratch_size(0, Kokkos::PerTeam(Kernel::cells_per_team * sizeof(Workspace)));
+    Kokkos::parallel_for("Aero: affine AES", policy, kernel);
+}
+
 // Kokkos выделяет рабочие числа только на время обработки одного элемента.
 template<class Space>
 inline void gradients(const Space &exec, const viscosity::Operator &g, Gradient *output, MeshIndex first_cell,
@@ -151,12 +216,8 @@ inline void gradients(const Space &exec, const viscosity::Operator &g, Gradient 
         return;
     }
     if (!cells) return;
-    using Kernel = Apply<Space>;
-    const auto teams = (cells - 1) / Kernel::cells_per_team + 1;
-    const auto policy = Kokkos::TeamPolicy<Space>(exec, static_cast<int>(teams), Kernel::lanes * Kernel::cells_per_team)
-        .set_scratch_size(0, Kokkos::PerTeam(Kernel::cells_per_team * sizeof(Workspace)));
-    Kokkos::parallel_for("Aero: affine AES", policy,
-                         Kernel{g.affine, g.cells, g.gas, output, g.stencil.pair_heat, first_vertex, first_cell, cells});
+    const Apply<Space> kernel{g.affine, g.cells, g.gas, output, g.stencil.pair_heat, first_vertex, first_cell, cells};
+    launch(exec, kernel, std::is_same<Space,Kokkos::DefaultHostExecutionSpace>{});
 }
 // Одни и те же границы плиток нужны при сборке невязки и матрицы. Потребитель
 // ставит все операции текущей плитки в очередь Kokkos до повторной записи её буферов.

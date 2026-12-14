@@ -3,8 +3,12 @@
 
 Из корня проекта выполните
 
-  make programs
-  ./bin/aero --input=./templates --output=./results
+  cmake --workflow --preset machine
+  ./build/cmake/machine/bin/aero --input=./templates --output=./results
+
+При явном шаге update_node получает ширину строки из геометрии. Сумма потоков
+и обновление SSPRK3 проходят одни и те же активные компоненты. Локальный
+массив вмещает пять чисел. В глобальных массивах шаг строки остаётся d+2.
 
 Для входов с synthetic_turbulence = on явный интегратор передаёт физическое
 время в расчёт граничных профилей. Для первой стадии это время CFL, для остальных
@@ -12,48 +16,63 @@
 После --recover генератор заново вычисляет вихри по времени и turb_seed.
 Сохраняйте настройки входа при продолжении. Подробнее в ../bc/sem/README.md.
 
-Цель programs собирает Release-версии aero, mesh_converter, meshdec и visfield.
-GNU Make использует оптимизацию -O3, определение NDEBUG и отдельный каталог
-объектов Release/O3.
-make clean удаляет объектные файлы, библиотеки проекта и исполняемые файлы
-текущей платформы из каталогов сборки и публикации. В MSYS2 эта цель
-также очищает варианты GPU.
-Сетки, поля и установленные библиотеки CGNS/HDF5 сохраняются.
-Тесты собираются и запускаются отдельной командой make test.
-Для сборки одного солвера есть make aero.
+Локальный первый порядок при отказе шага
+---------------------------------------
+
+В режимах stabilization = low и on решатель помечает отказавшие узлы.
+После обмена по MPI владелец каждого внутреннего ребра проверяет оба конца.
+Если помечен хотя бы один, поток на этом ребре использует два узловых состояния.
+Например, при отказе B в цепочке A–B–C–D на первый порядок переходят A–B
+и B–C. Порядок на C–D по этой причине не меняется. В отчёте first-order now
+считает один отмеченный узел B. Физические граничные условия остаются прежними.
+
+PartitionOperator::set_low_order формирует одну таблицу для CPU и GPU.
+При сбросе low и по команде reset_fail исходные ограничения у границ free
+берутся из PartitionStencil::nodal_traces. В recovery сохраняются номера
+узлов, поэтому при смене разбиения солвер заново определяет их рёбра.
+
+Сборка
+------
+
+Запустите из корня проекта (CMake 3.30+)
+  cmake --preset machine
+  cmake --build --preset machine --target programs
+  cmake --build --preset machine
+  ctest --preset machine
+
+Цель programs собирает aero, mesh_converter, meshdec, mesh_slice, visfield, fwh и fwh_combine.
+Сборка без указания цели включает также тесты. Для очистки текущей сборки используйте
+cmake --build --preset machine --target clean. Все настройки машины описаны в cmake/README.md.
+Скопируйте cmake/Machine.cmake в cmake/Machine.local.cmake и измените нужные параметры.
+В Release для CPU используются -O3 -march=native -ffp-contract=on и NDEBUG.
+AERO_NATIVE OFF позволяет переносить сборку между разными процессорами.
+AERO_LTO OFF отключает межмодульную оптимизацию. Для сборки только решателя выполните
+  cmake --build --preset machine --target aero
 При наличии source/sponge/settings.h та же команда подключает поглощающий слой.
 В main.txt он включается через sponge = on. Геометрию и эталон задаёт sponge.txt.
 В Euler и SSPRK3 решатель по возможности совмещает слой с последней стадией.
 При откате, BDF или очень тонком слое гашение выполняет отдельное ядро.
 В обоих случаях отчёт и контрольная точка видят уже погашенное поле.
 Порядок обменов и формула описаны в source/sponge/README.md. Для проверки
-служит make sponge-test, для сравнения времени — make sponge-benchmark.
-По умолчанию GNU Make использует STATIC_LINK=1. В MinGW/x64 библиотеки проекта,
-libstdc++, libgcc, OpenMP и winpthreads линкуются статически; для конвертера
-используются статические архивы CGNS/HDF5 из build/deps/install, когда они установлены.
-Для чистого каталога поставки можно задать BIN, например make programs BIN=build/package.
-В Windows CUDA-модуль и CUDA Runtime статически входят в aero.exe. Сборка
-по умолчанию включает MS-MPI и использует установленную msmpi.dll.
-В Linux STATIC_LINK=0 включает динамическую линковку.
+служит цель sponge-test, для сравнения времени — sponge-benchmark.
 
-В Linux для сборки нужны GNU Make, GCC/G++ с C++11, статические системные
-библиотеки и libgomp для OpenMP. Для конвертера с CGNS нужны также CMake и
-sha256sum. Исходные архивы CGNS и HDF5 входят в third_party. Для сборки
-достаточно файлов проекта и установленных инструментов.
+При AERO_STATIC ON в MinGW/x64 библиотеки проекта, libstdc++, libgcc, OpenMP и winpthreads
+линкуются статически. CGNS и HDF5 для конвертера собираются из third_party. Для публикации
+в отдельном каталоге после сборки programs выполните
+  cmake --install build/cmake/machine --prefix build/package
 
-  make -j4 programs
-  OMP_NUM_THREADS=2 make -j4 test
-  make -j4 programs KOKKOS_BACKEND=cuda CUDA_HOME=/usr/local/cuda CUDA_ARCH=86
+В Linux CPU-сборка без MPI при AERO_STATIC ON полностью статическая.
+При MPI или CUDA используются системные библиотеки. AERO_STATIC OFF включает динамическую
+линковку. AERO_OPENMP OFF отключает OpenMP. При AERO_CGNS OFF остаются форматы Gmsh и another.
 
-CUDA_ARCH задаёт архитектуру GPU для nvcc, например 86 для sm_86.
-При STATIC_LINK=1 Linux-сборка CPU без MPI полностью статическая. В CUDA-сборке
-cudart, libgomp и библиотеки C++ линкуются статически. Системные glibc,
-libm и загрузчик остаются динамическими для работы драйвера NVIDIA.
-Для сборки CPU достаточно первой команды. WITH_OPENMP=0 отключает OpenMP,
-WITH_CGNS=0 собирает конвертер с поддержкой Gmsh и another. Linux использует
-build/linux для объектов проекта и build/deps/linux для библиотек конвертера.
+Пресеты Linux используют GNU Make и все доступные ядра. Варианты для CPU, NVIDIA и AMD
+  cmake --workflow --preset linux-cpu-release
+  cmake --workflow --preset linux-cuda-release
+  cmake --workflow --preset linux-hip-release
 
-В Windows используйте терминал MSYS2 MinGW64. Команда make programs KOKKOS_BACKEND=cuda собирает статический солвер для CPU и GPU. Для GPU требуются CUDA Toolkit 12, Clang, LLD и библиотеки CRT Visual Studio. CUDA_HOME задаёт каталог Toolkit, CUDA_ARCH — архитектуру GPU. Проекты msvs/aero.sln вызывают тот же Make. В MSBuild по умолчанию включены CUDA, OpenMP и MPI. Для сборки CPU передайте /p:KokkosBackend=cpu. Подробные команды приведены в README.md в корне проекта.
+В Windows нужны MSYS2 MinGW64 и Ninja. Для NVIDIA дополнительно установите CUDA Toolkit 12
+и инструменты Visual C++ x64. Команда cmake --workflow --preset windows-cuda-release
+собирает решатель для CPU и GPU. AERO_CUDA_ARCHITECTURES по умолчанию содержит "86;89".
 
 Для нового запуска с multi = 1 укажите новый каталог результатов.
 
@@ -70,7 +89,7 @@ build/linux для объектов проекта и build/deps/linux для б
 метки. В пакетном режиме она завершает работу с кодом 2, если нужно заполнить
 условия. В интерактивном режиме можно исправить и существующий файл:
 
-  .\bin\aero.exe --input=.\params --output=.\results --interactive
+  .\build\cmake\machine\bin\aero.exe --input=.\params --output=.\results --interactive
 
 Сохраните bc.txt и нажмите Enter. Программа прочитает файл, проверит покрытие
 меток и продолжит расчёт. Для периодической пары оставьте одну секцию с pair
@@ -80,7 +99,7 @@ build/linux для объектов проекта и build/deps/linux для б
 Расчёт
 ------
 На CPU используются настроенные потоки OpenMP. Для одного процесса CUDA в cuda.txt укажите
-номер одного устройства, например devices = 0. Для сборки GPU укажите KOKKOS_BACKEND=cuda. При запуске одного процесса без доступной CUDA программа сообщает
+номер одного устройства, например devices = 0. Для сборки GPU укажите AERO_BACKEND CUDA. При запуске одного процесса без доступной CUDA программа сообщает
 о переходе на CPU. Одна область расчёта обрабатывается одной видеокартой.
 
 Программа строит медианные контрольные объёмы, периодические связи и шаблоны
@@ -130,15 +149,14 @@ Report работает через report_every. Независимые зоны
 обычный формат. С одним процессом из архива доступен полный расчёт.
 
 Для подготовки геометрии на нескольких процессах соберите aero с MPI.
-В Windows используется Microsoft MPI SDK и runtime, в MSBuild задайте
-WithMPI=true. В Linux для сборки с динамической библиотекой MPI выполните
-
-  make -j4 aero WITH_MPI=1 STATIC_LINK=0
+В Windows для MS-MPI нужны SDK и среда выполнения. Для сборки с обязательным MPI выполните
+  cmake --preset machine -DAERO_MPI=ON
+  cmake --build --preset machine --target aero meshdec
 
 Пример для архива, подготовленного заранее на одном процессе
 
-  ./bin/meshdec grid.mesh case/grid.mdec --target-ranks=4
-  mpiexec -n 4 ./bin/aero --input=case --output=geometry --geometry-only
+  ./build/cmake/machine/bin/meshdec grid.mesh case/grid.mdec --target-ranks=4
+  mpiexec -n 4 ./build/cmake/machine/bin/aero --input=case --output=geometry --geometry-only
 
 Число процессов в mpiexec определяет размещение при этом запуске. Каждый
 процесс читает назначенный диапазон листьев из общего файла. При выборе
@@ -227,7 +245,7 @@ EBR5 и WENO3, 24 для WENO5. Это начальная оценка врем�
   reconstruction = ebr5
   time_scheme = ssprk3
 
-  mpiexec -n 4 ./bin/aero --input=case --output=results
+  mpiexec -n 4 ./build/cmake/machine/bin/aero --input=case --output=results
 
 Параметр time_scheme принимает euler (явный Эйлер), ssprk3 (три стадии), BDF1
 (неявный Эйлер), BDF2 и steady. В режиме steady псевдошаг BDF1 повторяется
@@ -413,8 +431,8 @@ SHA-256 сетки и хранит поля для своей части. В б�
 При завершении и по STOP решатель записывает все зоны и контрольную точку.
 Нулевой интервал или отсутствие параметра отключает промежуточные точки. Пример первого запуска и продолжения с другим числом процессов
 
-  mpiexec -n 4 ./bin/aero --input=case --output=results
-  mpiexec -n 2 ./bin/aero --input=case --output=results --recover
+  mpiexec -n 4 ./build/cmake/machine/bin/aero --input=case --output=results
+  mpiexec -n 2 ./build/cmake/machine/bin/aero --input=case --output=results --recover
 
 Все процессы должны видеть одну и ту же папку results с правом записи.
 Для продолжения за прежним концом расчёта увеличьте final_time в main.txt.
@@ -452,7 +470,7 @@ gamma и соответствие периодических вершин.
 Для продолжения из конкретного файла укажите его номер. Например,
 эта команда читает recovery-0.bin, даже если recovery-1.bin новее.
 
-  mpiexec -n 2 ./bin/aero --input=case --output=results --recover 0
+  mpiexec -n 2 ./build/cmake/machine/bin/aero --input=case --output=results --recover 0
 
 Для recovery-1.bin укажите --recover 1. Допустима также запись --recover=0
 и --recover=1. Если выбранный файл отсутствует или повреждён, решатель
@@ -478,13 +496,14 @@ resumed-<шаг>-<номер> внутри --output. Это сохраняет �
 
 Для Linux сборка и запуск из корня проекта выглядят так
 
-  make -j4 aero meshdec WITH_MPI=1 KOKKOS_BACKEND=cuda STATIC_LINK=0 CUDA_ARCH=86
-  ./bin/meshdec case/grid.mesh case/grid.mdec --target-ranks=2
-  mpiexec -n 2 ./bin/aero --input=case --output=out-gpu
+  cmake --preset machine -DAERO_BACKEND=CUDA -DAERO_MPI=ON -DAERO_CUDA_ARCHITECTURES=86
+  cmake --build --preset machine --target aero meshdec
+  ./build/cmake/machine/bin/meshdec case/grid.mesh case/grid.mdec --target-ranks=2
+  mpiexec -n 2 ./build/cmake/machine/bin/aero --input=case --output=out-gpu
 
-Выберите CUDA_ARCH для установленных карт. В Visual Studio включите
-WithMPI=true и KokkosBackend=cuda. Для проверки двух видимых устройств
-на одном узле выполните make mpi-gpu-test WITH_MPI=1 KOKKOS_BACKEND=cuda.
+Выберите AERO_CUDA_ARCHITECTURES для установленных карт. Для проверки двух видимых устройств
+на одном узле добавьте к первой команде "-DAERO_TEST_GPU_DEVICES=0,1" и выполните
+  cmake --build --preset machine --target mpi-gpu-test
 
 На каждом узле отсчёт локальных рангов начинается заново. Например,
 при двух процессах на каждом из двух узлов список 0,1 применяется на
@@ -558,6 +577,13 @@ halo. Калибровка учитывает наименьший бюджет 
 выравнивания. MPI начинает расчёт после успешного резервирования на всех
 картах.
 
+Геометрия вязкого оператора AES компактна на CPU и GPU для всех типов
+элементов. Для гексаэдров планировщик сначала проверяет аффинные формы
+с кэшем газа и нормалей. При дефиците памяти он может сократить кэши
+или использовать координаты вершин. Величина total в GPU memory plan
+учитывает выбранную раскладку. Параметр compact_jacobian управляет
+связями неявной матрицы и не переключает представление геометрии.
+
 Строки «MPI GPU budget» показывают свободную память и бюджет каждого ранга.
 В «MPI GPU fit» указаны полуоткрытый диапазон листьев, точный размер блока
 (required_bytes), бюджет (budget_bytes) и результат резервирования. Если для
@@ -620,8 +646,8 @@ max_s_per_step равен max_s, делённому на число принят
 на разном числе процессов при одинаковых схеме, интервале расчёта,
 расписании вывода и числе потоков OpenMP на процесс. Например,
 
-  mpiexec -n 1 ./bin/aero --input=case --output=out-1 > cpu-1.log
-  mpiexec -n 4 ./bin/aero --input=case --output=out-4 > cpu-4.log
+  mpiexec -n 1 ./build/cmake/machine/bin/aero --input=case --output=out-1 > cpu-1.log
+  mpiexec -n 4 ./build/cmake/machine/bin/aero --input=case --output=out-4 > cpu-4.log
 
 На кластере задайте размещение процессов средствами планировщика.
 Для ускорения разделите max_s строки integration базового запуска на
@@ -633,7 +659,7 @@ max_s этой строки у сравниваемого запуска. Есл
 Для сравнения одной и двух GPU укажите в --devices сначала быструю карту
 и выберите новый каталог --work. Пример для Windows
 
-  python qa/mpi_gpu_scaling.py --aero bin/aero.exe --meshdec bin/meshdec.exe --devices=0,1 --work build/gpu-scaling
+  python qa/mpi_gpu_scaling.py --aero build/cmake/machine/bin/aero.exe --meshdec build/cmake/machine/bin/meshdec.exe --devices=0,1 --work build/gpu-scaling
 
 Скрипт запускает один архив в трёх режимах: быстрая карта, две карты
 с равными весами и две карты с автоматическими весами. Порядок меняется
@@ -642,25 +668,17 @@ max_s этой строки у сравниваемого запуска. Есл
 
 Проверки
 --------
-  make aero-test
-  make mpi-geometry-test WITH_MPI=1
-  make mpi-balance-test WITH_MPI=1
-  make mpi-timing-test WITH_MPI=1
-  make mpi-recovery-test WITH_MPI=1
-  make mpi-fields-test WITH_MPI=1
-  make mpi-euler-test WITH_MPI=1
-  make mpi-ssprk3-test WITH_MPI=1
-  make mpi-periodic-test WITH_MPI=1
-  make mpi-ebr3-test WITH_MPI=1
-  make mpi-ebr5-test WITH_MPI=1
-  make mpi-weno3-test WITH_MPI=1
-  make mpi-weno5-test WITH_MPI=1
-  make test
+  cmake --workflow --preset machine
+  ctest --preset machine -L solver
+  ctest --preset machine -L MPI
+  ctest --preset machine -R "^mpi_(geometry|balance|timing|recovery|fields)$"
+  ctest --preset machine -R "^mpi_(euler|ssprk3|periodic|ebr3|ebr5|weno3|weno5|mp5|mpweno5)$"
+  ctest --preset machine
 
 Сквозные тесты запускают aero отдельным процессом, редактируют bc.txt во время
 паузы, проверяют Эйлера и SSPRK3 и читают полученные файлы AEROFIELDS.
-Проект aero_tests запускает те же проверки в Visual Studio. В сборке CUDA
-свойство AeroTestDevice выбирает номер видеокарты для теста.
+В CUDA-сборке solver_gpu использует первую видимую карту. В Windows solver_cpu_fallback
+проверяет переход на CPU при отсутствии видимых устройств.
 
 В partition_execution.h общая операция обновляет узлы владельца и отмечает ошибку
 в состоянии газа. Типизированный перенос записей использует номера экспорта и импорта

@@ -8,7 +8,7 @@ bool cgns_available() noexcept {
 }
 // Читает выбранную базу и зону CGNS во внутреннее представление сетки.
 Mesh read_cgns(const std::string&, const Options&) {
-    throw MeshError("CGNS support is disabled. Rebuild with WITH_CGNS=1 and the CGNS library.");
+    throw MeshError("CGNS support is disabled. Configure with -DAERO_CGNS=ON and rebuild mesh_converter.");
 }
 }
 }

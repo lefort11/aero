@@ -36,8 +36,8 @@ using VelocityGradient = FixedMatrix<double,3,3>; // Строка i содерж
 // размерностью газа и одинаков до и после защитного масштабирования DDES.
 AERO_HOST_DEVICE inline double gradient_square(const VelocityGradient& gradient, unsigned dimension) {
     double sum = 0.;
-    for (unsigned i = 0; i < dimension; ++i)
-        for (unsigned j = 0; j < dimension; ++j)
+    for (unsigned i=0;i<3;++i) if (i<dimension)
+        for (unsigned j=0;j<3;++j) if (j<dimension)
             sum += gradient(i,j) * gradient(i,j);
     return sum;
 }

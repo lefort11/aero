@@ -5,8 +5,6 @@
 #include "../eulersolver/euler.h"
 #include "../parallel/fixed_matrix.h"
 #include <array>
-#include <map>
-#include <vector>
 
 namespace aero {
 namespace viscosity {
@@ -19,8 +17,9 @@ struct Element {
     int owners[8];
     unsigned count, neighbours[8]; // Битовая маска исходных рёбер для каждой вершины.
     Coordinate position[8];       // Координаты в базисе уравнений, с масштабом сетки.
+    // Возвращает число неупорядоченных пар различных вершин.
     unsigned pair_count() const { return count*(count-1)/2; }
-    // Возвращает разность координат концов локального ребра элемента.
+    // Проверяет наличие исходного ребра между локальными вершинами.
     bool edge(unsigned a, unsigned b) const { return (neighbours[a] & (1u<<b)) != 0; }
 };
 // Четыре пространственные диагонали гексаэдра задают четыре триангуляции AES.
@@ -52,7 +51,7 @@ struct PairMetric {
     // Геометрический коэффициент теплопереноса.
     double heat;
     // Из интегралов P_mn = ∫ ∂mNi ∂nNj получаем производную вязкого напряжения.
-    // Здесь одна формула для постоянной таблицы CPU и вычисления по координатам.
+    // Одна формула используется при упаковке, чтении формы и расчёте по координатам.
     AERO_HOST_DEVICE static double stress_entry(unsigned m,unsigned n,double trace,double p_mn,double p_nm) {
         return (m==n ? trace : 0.)+p_nm-(2./3.)*p_mn;
     }
@@ -166,81 +165,56 @@ AERO_HOST_DEVICE inline void add_gradient(unsigned dim, const PairMetric& pair, 
         sum.stress[m] += stress;
     }
 }
-// Одно представление геометрических коэффициентов для невязки и её якобиана.
+// Геометрия газа и скалярной диффузии. У гексаэдров данные напряжений
+// лежат в AffineHex, в остальных случаях используется запись переменной длины.
 struct GradientStencil {
-    const PairMetric* pairs; // Для элемента его верхний треугольник лежит подряд в памяти.
-    const double* pair_heat; // На тесном GPU диффузия SA читает только скаляр теплопереноса.
-    // Вычисляет тепловой вклад парного геометрического оператора.
-    AERO_HOST_DEVICE double heat(const CellView& cell,unsigned i,unsigned j) const {
-        const auto index=cell.pair_index(i,j);
-        return pair_heat ? pair_heat[index] : pairs[index].heat;
+    const double* coefficients; // Компактные формы смешанной или плоской сетки.
+    const double* pair_heat; // Скалярные веса в исходном порядке пар.
+
+    // Один вес пары используется в обоих направлениях и для диффузии SA.
+    AERO_HOST_DEVICE double heat(const CellView& cell, unsigned i, unsigned j) const {
+        return pair_heat[cell.pair_index(i, j)];
     }
-    // Возвращает геометрический тензор взаимодействия пары вершин.
-    AERO_HOST_DEVICE const PairMetric& metric(const CellView& cell, unsigned i, unsigned j) const {
-        return pairs[cell.pair_index(i,j)];
-    }
-    // Оператор AES использует все остальные вершины элемента, включая
-    // диагонально противоположные. Сначала суммируем геометрические вклады, затем
-    // один раз умножаем на средние mu и mu*u, общие для этих пар.
+
+    // Восстанавливает блок по запросу столбца Якобиана или узловой строки.
+    AERO_HOST_DEVICE PairMetric metric(unsigned dim, const CellView&, unsigned i, unsigned j) const;
+
+    // Обходит остальные вершины в порядке исходного элемента.
     template<class GasState>
-    AERO_HOST_DEVICE Gradient vertex_gradient(unsigned d, const CellView& cell, unsigned i, const GasState* gas) const {
+    AERO_HOST_DEVICE Gradient vertex_gradient(unsigned dim, const CellView& cell, unsigned i, const GasState* gas) const {
         Gradient gradient{};
         const auto& here = gas[cell.node[i]];
-        // Пары записаны верхним треугольником. До диагонали берём столбец i
-        // с транспонированием, после неё подряд читаем строку i в прямом направлении.
-        auto index = cell.first_pair;
-        if (i != 0) index += i-1;
-        for (unsigned j = 0; j < i; ++j) {
-            add_gradient(d, pairs[index], true, difference(d, here, gas[cell.node[j]]), gradient);
-            index += cell.count-2-j;
+        for (unsigned j = 0; j < cell.count; ++j) {
+            if (j == i) continue;
+            const auto change = difference(dim, here, gas[cell.node[j]]);
+            add_gradient(dim, metric(dim, cell, i, j), false, change, gradient);
         }
-        index = cell.first_pair + i*(2*cell.count-i-1)/2;
-        for (unsigned j = i+1; j < cell.count; ++j, ++index)
-            add_gradient(d, pairs[index], false, difference(d, here, gas[cell.node[j]]), gradient);
         return gradient;
     }
-    // Вычисляет градиенты величин по геометрическим коэффициентам элемента.
+
+    // Подготавливает все производные одного элемента для сборки матрицы.
     template<class GasState>
-    AERO_HOST_DEVICE void cell_gradients(unsigned d, const CellView& cell, const GasState* gas, Gradient* output) const {
+    AERO_HOST_DEVICE void cell_gradients(unsigned dim, const CellView& cell, const GasState* gas, Gradient* output) const {
         for (unsigned i = 0; i < cell.count; ++i)
-            output[cell.first_vertex+i] = vertex_gradient(d, cell, i, gas);
+            output[cell.first_vertex+i] = vertex_gradient(dim, cell, i, gas);
     }
 };
 
-// На этапе подготовки сетки вычисляет интегралы произведений градиентов
-// базисных функций и сохраняет коэффициенты всех пар элемента одним массивом.
+// Интегральные характеристики формы для аффинного представления и фильтра LES.
 struct MeanGradient {
     Coordinate basis[8]; // Средние по объёму производные базисных функций.
     // Объём элемента для нормировки среднего градиента.
     double volume;
 };
-class PairMetricStorage;
-// Подготавливает геометрические коэффициенты вязких градиентов.
-class GradientBuilder {
-public:
-    using ShapeKey = std::array<double,32>;
-    static constexpr unsigned cache_limit = 4096;
+// Строит локальные интегралы для одной формы. Кэш принадлежит сборщику сетки.
+struct GradientBuilder {
+    using ShapeKey = std::array<double,32>; // Координаты и смежность в исходном порядке.
+    static constexpr unsigned cache_limit = 4096; // Максимум сохранённых ключей на поток.
+    // Возвращает одинаковые ключи только для совпадающих форм.
     static ShapeKey shape_key(const Element&, unsigned dimension);
-    // Записывает верхний треугольник одной формы в уже выделенный диапазон.
+    // Временные блоки существуют только при упаковке одного элемента.
     static void build_metrics(const Element&, unsigned dimension, double gamma, double prandtl,
                               PairMetric* pairs, double* diffusion, MeanGradient* mean);
-    // Вычисляет геометрические и транспортные коэффициенты градиента одного элемента.
-    void prepare(const Element&, unsigned dimension, double gamma, double prandtl,
-                 Cell&, std::vector<PairMetric>&, MeanGradient* mean = nullptr);
-    void prepare(const Element&, unsigned dimension, double gamma, double prandtl,
-                 Cell&, PairMetricStorage&, MeanGradient* mean = nullptr);
-private:
-    template<class Pairs> void prepare_cached(const Element&, unsigned, double, double, Cell&, Pairs&, MeanGradient*);
-    // Общие градиенты и парные коэффициенты элементов одной геометрической формы.
-    struct Shape {
-        // Метрики среднего градиента данной формы.
-        MeanGradient mean;
-        MeshIndex first_pair; // Начало коэффициентов для этой формы элемента.
-        std::array<double,8> diffusion; // Геометрическая часть вязкого ограничения CFL по вершинам.
-    };
-    // Точный ключ содержит относительные координаты и связность вершин. Размер
-    // временного словаря ограничен также для полностью неструктурированной сетки.
-    std::map<ShapeKey, Shape> shapes_;
 };
 }
 }
