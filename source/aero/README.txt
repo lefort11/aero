@@ -72,7 +72,8 @@ AERO_LTO OFF отключает межмодульную оптимизацию.
 
 В Windows нужны MSYS2 MinGW64 и Ninja. Для NVIDIA дополнительно установите CUDA Toolkit 12
 и инструменты Visual C++ x64. Команда cmake --workflow --preset windows-cuda-release
-собирает решатель для CPU и GPU. AERO_CUDA_ARCHITECTURES по умолчанию содержит "86;89".
+собирает решатель для CPU и GPU. По умолчанию AERO_CUDA_ARCHITECTURES=AUTO.
+CMake определяет архитектуры установленных карт через nvidia-smi.
 
 Для нового запуска с multi = 1 укажите новый каталог результатов.
 
@@ -496,13 +497,14 @@ resumed-<шаг>-<номер> внутри --output. Это сохраняет �
 
 Для Linux сборка и запуск из корня проекта выглядят так
 
-  cmake --preset machine -DAERO_BACKEND=CUDA -DAERO_MPI=ON -DAERO_CUDA_ARCHITECTURES=86
+  cmake --preset machine -DAERO_BACKEND=CUDA -DAERO_MPI=ON
   cmake --build --preset machine --target aero meshdec
   ./build/cmake/machine/bin/meshdec case/grid.mesh case/grid.mdec --target-ranks=2
   mpiexec -n 2 ./build/cmake/machine/bin/aero --input=case --output=out-gpu
 
-Выберите AERO_CUDA_ARCHITECTURES для установленных карт. Для проверки двух видимых устройств
-на одном узле добавьте к первой команде "-DAERO_TEST_GPU_DEVICES=0,1" и выполните
+Если карты на вычислительных узлах отличаются от карт на машине сборки, укажите их
+архитектуры явно, например "-DAERO_CUDA_ARCHITECTURES=86;89". Для проверки двух видимых
+устройств на одном узле добавьте к первой команде "-DAERO_TEST_GPU_DEVICES=0,1" и выполните
   cmake --build --preset machine --target mpi-gpu-test
 
 На каждом узле отсчёт локальных рангов начинается заново. Например,

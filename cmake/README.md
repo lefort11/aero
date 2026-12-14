@@ -6,11 +6,11 @@
 
 ## Настройки конкретной машины
 
-Скопируйте [Machine.cmake](Machine.cmake) в `cmake/Machine.local.cmake`. Git игнорирует локальный файл. Достаточно оставить в нём только изменённые строки. Например, для машины с двумя NVIDIA можно задать
+Скопируйте [Machine.cmake](Machine.cmake) в `cmake/Machine.local.cmake`. Git игнорирует локальный файл. Достаточно оставить в нём только изменённые строки. Например, для сборки с CUDA можно задать
 
 ```cmake
 aero_default(AERO_BACKEND CUDA)
-aero_default(AERO_CUDA_ARCHITECTURES "86;89")
+aero_default(AERO_CUDA_ARCHITECTURES AUTO)
 aero_default(AERO_MPI AUTO)
 aero_default(AERO_OPENMP ON)
 aero_default(AERO_NATIVE ON)
@@ -62,6 +62,21 @@ cmake --build --preset linux-cuda-release
 ```
 
 При нескольких версиях CUDA путь можно сохранить в `cmake/Machine.local.cmake` через `aero_default(AERO_CUDA_ROOT "/usr/local/cuda-13.1")`. Для сборки только под GeForce RTX 3080 Ti подходит `aero_default(AERO_CUDA_ARCHITECTURES "86")`.
+
+### Выбор архитектуры и время сборки CUDA
+
+По умолчанию `AERO_CUDA_ARCHITECTURES=AUTO`. При каждой конфигурации CMake запрашивает у `nvidia-smi` вычислительные возможности установленных карт. Для одной RTX 3080 Ti результат равен `86`. Для нескольких GPU каждая архитектура компилируется один раз. В Linux nvcc также сохраняет PTX для старшей архитектуры из списка.
+
+Если сборка выполняется без доступного GPU или без `nvidia-smi`, CMake сообщает о резервном выборе `86` в Linux и `86;89` в Windows. При сборке для другой машины задайте нужный список явно, например `"-DAERO_CUDA_ARCHITECTURES=86;89"`.
+
+Если ранее задавали архитектуру в командной строке или в `Machine.local.cmake`, вернитесь к автоопределению без очистки сборки
+
+```sh
+cmake --preset linux-cuda-release -DAERO_CUDA_ARCHITECTURES=AUTO
+cmake --workflow --preset linux-cuda-release
+```
+
+При сборке CUDA в Linux GNU Make может компилировать статические библиотеки CPU одновременно с ядрами GPU. В Release для `device_work_faces.cpp` в CUDA 12.4 и новее включён `--split-compile=0`. Этот флаг разрешает оптимизатору nvcc использовать все ядра процессора внутри одного задания Make. Если не хватает памяти, ограничьте число потоков, например `aero_default(AERO_NVCC_FACES_FLAGS "--split-compile=4")`. Пустая строка отключает этот флаг.
 
 ## Выбор MPI
 
@@ -115,7 +130,9 @@ cmake --build --preset linux-cpu-release --target programs
 
 Цель `programs` включает `aero`, `mesh_converter`, `meshdec`, `mesh_slice`, `visfield`, `fwh` и `fwh_combine`. Для одного решателя укажите `--target aero`. Для ограничения числа заданий добавьте `-j8` к `cmake --build`. У каждого пресета свой каталог сборки.
 
-| Пресет | Программы |
+После `--workflow`, сборки `all` или `programs` все семь программ доступны в `./bin` корня проекта. Например, в Linux запускайте `./bin/aero`. При переключении пресета CMake обновляет файлы в `./bin`, даже если линковка уже не требуется. При сборке отдельной программы она копируется туда после линковки. CTest использует собственные программы и тесты каждого пресета.
+
+| Пресет | Каталог для CTest |
 |---|---|
 | `machine` | `build/cmake/machine/bin` |
 | `machine-debug` | `build/cmake/machine-debug/bin` |
@@ -184,7 +201,7 @@ cmake -S . -B build/cmake/linux-make -G "Unix Makefiles" \
 make -C build/cmake/linux-make -j8 programs
 ```
 
-CMake создаст `build/cmake/linux-make/Makefile`, программы появятся в `build/cmake/linux-make/bin/`. При повторной сборке достаточно команды `make -C build/cmake/linux-make -j8 programs`. Выполняйте `make` в каталоге сборки или укажите его через `-C`. Используйте отдельные каталоги сборки для GNU Make и Ninja.
+CMake создаст `build/cmake/linux-make/Makefile`, программы появятся в `./bin` корня проекта. При повторной сборке достаточно команды `make -C build/cmake/linux-make -j8 programs`. Выполняйте `make` в каталоге сборки или укажите его через `-C`. Используйте отдельные каталоги сборки для GNU Make и Ninja.
 
 Чтобы дополнительно собрать и запустить тесты, выполните
 

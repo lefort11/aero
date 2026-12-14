@@ -30,6 +30,7 @@ if(TARGET aero_device)
     add_custom_target(kokkos-runtime DEPENDS aero_device)
 endif()
 
+set(aero_bin "${PROJECT_SOURCE_DIR}/bin")
 # Для динамической сборки MinGW программы и тесты должны находить DLL без MSYS2 в PATH.
 if(MINGW AND NOT AERO_STATIC)
     get_filename_component(compiler_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
@@ -44,6 +45,8 @@ if(runtime_dlls)
     add_custom_target(bin-runtime
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${runtime_dlls} "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${aero_bin}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${runtime_dlls} "${aero_bin}"
         VERBATIM)
     add_dependencies(aero_settings bin-runtime)
     install(FILES ${runtime_dlls} DESTINATION bin)
@@ -53,6 +56,20 @@ else()
         add_dependencies(bin-runtime kokkos-runtime)
     endif()
 endif()
+# У каждого пресета свои файлы для CTest. В общем bin должны оказаться программы
+# выбранного пресета, даже когда после переключения не нужна повторная линковка.
+set(program_files)
+foreach(app IN LISTS aero_programs)
+    list(APPEND program_files "$<TARGET_FILE:${app}>")
+    add_custom_command(TARGET ${app} POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${aero_bin}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "$<TARGET_FILE:${app}>" "${aero_bin}"
+        VERBATIM)
+endforeach()
+add_custom_target(programs ALL
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${aero_bin}"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${program_files} "${aero_bin}"
+    DEPENDS ${aero_programs} VERBATIM)
 add_custom_target(publish-programs
     COMMAND "${CMAKE_COMMAND}" --install "${PROJECT_BINARY_DIR}" --prefix "${PROJECT_BINARY_DIR}/publish"
     DEPENDS programs USES_TERMINAL VERBATIM)

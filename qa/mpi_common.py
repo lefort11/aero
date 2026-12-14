@@ -10,8 +10,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def program(name):
-    """По умолчанию используем сборку machine, для другого пресета задайте AERO_BIN."""
-    directory = Path(os.environ.get("AERO_BIN", ROOT / "build/cmake/machine/bin"))
+    """По умолчанию используем программы из bin последней сборки."""
+    directory = Path(os.environ.get("AERO_BIN", ROOT / "bin"))
     return directory.resolve() / (name + (".exe" if os.name == "nt" else ""))
 
 

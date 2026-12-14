@@ -115,7 +115,7 @@ aero main:Equations=Linear linear:ux0=-10
 
 Для пресетов нужен CMake 3.30 или новее. Для сборки всех семи программ в Linux выполните `cmake --workflow --preset linux-cpu-release`. GNU Make автоматически использует все доступные логические ядра. Для CUDA используйте `linux-cuda-release`, для HIP — `linux-hip-release`. В Windows пресеты `windows-cpu-release` и `windows-cuda-release` используют Ninja. У каждого варианта CPU, CUDA и HIP есть [отладочная конфигурация](cmake/README.md#отладочные-сборки) с суффиксом `-debug` вместо `-release`.
 
-Для настройки под свою машину скопируйте [cmake/Machine.cmake](cmake/Machine.cmake) в `cmake/Machine.local.cmake` и выполните `cmake --workflow --preset machine`. Программы появятся в `build/cmake/machine/bin`. Для отладки используйте `cmake --workflow --preset machine-debug` и `ctest --preset machine-debug -L unit`. По умолчанию CMake ищет MPI автоматически. [Настройка компиляторов, MPI и запуск тестов](cmake/README.md).
+Для настройки под свою машину скопируйте [cmake/Machine.cmake](cmake/Machine.cmake) в `cmake/Machine.local.cmake` и выполните `cmake --workflow --preset machine`. Семь программ появятся в `./bin`. Для отладки используйте `cmake --workflow --preset machine-debug` и `ctest --preset machine-debug -L unit`. По умолчанию CMake ищет MPI автоматически. [Настройка компиляторов, MPI и запуск тестов](cmake/README.md).
 
 ## Сборка для CPU и GPU
 
@@ -126,9 +126,9 @@ cmake --workflow --preset machine
 ctest --preset machine
 ```
 
-В Windows для CUDA используйте `cmake --workflow --preset windows-cuda-release`. Нужны MSYS2 MinGW64, Ninja, CUDA Toolkit 12 и инструменты Visual C++ x64. CMake распаковывает Clang и LLD из `third_party/mingw-llvm` в каталог сборки. Готовый решатель находится в `build/cmake/cuda/bin/aero.exe`. В Linux для NVIDIA нужен nvcc, для AMD нужны hipcc и ROCm.
+В Windows для CUDA используйте `cmake --workflow --preset windows-cuda-release`. Нужны MSYS2 MinGW64, Ninja, CUDA Toolkit 12 и инструменты Visual C++ x64. CMake распаковывает Clang и LLD из `third_party/mingw-llvm` в каталог сборки. Готовый решатель находится в `bin/aero.exe`. В Linux для NVIDIA нужен nvcc, для AMD нужны hipcc и ROCm.
 
-Список `AERO_CUDA_ARCHITECTURES` по умолчанию равен `"86;89"`. Для одной архитектуры укажите, например, `aero_default(AERO_CUDA_ARCHITECTURES "89")` в `cmake/Machine.local.cmake`. Для HIP предусмотрен параметр `AERO_HIP_ARCH`.
+По умолчанию `AERO_CUDA_ARCHITECTURES=AUTO`. CMake определяет архитектуры установленных GPU через `nvidia-smi` и компилирует каждую один раз. [Ручная настройка и сборка без GPU](cmake/README.md#выбор-архитектуры-и-время-сборки-cuda). Для другой карты укажите, например, `aero_default(AERO_CUDA_ARCHITECTURES "89")` в `cmake/Machine.local.cmake`. Для HIP предусмотрен параметр `AERO_HIP_ARCH`.
 
 В Release код CPU собирается с `-O3 -march=native -ffp-contract=on`. Для переноса сборки на другой процессор задайте `AERO_NATIVE OFF`. Режим `AERO_LTO AUTO` включает межмодульную оптимизацию при поддержке компилятором и компоновщиком. В Windows CUDA с LLD она отключена.
 

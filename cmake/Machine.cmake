@@ -30,7 +30,7 @@ aero_default(AERO_CXX "")                    # CXX или системный C++
 aero_default(AERO_GPU_COMPILER "")           # clang++, nvcc или hipcc
 aero_default(AERO_CUDA_HOST_COMPILER "")     # Linux, только для nvcc. Пусто — автоматический выбор
 aero_default(AERO_CUDA_ROOT "")              # CUDA Toolkit, в Windows по умолчанию CUDA 12
-aero_default(AERO_CUDA_ARCHITECTURES "86;89")
+aero_default(AERO_CUDA_ARCHITECTURES AUTO)  # AUTO, "86" или список, например "86;89"
 aero_default(AERO_HIP_ARCH gfx906)
 
 # Оптимизация CPU в Release. С AERO_NATIVE=OFF сборку можно перенести на другой CPU.
@@ -52,4 +52,5 @@ aero_default(AERO_GPU_DEBUG_FLAGS "-O0;-g")
 aero_default(AERO_NVCC_DEBUG_FLAGS "-G")
 aero_default(AERO_CLANG_CUDA_FLAGS "-ffp-contract=fast")
 aero_default(AERO_NVCC_FLAGS "--fmad=true;--extended-lambda;--expt-relaxed-constexpr")
+aero_default(AERO_NVCC_FACES_FLAGS "--split-compile=0") # Для самого тяжёлого файла device_work_faces.cpp
 aero_default(AERO_HIP_FLAGS "")
