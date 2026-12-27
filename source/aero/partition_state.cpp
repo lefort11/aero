@@ -26,7 +26,11 @@ void PartitionState::prepare(const RunSettings& run, const MeshPartition& part, 
     }
     const auto* selected_nodes = world.size == 1 ? nullptr : &selection;
     current = read_initial(part.mesh, run.gamma, input, run.directories.input, nullptr, selected_nodes,
-                           run.background, &run.input_warnings, run.mach, &initial_checkpoint);
+                           run.background, &run.input_warnings, run.mach, &initial_checkpoint
+#ifdef AERO_HAS_ROTATION
+                           ,run.rotation_blocks.empty()?std::string{}:run.rotation_blocks.front().name
+#endif
+                           );
     if (!initial_checkpoint.empty()) {
         // Загрузчик recovery запишет представителей сразу в расчётной нумерации.
         initial.resize(value_count);

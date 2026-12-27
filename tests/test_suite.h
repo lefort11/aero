@@ -28,8 +28,9 @@ void expect_error(const Work& work, const std::string& part, const char* missing
     throw std::runtime_error(missing);
 }
 
-// Выполняет проверки независимо и печатает итог в прежнем формате данного набора.
-inline int run_tests(const TestSuite& suite, const char* summary) {
+// Запускает suite, возвращает число ошибок. Для тестов устройств останавливаемся
+// после первого исключения, поскольку очередь GPU уже может быть недоступна.
+inline std::size_t test_failures(const TestSuite& suite,bool stop_on_error) {
     std::size_t failed = 0;
     for (const auto& test : suite) {
         try {
@@ -38,9 +39,25 @@ inline int run_tests(const TestSuite& suite, const char* summary) {
         } catch (const std::exception& error) {
             ++failed;
             std::cerr << "FAIL " << test.first << ": " << error.what() << '\n';
+            if (stop_on_error) break;
         }
     }
+    return failed;
+}
+
+// Выполняет все проверки suite и печатает итог с подписью summary.
+// Возвращает код процесса, ненулевой при любой ошибке.
+inline int run_tests(const TestSuite& suite, const char* summary) {
+    const auto failed=test_failures(suite,false);
     std::cout << suite.size() - failed << '/' << suite.size() << summary << '\n';
     return failed ? 1 : 0;
+}
+
+// Проверяет suite до первой ошибки. При успехе печатает имя модуля name
+// и число проверенных устройств devices. Возвращает код завершения набора.
+inline int run_device_tests(const TestSuite& suite,const char* name,int devices) {
+    if (test_failures(suite,true)) return 1;
+    std::cout<<suite.size()<<' '<<name<<" tests passed; GPU devices tested: "<<devices<<'\n';
+    return 0;
 }
 }

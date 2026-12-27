@@ -15,6 +15,7 @@ def check_cli(args, work):
     case = work / "cli"
     shutil.copytree(ROOT / "qa/cases/pulse_1d", case)
     aero = args.aero.resolve()
+    # Запускает процесс с указанными аргументами для проверки команд управления.
     def launch(arguments):
         return subprocess.run(arguments, cwd=case, capture_output=True, text=True, errors="replace", timeout=45)
 
@@ -57,6 +58,7 @@ def check_cfl_inputs(args, work):
         (dict(cfl_num_steps="1.5"), False), (dict(cfl_coeff="nan"), False),
         (dict(cfl_max="1e999"), False), (dict(cfl_init=".25x"), False),
     ]
+    # Формирует записи настроек для проверки изменений во время расчёта.
     def entries(values, live):
         keys = {"cfl_init": "cfl"} if live else {}
         return "".join(f"{keys.get(k, k)}={v}\n" for k, v in values.items())
@@ -101,8 +103,8 @@ def solver_command(args, case, parallel, mesh):
     run([args.meshdec, mesh, archive, "--target-ranks=2", "--compress"])
     cmd = [args.mpiexec, "-n", "2", args.aero]
     if args.devices:
-        (case / "cuda.txt").write_text(f"devices={args.devices}\n")
-        cmd.append("main:backend=cuda")
+        (case / "gpu.txt").write_text(f"devices={args.devices}\n")
+        cmd.append("main:backend=gpu")
     return cmd, archive
 
 
@@ -121,6 +123,7 @@ def check_steady_steps(args, work, parallel):
             "main:reconstruction=first_order", "main:report_every=1",
             "implicit:steady_tol=1e-15", "implicit:simplified_newton=on", "implicit:jacobian_update_every=3"]
 
+    # Проверяет реакцию на команду в одной фазе расчёта, включая ожидаемый отказ.
     def phase(start, command, expected, initial="off", reject=False):
         (dest / "control.txt").write_text(command)
         options = [f"implicit:local_time_step={initial}", f"implicit:steady_max_steps={start + 3}"]
@@ -154,6 +157,7 @@ def check_steady_steps(args, work, parallel):
     print(f"OK live steady time steps, limits and recovery, MPI={parallel}", flush=True)
 
 
+# Проверяет управление расчётом для выбранной схемы и режима запуска.
 def check(args, work, parallel, scheme):
     case = work / f"{parallel}-{scheme}"
     case.mkdir()

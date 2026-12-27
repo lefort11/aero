@@ -108,7 +108,7 @@ def check_models(case, args):
         text = f"model={kind}\n{settings}\n"
         if kind != "RANS":
             text += "subgridscale=sla\n"
-        scheme = ("main:reconstruction=mpweno5", "main:euler_solver=roe", "scheme:stencil_geometry=ijk")
+        scheme = ("main:reconstruction=mpweno5", "main:riemann_solver=roe", "scheme:stencil_geometry=ijk")
         options = (*scheme, "main:final_time=.002", "gas:reynolds=1000",
                    "main:time_scheme="+("bdf1" if kind=="DDES" else "ssprk3"))
         model.write_text(text)

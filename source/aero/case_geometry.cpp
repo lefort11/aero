@@ -1,5 +1,10 @@
 #include "../parallel/backend.h"
 #include "case_geometry.h"
+#include "mpi_periodic_detail.h"
+#include "../reconstruction/scheme.h"
+#ifdef AERO_HAS_ROTATION
+#include "../io/history/settings.h"
+#endif
 #include "startup.h"
 #include "../explicit/explicit.h"
 #ifdef AERO_WITH_KOKKOS_GPU
@@ -24,19 +29,48 @@ void show_single_mesh(const RunSettings& run, const Mesh& mesh) {
     show_boundary_labels(mesh);
 }
 
-// Выбирает карту для одного процесса. При отсутствии CUDA расчёт продолжится на CPU.
+#ifdef AERO_HAS_ROTATION
+// Проверяет граничные условия сетки размерности dimension и создаёт кинематику
+// для локальной части блока. Только нулевой ранг печатает данные движения.
+// При нулевом omega геометрия границы нужна только для запрошенного момента.
+rotation::Geometry* prepare_rotation(const RunSettings& run, unsigned dimension,
+                                     int rank, CaseGeometry& geometry) {
+    if (run.rotation_blocks.empty()) return nullptr;
+    if (dimension<2) throw MeshError("rotation requires a 2D or 3D mesh");
+    if (geometry.periodic()) throw MeshError("rotation: translational periodic boundaries are unsupported");
+    rotation::validate_boundaries(geometry.boundaries.patches,dimension);
+    const auto& block=run.rotation_blocks.front();
+    geometry.motion.reset(new rotation::Geometry(block));
+    if (!rank) std::cout << "Rotation block " << block.name << ", omega = " << block.omega
+                               << " (absolute velocity in rotating axes)\n";
+    bool axial=false;
+    for (const auto& zone:run.output_zones) if (zone.monitor) {
+        axial|=history::requests_torque(zone.variables);
+        geometry.motion->need_moments|=history::requests_moment_vector(zone.variables);
+    }
+    if (run.viscosity.law!="off") {
+        geometry.motion->need_moments|=axial;
+        geometry.motion->need_stress=geometry.motion->need_moments;
+    }
+    return geometry.motion->moving() || axial || geometry.motion->need_moments ? geometry.motion.get() : nullptr;
+}
+#endif
+
+}
+
+// Выбирает карту для одного процесса. При отсутствии GPU расчёт продолжится на CPU.
 void select_single_device(RunSettings& run) {
     if (!run.use_cuda) {
         return;
     }
     const int device_count = ExplicitIntegrator::cuda_device_count();
     if (device_count == 0) {
-        std::cout << "CUDA unavailable; running on CPU.\n";
+        std::cout << gpu_backend_label << " unavailable; running on CPU.\n";
         run.use_cuda = false;
         return;
     }
     if (run.devices.size() != 1) {
-        throw std::invalid_argument("One calculation uses one GPU. Select one device in cuda.txt.");
+        throw std::invalid_argument("One calculation uses one GPU. Select one device in gpu.txt or cuda.txt.");
     }
     const int device = run.devices.front();
     if (device >= device_count) {
@@ -45,7 +79,6 @@ void select_single_device(RunSettings& run) {
 #ifdef AERO_WITH_KOKKOS_GPU
     gpu::checked(gpu::select(device));
 #endif
-}
 }
 
 // Возвращает false, если пользователю нужно заполнить созданный файл граничных условий.
@@ -81,21 +114,49 @@ bool prepare_case_geometry(RunSettings& run, const MeshPartition& partition, con
         }
         select_single_device(run);
     }
+    rotation::Geometry* motion=nullptr;
+    MedianPieces* pieces=nullptr;
+    // Одинаковое построение для обычной сетки и обоих видов периодики.
+    const auto build_dual=[&] { geometry.dual.reset(new MedianDual(partition.mesh,motion,pieces)); };
     world.local([&] {
-        const BoundaryTemperature temperature{{run.gamma, run.mach, run.reference_phi, run.reference_theta},
-                                               run.background.rho, run.background.p,
-                                               {run.background.velocity[0],run.background.velocity[1],run.background.velocity[2]}};
-        geometry.boundaries = read_case_boundaries(run.boundary_path, physical, run.background.active(),
-                                                   &run.input_warnings, temperature, run.ambient, run.mach_inf);
+        geometry.boundaries=read_case_boundaries(run,physical,&run.input_warnings);
         if (single && run.directories.interactive) {
             std::cout << "Accepted boundary settings\n" << settings_text(run.boundary_path);
         }
-        geometry.dual.reset(new MedianDual(partition.mesh));
+#ifdef AERO_HAS_ROTATION
+        motion=prepare_rotation(run,mesh.dimension,world.rank,geometry);
+#endif
+#ifdef AERO_HAS_PETROVGALERKIN
+        if (world.size==1 && is_sparse_pg(run.reconstruction.scheme)) {
+            geometry.pieces.reset(new MedianPieces);
+            pieces=geometry.pieces.get();
+        }
+#endif
+        if (!geometry.boundaries.sectors.empty())
+            prepare_sector_settings(run,geometry);
+        // На обычной сетке не добавляем согласование между процессами.
+        if (!geometry.periodic() && !geometry.sector) build_dual();
     });
-    if (geometry.periodic()) {
-        geometry.seam =
-            partition_periodic(partition, geometry.dual->view(), geometry.boundaries.periodic_pairs, world);
-    }
+    if (!geometry.periodic() && !geometry.sector) return true;
+
+    // Сначала проверяем соответствие узлов, рёбер и граней. Для этого нужны
+    // только исходные координаты и связность, включая грани на других рангах.
+    const auto& pairs=geometry.boundaries.periodic_pairs;
+    periodic_mpi::FaceChecks checks(partition,geometry.sector ? geometry.boundaries.sectors : pairs);
+    periodic_mpi::PeriodicLinks periodic;
+    periodic_mpi::SectorLinks sector;
+    if (geometry.sector)
+        sector=periodic_mpi::match_sector(partition,*geometry.sector,world,checks);
+    else
+        periodic=periodic_mpi::prepare_periodic(partition,pairs,world,checks);
+
+    // Обходим ячейки один раз в исходной нумерации. Для замыкания и проверки
+    // площадок нужны раздельные вклады двух сторон даже у рёбер-петель.
+    world.local(build_dual);
+    if (geometry.sector)
+        periodic_mpi::assemble_sector(run,partition,world,geometry,sector,checks);
+    else
+        geometry.seam=periodic_mpi::partition_periodic(partition,geometry.dual->view(),pairs,world,periodic,checks);
     return true;
 }
 

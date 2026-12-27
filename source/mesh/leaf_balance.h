@@ -8,6 +8,10 @@ namespace aero {
 struct LeafCost {
     // Оценки вычислительной работы и объёма памяти листа.
     MeshIndex work, bytes;
+    MeshIndex storage; // Базовая стоимость архива для оценки вместимости GPU без надбавок за обработку.
+    // Исходная оценка work по объёму записей остаётся мерой вместимости
+    // даже после добавления к работе стоимости скользящих площадок.
+    LeafCost(MeshIndex base,MeshIndex memory):work(base),bytes(memory),storage(base) {}
 };
 // Процессы одной машины делят единый бюджет памяти для сетки.
 struct CpuNodeShare {

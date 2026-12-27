@@ -17,20 +17,21 @@ struct DecodeNodalGas {
         decode_nodal_gas(dimension,state,gamma,node,gas);
     }
 };
+// Заполняет кэш газа для пакета в очереди exec, включая опоры удалённых шаблонов.
+template<class Space>
+void decode_batch(const Space& exec,const FaceBatch& batch) {
+    const auto& g=batch.geometry;
+    for_indices(exec,"Aero: nodal gas",g.packed.state_nodes,
+                DecodeNodalGas{g.dim,g.options.gamma,batch.state,g.packed.gas});
+}
+
 // Выбирает ядро один раз на пакет.
 // Номер отказа записывается по адресу исполнителя. MPI-диагностику формирует вызывающая сторона.
 template<class Space>
 void compute_flux_batch(const Space& exec, const FaceBatch& input, Index* bad) {
     FaceBatch batch = input;
-    const auto& packed = batch.geometry.packed;
     dispatch_face_fluxes(batch, [&] {
-        // Ядру нужны только поля узлов. Передаём адреса и два параметра газа,
-        // чтобы nvcc не включал в параметры ядра всю геометрию рёбер.
-        const unsigned gas_dimension = batch.geometry.dim;
-        const double gamma = batch.geometry.options.gamma;
-        const double* state = batch.state;
-        EulerState* gas = packed.gas;
-        for_indices(exec,"Aero: nodal gas",packed.state_nodes,DecodeNodalGas{gas_dimension,gamma,state,gas});
+        decode_batch(exec,batch);
     }, [&] {
         face_kernels::compute_linear_fluxes(exec,batch,bad);
     }, [&] {

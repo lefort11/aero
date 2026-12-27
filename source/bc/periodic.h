@@ -1,9 +1,12 @@
 #ifndef AERO_PERIODIC_H
 #define AERO_PERIODIC_H
 #include "bc.h"
+#include "../mesh/turn.h"
+#include "sector_image.h"
 #include "../cv/cv.h"
 #include "../reconstruction/reconstruction.h"
 #include <array>
+#include <map>
 
 namespace aero {
 // Каждая запись описывает расчётное ребро, ориентированное как исходный представитель.
@@ -27,6 +30,24 @@ struct PeriodicView {
     const CvBoundary*
         boundary; // Только физические площадки. Поле node указывает номер степени свободы после склейки.
 };
+// Геометрическое соответствие срезов в исходных номерах до нумерации MPI.
+struct SectorMap {
+    // Образ одной узловой степени свободы на другом срезе.
+    struct Mate {
+        MeshIndex id; // Номер парной вершины в файле сетки.
+        int rank; // Владелец парного узла.
+        int step; // +1 от patch к pair, −1 обратно, 0 на оси вращения.
+    };
+    std::map<MeshIndex,Mate> nodes; // Содержит только собственные узлы срезов.
+    PeriodicPair pair; // Ось, центр и принятый угол поворота от patch к pair.
+    double tolerance=0.; // Допуск совмещения точек в единицах длины сетки.
+
+    // Возвращает преобразование вектора на целое число шагов сектора.
+    rotation::Turn turn(int steps) const {
+        const double a=steps*pair.angle*(std::acos(-1.)/180.);
+        return {pair.axis,std::sin(a),std::cos(a)};
+    }
+};
 namespace periodic_detail {
 // Выбирает геометрический допуск сопоставления периодических участков.
 double match_tolerance(const std::vector<PeriodicPair>& pairs, double requested = 0);
@@ -37,6 +58,15 @@ bool compatible_areas(const Coordinate& a, const Coordinate& b);
 // с расчётным узлом; это относится и к исходным вершинам в начале массива.
 Mesh periodic_stencil_cover(const Mesh&, const std::vector<MeshIndex>& node_dof, MeshIndex count,
                             double tolerance, unsigned rings, std::vector<MeshIndex>& field);
+// Геометрический образ узла нужен лишь до отбора реально используемых строк шаблона.
+struct SectorDonor {
+    MeshIndex node; // Местный номер в сетке подготовки.
+    int step; // Число поворотов из исходного положения.
+};
+// Продолжает сетку на rings слоёв вокруг стыка. Пары заданы в местных номерах,
+// donors получает только образы, идущие после исходных вершин сетки.
+Mesh sector_stencil_cover(const Mesh&,const SectorMap&,const std::vector<std::pair<MeshIndex,MeshIndex>>&,
+                          unsigned rings,std::vector<SectorDonor>& donors);
 // Строит и хранит периодическое объединение узлов, рёбер и контрольных объёмов.
 class PeriodicDomain {
 public:

@@ -46,9 +46,11 @@ def sod_contact(gamma, rho_l, p_l, rho_r, p_r):
     g = (gamma - 1) / (gamma + 1)
     exponent = (gamma - 1) / (2 * gamma)
 
+    # Возвращает скорость за волной разрежения для давления p.
     def fan_velocity(p):
         return 2 * c_l / (gamma - 1) * (1 - (p / p_l) ** exponent)
 
+    # Возвращает скорость за ударной волной для давления p.
     def shock_velocity(p):
         return (p - p_r) * sqrt(2 / ((gamma + 1) * rho_r * (p + g * p_r)))
 

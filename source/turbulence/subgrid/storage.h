@@ -20,12 +20,15 @@ class NodeScaleStorage {
     void compact_centers(NodeScale& g,MeshIndex cell_count);
     std::vector<double> length_,tilt_; // Статические длины и рабочий VTM хоста.
 public:
+    // Приписывает геометрию очередной сетки после base узлов. Ореолы шаблонов
+    // между сетками получают пустые строки. Индексы центров локальны для строки.
+    void append(NodeScale& target,const NodeScale& source,MeshIndex base,MeshIndex rows);
     // Вычисляет постоянные признаки узлов и рёбер до построения списков центров.
     void prepare_zone(NodeScale&,LesSettings&,const std::string&,const MeshPartition&,
                       const PeriodicPartition*,const Processes&,residual_detail::Surface*);
     // Строит геометрию в расчётном базисе с учётом периодических копий и MPI.
     void prepare(NodeScale&,const MeshPartition&,const PeriodicPartition*,const ResidualFrame&,
-                 const Processes&,Scale,MeshIndex rows,bool ddes);
+                 const Processes&,Scale,MeshIndex rows,bool ddes,bool compact=true);
     // Выделяет VTM лишь для SLA с включённым датчиком, включая узлы обмена.
     void host_work(NodeScale& g,MeshIndex nodes,bool vtm) {
         if (vtm) tilt_.resize(nodes);

@@ -9,6 +9,31 @@ function(aero_probe_nvcc host)
     set(diagnostics "${messages}" PARENT_SCOPE)
 endfunction()
 
+# Проверяет параметры device_work_faces.cpp на выбранной связке nvcc и G++.
+# В output возвращает список флагов. Пробное ядро запускает также компилятор
+# устройства, поскольку в некоторых сборках CUDA именно llc отвергает split-compile.
+function(aero_nvcc_faces_flags output)
+    set(flags ${AERO_NVCC_FACES_FLAGS})
+    set(serial_flags ${flags})
+    list(FILTER serial_flags EXCLUDE REGEX "^--?split-compile=[0-9]+$")
+    if(NOT "${flags}" STREQUAL "${serial_flags}")
+        set(probe "${PROJECT_BINARY_DIR}/CMakeFiles/AeroNvccFaces")
+        file(WRITE "${probe}.cu" "__global__ void probe(int *p) { p[threadIdx.x] = 1; }\n")
+        file(WRITE "${probe}.log" "")
+        aero_probe_nvcc("${nvcc_host}" ${nvcc_include} ${AERO_NVCC_FLAGS} ${flags})
+        if(NOT result EQUAL 0)
+            # Не скрываем ошибку, которая воспроизводится и без распараллеливания.
+            aero_probe_nvcc("${nvcc_host}" ${nvcc_include} ${AERO_NVCC_FLAGS} ${serial_flags})
+            if(NOT result EQUAL 0)
+                message(FATAL_ERROR "CUDA compilation failed without --split-compile. See ${probe}.log\n${diagnostics}")
+            endif()
+            message(STATUS "Aero CUDA: disabling unsupported --split-compile (see ${probe}.log)")
+            set(flags ${serial_flags})
+        endif()
+    endif()
+    set(${output} "${flags}" PARENT_SCOPE)
+endfunction()
+
 # В старых заголовках CUDA отсутствует noexcept у ряда функций из новых glibc.
 # Меняем только объявления, на которые указал nvcc, в локальной копии для этой сборки.
 function(aero_cuda_math_headers output)
@@ -38,9 +63,19 @@ function(aero_cuda_math_headers output)
     set(${output} "-I${dir}" PARENT_SCOPE)
 endfunction()
 
+# Выбирает совместимый компилятор для хостовой части кода NVCC.
 function(aero_select_nvcc_host)
     set(probe "${PROJECT_BINARY_DIR}/CMakeFiles/AeroNvccHost")
-    file(WRITE "${probe}.cu" "#include <cuda_runtime.h>\nint main() { return 0; }\n")
+    file(WRITE "${probe}.cu" "#include <cuda_runtime.h>\n")
+    if(AERO_REQUIRE_ARM64)
+        # nvcc может выбрать другой компилятор хоста, в том числе через CUDAHOSTCXX.
+        file(APPEND "${probe}.cu" [=[
+#if !defined(__CUDA_ARCH__) && (!defined(__aarch64__) || !defined(__LP64__))
+#error An AArch64 CUDA host compiler is required
+#endif
+]=])
+    endif()
+    file(APPEND "${probe}.cu" "int main() { return 0; }\n")
     file(WRITE "${probe}.log" "nvcc: ${AERO_GPU_COMPILER}\n")
 
     # Явно заданный компилятор не заменяем при ошибке.

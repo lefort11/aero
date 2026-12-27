@@ -1,12 +1,11 @@
 """Сравнивает компактные источники с записью примитивов в штатном расчёте."""
-import argparse
 import math
 import shutil
 import struct
 from pathlib import Path
 
 from fwh import plane
-from mpi_common import ROOT, mpi_workspace
+from mpi_common import fwh_arguments, ROOT, mpi_workspace
 from mpi_geometry import run
 
 
@@ -88,7 +87,7 @@ def check(work,args,linear):
         """Пересчитывает все выбранные серии на одной временной сетке."""
         controls = work/"fwh.txt"
         settings = (f"[fwh]\nc0=1000\nmach={speed/1000}\ndirection=0 1 0\ndt=.0005\nterms={terms}\n"
-                    + ("backend=cuda\ndevices="+args.devices+"\n" if args.gpu else "backend=cpu\n")
+                    + ("backend=gpu\ndevices="+args.devices+"\n" if args.gpu else "backend=cpu\n")
                     + f"omp_ntr={threads}\n")
         for loc in ("cell","node"):
             for key in keys:
@@ -155,19 +154,7 @@ def check(work,args,linear):
 
 
 if __name__=="__main__":
-    parser=argparse.ArgumentParser(description=__doc__)
-    for key in ("aero","fwh","meshdec"):
-        parser.add_argument("--"+key,type=Path,required=True)
-    parser.add_argument("--gpu",action="store_true")
-    parser.add_argument("--no-openmp",action="store_true")
-    parser.add_argument("--mpi",action="store_true")
-    parser.add_argument("--mpiexec",default="mpiexec")
-    parser.add_argument("--devices")
-    args=parser.parse_args()
-    if args.devices is None:
-        args.devices="0,1" if args.mpi else "0"
-    elif not args.mpi:
-        args.devices=args.devices.split(",")[0]
+    args = fwh_arguments(__doc__)
     with mpi_workspace("fwh-terms-") as directory:
         for linear in (False,True):
             check(Path(directory)/str(linear),args,linear)

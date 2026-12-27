@@ -4,6 +4,7 @@
 #include "../timestep/local_step_mode.h"
 #include "utf8_label.h"
 #include <cctype>
+#include <set>
 #include <fstream>
 #include <cmath>
 #include <locale>
@@ -11,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace aero {
 namespace settings_detail {
@@ -49,6 +51,100 @@ inline double parse_local_step_ratio(const std::string& text, const std::string&
 inline std::string trim(const std::string& s) {
     const auto first = s.find_first_not_of(" \t\r\n");
     return first == std::string::npos ? "" : s.substr(first, s.find_last_not_of(" \t\r\n") - first + 1);
+}
+
+// Правило разделителя в путях обычной постановки, FW-H и начального поля.
+enum class Separator { Automatic, Included, Append };
+
+// Возвращает путь относительно directory. Абсолютный path, включая букву
+// диска Windows, сохраняется независимо от формата входного файла.
+inline std::string resolve(const std::string& directory,const std::string& path,
+                           Separator separator=Separator::Automatic) {
+    if (directory.empty() || path.empty() || path.front()=='/' || path.front()=='\\' ||
+        (path.size()>1 && path[1]==':')) return path;
+    if (separator==Separator::Included || (separator==Separator::Automatic &&
+        (directory.back()=='/' || directory.back()=='\\'))) return directory+path;
+    return directory+"/"+path;
+}
+
+// Нормирует axis на месте. Возвращает false для вырожденной оси,
+// оставляя диагностику с именем входного параметра вызывающему коду.
+template<class Vector>
+inline bool normalize_axis(Vector& axis) {
+    const double length=coordinate_length(axis);
+    if (!(length>0.) || !std::isfinite(length)) return false;
+    for (double& value:axis) value/=length;
+    return true;
+}
+
+// Разбирает три компоненты value в порядке ввода. read задаёт правила
+// чтения одной компоненты, where и extra уточняют ошибку лишнего токена.
+template<class Vector,class Read>
+inline Vector read_triple(const std::string& value,const std::string& where,const char* extra,const Read& read) {
+    std::istringstream input(value);
+    input.imbue(std::locale::classic());
+    Vector result{};
+    for (double& component:result) component=read(input);
+    std::string token;
+    if (input>>token) throw std::invalid_argument(where+extra);
+    return result;
+}
+
+// Читает три отдельных конечных числа из value, сохраняя сообщения
+// missing и extra исходного формата и обозначение строки where.
+template<class Vector>
+inline Vector token_vector(const std::string& value,const std::string& where,const char* missing,const char* extra) {
+    return read_triple<Vector>(value,where,extra,[&](std::istream& input) {
+        std::string token;
+        if (!(input>>token)) throw std::invalid_argument(where+missing);
+        return finite_real(token,where);
+    });
+}
+
+// Оставляет пустые элементы для диагностики, допускает запятую внутри кавычек.
+template<class Visit>
+inline void visit_comma_list(const std::string& value, const Visit& visit) {
+    bool quoted=false;
+    std::size_t start=0;
+    for (std::size_t i=0;i<=value.size();++i) {
+        if (i<value.size() && value[i]=='"') quoted=!quoted;
+        if (i==value.size() || (!quoted && value[i]==',')) {
+            visit(trim(value.substr(start,i-start)));
+            start=i+1;
+        }
+    }
+}
+
+// Возвращает элементы списка в исходном порядке для настроек, хранящих сами строки.
+inline std::vector<std::string> comma_list(const std::string& value) {
+    std::vector<std::string> items;
+    visit_comma_list(value, [&](std::string token) { items.push_back(std::move(token)); });
+    return items;
+}
+
+// Проверяет номера устройств и сохраняет порядок назначения рангов. В FW-H допустимы также пробелы.
+inline std::vector<int> device_ids(const std::string& value, const std::string& where, bool allow_spaces = false) {
+    std::vector<int> result;
+    std::set<int> used;
+    // Разрешены только десятичные номера в диапазоне int без знака и повторов.
+    const auto append = [&](const std::string& token) {
+        int id;
+        std::istringstream stream(token);
+        stream.imbue(std::locale::classic());
+        if (token.find_first_not_of("0123456789") != std::string::npos || !(stream >> id) || !stream.eof())
+            throw std::invalid_argument(where + ": invalid GPU device ID '" + token + "'");
+        if (!used.insert(id).second)
+            throw std::invalid_argument(where + ": duplicate device " + token);
+        result.push_back(id);
+    };
+    if (allow_spaces) {
+        visit_comma_list(value, [&](const std::string& group) {
+            std::istringstream input(group);
+            std::string token;
+            while (input >> token) append(token);
+        });
+    } else visit_comma_list(value, append);
+    return result;
 }
 
 // Удаляем комментарии только вне кавычек. Обратная косая черта в пути Windows остаётся частью пути.

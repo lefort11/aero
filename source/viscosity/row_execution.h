@@ -1,9 +1,7 @@
 #pragma once
 #include "../parallel/device_affine_aes.h"
 #include "transport.h"
-#ifdef AERO_HAS_TURBULENCE
 #include "../turbulence/diffusion_geometry.h"
-#endif
 
 namespace aero {
 namespace viscosity {
@@ -22,11 +20,13 @@ struct MatrixAssembly {
     template<class Work>
     void run(const char* name, Index count, const Work& work) const { for_indices(exec,name,count,work); }
 
-    // Каждая пара «узел, переменная» отвечает за собственный столбец.
+    // Весь блок CPU использует одну загрузку геометрии, GPU обрабатывает
+    // по одному столбцу на поток, сохраняя параллелизм на малых сетках.
     void columns(const viscosity::Jacobian& v) const {
-        const unsigned width = v.aes.dim + 2;
-        for_indices(exec,"Aero: viscous Jacobian columns",v.aes.node_count*width,KOKKOS_LAMBDA(Index k) {
-            v.assemble_column(k/width,static_cast<unsigned>(k%width));
+        constexpr unsigned capacity=std::is_same<Space,Kokkos::DefaultHostExecutionSpace>::value ? 5 : 1;
+        const unsigned lanes=capacity==1 ? v.aes.dim+2 : 1;
+        for_indices(exec,"Aero: viscous Jacobian columns",v.aes.node_count*lanes,KOKKOS_LAMBDA(Index k) {
+            v.assemble_column<capacity>(k/lanes,static_cast<unsigned>(k%lanes));
         });
     }
     // Собирает столбцы поэлементно для гексаэдров и координатной схемы.
@@ -62,7 +62,6 @@ struct MatrixAssembly {
     }
 };
 
-#ifdef AERO_HAS_TURBULENCE
 // Снимок живёт ровно один обход элементов. Его обновляем и при повторной
 // сборке на том же газе, так как предыдущая сборка уже записала невязку.
 template<class Space>
@@ -106,7 +105,6 @@ void subgrid(const Space& exec,const viscosity::Operator& g) {
     if (!ddes || !std::is_same<Space,Kokkos::DefaultHostExecutionSpace>::value)
         for_indices(exec,"Aero: nodal filter",g.row_count,KOKKOS_LAMBDA(Index i){g.gather_filter<ddes>(i);});
 }
-#endif
 // Собирает компоненты вязкой невязки по размерности газа в операторе.
 template<viscosity::Operator::Gradients mode,class Space>
 void viscous_rows(const Space& exec, const viscosity::Operator& g) {
@@ -115,7 +113,6 @@ void viscous_rows(const Space& exec, const viscosity::Operator& g) {
     });
 }
 
-#ifdef AERO_HAS_TURBULENCE
 // После чтения градиентов газом в том же потоке исполнения записываем
 // диффузионные вклады SA. Сборка по узлам завершается до новой плитки AES.
 template<class Space>
@@ -129,7 +126,6 @@ void stage_sa_diffusion(const Space& exec,const Operator& g,const GradientTile& 
         work.accumulate(g,g.gradient_slices[tile.first_slice+k]);
     });
 }
-#endif
 
 // Одним и тем же обходом продолжаем вязкие суммы для всех форм элементов.
 template<class Space>
@@ -140,9 +136,7 @@ void assemble_tiles(const Space& exec,const Operator& g) {
             // сумму продолжаем с той же границы, включая последнюю неполную плитку.
             g.assemble_slice(g.gradient_slices[tile.first_slice+k],tile.first_vertex);
         });
-#ifdef AERO_HAS_TURBULENCE
         if (g.stages_sa_diffusion()) stage_sa_diffusion(exec,g,tile);
-#endif
     });
 }
 
@@ -150,26 +144,19 @@ void assemble_tiles(const Space& exec,const Operator& g) {
 template<class Space>
 void evaluate(const Space& exec,const Operator& g,const double* state,const EulerState* cached,
               Evaluation phase,bool update_gas) {
-#ifdef AERO_HAS_TURBULENCE
     if (phase==Evaluation::FinishNodeFilter) {
         for_indices(exec,"Aero: nodal SLA",g.row_count,KOKKOS_LAMBDA(Index n){g.finish_node_filter(n);});
         return;
     }
-#endif
     const viscosity::EvaluationPlan work(phase);
     work.execute(g, update_gas, [&] {
         for_indices(exec,"Aero: viscous gas",g.node_count,KOKKOS_LAMBDA(Index i) { g.prepare_gas(i,state,cached); });
     }, [&] {
-#ifdef AERO_HAS_TURBULENCE
         if (g.c_des==0.) subgrid<false>(exec,g);
         else subgrid<true>(exec,g);
-#endif
     }, [&] {
-#ifdef AERO_HAS_TURBULENCE
         for_indices(exec,"Aero: SA eddy viscosity",g.node_count,KOKKOS_LAMBDA(Index i){g.prepare_sa_material(i);});
-#endif
     }, [&] {
-#ifdef AERO_HAS_TURBULENCE
         if (g.material_in_rows && work.rows) {
             material_in_rows(exec,g);
         } else if (g.material_nodes) {
@@ -177,7 +164,6 @@ void evaluate(const Space& exec,const Operator& g,const double* state,const Eule
             else cell_material<false>(exec,g);
         }
         else
-#endif
             for_indices(exec,"Aero: viscous material",g.cell_count,KOKKOS_LAMBDA(Index e){g.average_material(e);});
     }, [&](bool reuse_gradients) {
         using Mode=viscosity::Operator::Gradients;

@@ -2,14 +2,20 @@
 #define AERO_BC_H
 #include "../parallel/kernel_math.h"
 
-#include "../eulersolver/euler.h"
+#include "../riemannsolver/euler.h"
+#include "../turkel/preconditioner.h"
 
 namespace aero {
-enum class BoundaryType { Wall, Free, Periodic, SlipWall };
+enum class BoundaryType { Wall, Free, Periodic, SlipWall, Symmetry, RotationalPeriodic };
 // Давление действует на обе непроницаемые стенки. Только Wall закрепляет
 // касательную скорость и рабочую вязкость SA при включённой вязкости.
 AERO_HOST_DEVICE inline bool solid_wall(BoundaryType type) {
     return type==BoundaryType::Wall || type==BoundaryType::SlipWall;
+}
+// На плоскости симметрии нет относительного расхода. В отличие от поверхности
+// тела она не участвует в интегрировании сил и в поиске пристенных слоёв.
+AERO_HOST_DEVICE inline bool impermeable(BoundaryType type) {
+    return solid_wall(type) || type==BoundaryType::Symmetry;
 }
 enum class BoundaryMode { Pressure, NormalVelocity, Density };
 enum class BoundarySource { Current, Initial, Constant, Profile, Reference, InteriorPressure, Characteristic, ExternalScalar };
@@ -53,7 +59,7 @@ struct FreeBoundaryRules {
 // Отрицательные значения обозначают варианты стенки и периодическую метку.
 class BoundaryConfig {
     // Отрицательные коды специальных граничных условий.
-    enum : long long { Wall = -1, Periodic = -2, SlipWall = -3 };
+    enum : long long { Wall = -1, Periodic = -2, SlipWall = -3, Symmetry = -4, Sector = -5 };
     long long index_; // Номер комплекта free или код физической границы.
     // Создаёт компактное обозначение типа граничного условия.
     AERO_HOST_DEVICE explicit BoundaryConfig(long long index) : index_(index) {}
@@ -61,15 +67,28 @@ class BoundaryConfig {
 public:
     // Создаёт компактное обозначение типа граничного условия.
     AERO_HOST_DEVICE BoundaryConfig() : index_(Wall) {}
+    // Сохраняет положительное T_ст/T_amb в записи стенки без увеличения
+    // таблицы меток. На горячем пути обе стенки используют один тип Wall.
+    static BoundaryConfig isothermal_wall(double ratio);
+    // Отличает стенку с температурой от остальных физических условий.
+    AERO_HOST_DEVICE bool isothermal() const { return index_<Sector; }
+    // Возвращает T_ст/T_amb либо нуль при отсутствии условия Дирихле.
+    double wall_temperature() const;
     // Создаёт обозначение стенки с нулевым нормальным массовым потоком.
     AERO_HOST_DEVICE static BoundaryConfig slip_wall() { return BoundaryConfig(SlipWall); }
     // Создаёт обозначение периодического участка.
     AERO_HOST_DEVICE static BoundaryConfig periodic() { return BoundaryConfig(Periodic); }
+    // Возвращает код плоскости зеркальной симметрии.
+    AERO_HOST_DEVICE static BoundaryConfig symmetry() { return BoundaryConfig(Symmetry); }
+    // Возвращает код среза сектора, сопрягаемого с другим срезом поворотом.
+    AERO_HOST_DEVICE static BoundaryConfig sector() { return BoundaryConfig(Sector); }
     // Возвращает тип граничного условия из компактной записи.
     AERO_HOST_DEVICE BoundaryType type() const {
-        if (index_ == Wall)
+        if (index_ == Wall || isothermal())
             return BoundaryType::Wall;
         if (index_ == SlipWall) return BoundaryType::SlipWall;
+        if (index_ == Symmetry) return BoundaryType::Symmetry;
+        if (index_ == Sector) return BoundaryType::RotationalPeriodic;
         if (index_ == Periodic)
             return BoundaryType::Periodic;
         return BoundaryType::Free;
@@ -216,12 +235,12 @@ AERO_HOST_DEVICE inline BoundaryStatus apply_subsonic_rule(unsigned d, const Bou
 // Проверяем, что предписанное состояние физично и совместимо с режимом, выбранным по внутреннему газу.
 AERO_HOST_DEVICE inline BoundaryStatus check_boundary_state(unsigned d, const EulerState& boundary,
                                                             const double* normal, double gamma,
-                                                            double inside_un, bool supersonic_inflow) {
+                                                            double inside_un, bool supersonic_inflow, double grid_speed=0.) {
     if (!(boundary.pressure > 0 && boundary.density > 0) || !euler_detail::finite(boundary.pressure) ||
         !euler_detail::finite(boundary.density))
         return BoundaryStatus::InvalidTarget;
     const double c = ::sqrt(gamma * (boundary.pressure / boundary.density));
-    const double un = euler_detail::dot(d, boundary.velocity, normal);
+    const double un = euler_detail::dot(d, boundary.velocity, normal)-grid_speed;
     if (!(c > 0 && euler_detail::finite(c) && euler_detail::finite(un)))
         return BoundaryStatus::InvalidTarget;
     if (supersonic_inflow) {
@@ -301,7 +320,8 @@ AERO_HOST_DEVICE inline BoundaryStatus free_boundary_state(unsigned d, const Fre
                                                            const EulerState& inside, const double* normal,
                                                            double un, double gamma, const double* initial,
                                                            EulerState& boundary, FreeRegime& regime,
-                                                           const ProfileState* profile, EulerState* used_profile=nullptr) {
+                                                           const ProfileState* profile, EulerState* used_profile=nullptr,
+                                                           double grid_speed=0.) {
     boundary = inside;
     EulerState completed;
     const EulerState* ref_gas = profile ? &profile->gas : nullptr;
@@ -320,7 +340,7 @@ AERO_HOST_DEVICE inline BoundaryStatus free_boundary_state(unsigned d, const Fre
         const double* velocity = ref_gas ? ref_gas->velocity : rule.primitive + 2;
         const double c = ref_gas ? ref_gas->sound_speed : ::sqrt(gamma * (rule.primitive[1] / rule.primitive[0]));
         if (!(c > 0.) || !euler_detail::finite(c)) return BoundaryStatus::InvalidTarget;
-        reference_inlet = euler_detail::dot(d, velocity, normal) <= -c;
+        reference_inlet = euler_detail::dot(d, velocity, normal)-grid_speed <= -c;
     }
     if (reference_inlet) {
         regime = FreeRegime::SuperIn;
@@ -328,9 +348,11 @@ AERO_HOST_DEVICE inline BoundaryStatus free_boundary_state(unsigned d, const Fre
         euler_detail::RoeAverage roe;
         if (euler_detail::average_roe_state(d,inside,*ref_gas,normal,gamma,roe) != EulerStatus::Success)
             return BoundaryStatus::InvalidState;
-        regime = free_regime(roe.normal_speed, roe.sound_speed);
+        regime = free_regime(roe.normal_speed-grid_speed, roe.sound_speed);
     } else {
-        regime = free_regime(un, inside.sound_speed);
+        // Режим определяет пересечение движущейся границы газом. Инварианты ниже
+        // сравнивают две абсолютные скорости, общий сдвиг w_n в их разности сокращается.
+        regime = free_regime(un-grid_speed, inside.sound_speed);
     }
     // Для reference_state полное навязывание разрешено только проверкой выше. Если внутренний
     // (или осреднённый по Роу) газ втекает быстрее звука, остаётся правило inflow.
@@ -381,56 +403,92 @@ AERO_HOST_DEVICE inline BoundaryStatus free_boundary_state(unsigned d, const Fre
     }
     if (status != BoundaryStatus::Success)
         return status;
-    return check_boundary_state(d, boundary, normal, gamma, un, supersonic_inflow);
+    return check_boundary_state(d,boundary,normal,gamma,un-grid_speed,supersonic_inflow,grid_speed);
 }
 
-// Интегрирует физический поток Эйлера по площадке. Вектор area уже содержит её площадь.
+// Возвращает радиус для CFL из состояния газа на площадке. Изменение
+// псевдоскорости не влияет на физический режим границы и её поток.
+AERO_HOST_DEVICE inline double boundary_speed(unsigned d,const double* velocity,double un,double c,double limit) {
+    if (limit) return turkel::signal(d,velocity,un,c,limit);
+    return ::fabs(un)+c;
+}
+
+// Интегрирует поток по открытой площадке. Скорость газа абсолютная,
+// а расход через движущуюся грань вычисляется относительно неё.
 AERO_HOST_DEVICE inline void open_boundary_flux(unsigned d, const EulerState& state, const double* normal,
-                                                const double* area, double gamma, EulerFluxResult& flux) {
+                                                const double* area, double gamma, EulerFluxResult& flux,
+                                                double grid_speed=0., double swept=0., bool moving=false,
+                                                double turkel_min_mach=0.) {
     const double volume_flux = euler_detail::dot(d, state.velocity, area);
-    flux.flux[0] = state.density * volume_flux; // Расход массы наружу через площадку.
+    const double relative=moving?volume_flux-swept:volume_flux;
+    flux.flux[0] = state.density * relative;
     for (unsigned k = 0; k < d; ++k)
         flux.flux[k + 1] = flux.flux[0] * state.velocity[k] + state.pressure * area[k];
-    const double enthalpy_density =
-        gamma / (gamma - 1) * state.pressure +
-        0.5 * state.density * euler_detail::dot(d, state.velocity, state.velocity);
-    flux.flux[d + 1] = enthalpy_density * volume_flux;
+    const double kinetic=0.5 * state.density * euler_detail::dot(d, state.velocity, state.velocity);
+    // Сохраняем исходную последовательность операций в обоих режимах.
+    // Давление совершает работу с абсолютной нормальной скоростью.
+    if (moving) {
+        const double energy=state.pressure/(gamma-1.)+kinetic;
+        flux.flux[d+1]=energy*relative+state.pressure*volume_flux;
+    } else {
+        const double enthalpy_density=gamma/(gamma-1)*state.pressure+kinetic;
+        flux.flux[d+1]=enthalpy_density*volume_flux;
+    }
     // В оценке шага CFL учитываем как внутреннее состояние, так и состояние на границе.
     const double un = euler_detail::dot(d, state.velocity, normal);
     flux.max_wave_speed =
-        ::fmax(flux.max_wave_speed, ::fabs(un) + ::sqrt(gamma * (state.pressure / state.density)));
+        ::fmax(flux.max_wave_speed, boundary_speed(d,state.velocity,un-grid_speed,
+              ::sqrt(gamma * (state.pressure / state.density)),turkel_min_mach));
 }
 } // namespace bc_detail
+
+// Необязательные данные движущейся площадки. Все векторы уже в базисе газа.
+// Указатели действуют только во время одного вызова граничного потока.
+struct BoundaryMotion {
+    double speed; // Скорость сетки по внешней нормали, м/с.
+    double swept; // Интеграл скорости сетки по площадке, объём/с.
+    const FreeBoundaryRules* rules; // Приведённые к осям блока правила free.
+    const double* initial; // Начальное состояние в текущих осях, если задано.
+    const EulerState* decoded; // Уже декодированный газ узла либо nullptr.
+};
 
 // Общий для CPU и CUDA поток одной физической площадки. При ошибке result сохраняет прежнее значение.
 AERO_HOST_DEVICE inline BoundaryStatus
 boundary_flux(unsigned d, BoundaryConfig patch, const FreeBoundaryRules* free_rules, const double* current,
-              const double* initial, const double* area, double gamma, EulerFluxResult* result, const ProfileState* profile = nullptr) {
+              const double* initial, const double* area, double gamma, EulerFluxResult* result,
+              const ProfileState* profile = nullptr,const BoundaryMotion* motion=nullptr,double turkel_min_mach=0.) {
     double normal[3] = {};
     if (!result || !current || euler_unit_direction(d, area, normal) != EulerStatus::Success)
         return BoundaryStatus::InvalidArgument;
     EulerState inside;
-    if (euler_state(d, current, gamma, &inside) != EulerStatus::Success)
+    if (motion && motion->decoded) {
+        inside=*motion->decoded;
+        if (!inside.density) return BoundaryStatus::InvalidState;
+    } else if (euler_state(d, current, gamma, &inside) != EulerStatus::Success)
         return BoundaryStatus::InvalidState;
+    const double speed=motion?motion->speed:0.;
+    const double swept=motion?motion->swept:0.;
     const double un = euler_detail::dot(d, inside.velocity, normal);
 
     EulerFluxResult flux = {};
     flux.components = d + 2;
-    flux.max_wave_speed = ::fabs(un) + inside.sound_speed;
-    if (solid_wall(patch.type())) {
-        // Непроницаемая стенка передаёт только давление. Потоки массы и энергии уже равны нулю.
+    flux.max_wave_speed = bc_detail::boundary_speed(d,inside.velocity,un-speed,inside.sound_speed,turkel_min_mach);
+    if (impermeable(patch.type())) {
+        // Масса через стенку не проходит. Движущаяся стенка совершает работу.
         for (unsigned k = 0; k < d; ++k)
             flux.flux[k + 1] = inside.pressure * area[k];
+        if (motion) flux.flux[d+1]=inside.pressure*swept;
     } else if (patch.type() == BoundaryType::Free) {
-        if (!free_rules)
+        const auto* rules=motion?motion->rules:patch.rules(free_rules);
+        if (!rules)
             return BoundaryStatus::InvalidArgument;
         EulerState boundary;
         bc_detail::FreeRegime regime;
-        const auto status = bc_detail::free_boundary_state(d, *patch.rules(free_rules), inside, normal, un,
-                                                           gamma, initial, boundary, regime, profile);
+        const auto status = bc_detail::free_boundary_state(d,*rules,inside,normal,un,gamma,
+                                    motion?motion->initial:initial,boundary,regime,profile,nullptr,speed);
         if (status != BoundaryStatus::Success)
             return status;
-        bc_detail::open_boundary_flux(d, boundary, normal, area, gamma, flux);
+        bc_detail::open_boundary_flux(d,boundary,normal,area,gamma,flux,speed,swept,motion!=nullptr,turkel_min_mach);
     } else {
         return BoundaryStatus::InvalidArgument; // Периодические пары обрабатываются как внутренние связи.
     }
@@ -507,10 +565,20 @@ BoundaryPatchView upload_boundary_patches(DeviceStorage& storage, BoundaryPatchV
 struct PeriodicPair {
     // Имена двух сопоставленных периодических патчей.
     std::string patch, pair;
-    Coordinate translation; // Сдвиг от patch к pair в исходных единицах координат сетки.
+    Coordinate translation{}; // Сдвиг от patch к pair в исходных единицах координат сетки.
+    Coordinate center{}; // Точка на оси поворота в координатах сеточного файла.
+    Coordinate axis{}; // Единичное направление оси, нулевой вектор запрашивает ось блока.
+    double angle = 0.; // Угол от patch к pair в градусах. Нуль обозначает перенос.
+    bool has_center = false; // Центр указан явно, в том числе в начале координат.
+    // При чтении настройки могут следовать в любом порядке.
+    PeriodicPair() = default;
+    // Сохраняет короткую запись поступательной пары с переносом от first ко second в C++11.
+    PeriodicPair(const std::string& first,const std::string& second,Coordinate shift)
+        :patch(first),pair(second),translation(shift) {}
 };
 // Читает условия одного участка. При ошибке в его описании выбрасывает std::invalid_argument.
 struct BoundaryTemperature {
+    // Параметры газа набегающего потока для граничного условия.
     FreestreamGas gas; // T/T_amb = gamma*M_inf^2*p/rho.
     double background_rho, background_p; // Для пересчёта пульсации температуры в режиме Linear.
     // Скорость стационарного фона для линеаризованной модели.
@@ -518,7 +586,7 @@ struct BoundaryTemperature {
     // Восстанавливает плотность по параметрам граничного газа.
     double density(double pressure, double temperature, bool linear) const;
 };
-// bc_type adiabatic_wall или bc_type novisc_wall
+// bc_type adiabatic_wall, novisc_wall или isothermal_wall со строкой T <T_ст/T_amb>.
 // bc_type free требует три отдельные строки в любом порядке:
 // superin [initial] [rho=...] [p=...] [ux=...] [uy=...] [uz=...]
 // superin reference_state rho=... p=... ux=... [uy=...] [uz=...] либо superin reference_state с файлом профиля

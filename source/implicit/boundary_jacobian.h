@@ -60,7 +60,8 @@ AERO_HOST_DEVICE inline void apply_rule(unsigned d, bc_detail::FreeRegime regime
 // Граничная площадка даёт один диагональный блок. Площадь уже содержится в area.
 AERO_HOST_DEVICE inline bool block(unsigned d, BoundaryConfig patch, const FreeBoundaryRules* table,
         const double* current, const double* initial, const double* area, double gamma, double* matrix,
-        const ProfileState* profile = nullptr) {
+        const ProfileState* profile = nullptr, double wn = 0.,
+        const FreeBoundaryRules* projected = nullptr) {
     double normal[3];
     EulerState gas, boundary, ref{};
     if (euler_unit_direction(d, area, normal) != EulerStatus::Success ||
@@ -68,10 +69,10 @@ AERO_HOST_DEVICE inline bool block(unsigned d, BoundaryConfig patch, const FreeB
         return false;
     const double un = euler_detail::dot(d, gas.velocity, normal);
     bc_detail::FreeRegime regime = bc_detail::FreeRegime::Out;
-    const bool wall = solid_wall(patch.type());
-    const auto* rules = patch.rules(table);
+    const bool wall = impermeable(patch.type());
+    const auto* rules = projected ? projected : patch.rules(table);
     if (!wall && (!rules || bc_detail::free_boundary_state(d, *rules, gas, normal, un, gamma, initial,
-                                                            boundary, regime, profile, &ref) != BoundaryStatus::Success))
+                                                            boundary, regime, profile, &ref, wn) != BoundaryStatus::Success))
         return false;
 
     const unsigned width = d + 2;
@@ -84,7 +85,9 @@ AERO_HOST_DEVICE inline bool block(unsigned d, BoundaryConfig patch, const FreeB
         return true;
     }
     const double kinetic = .5 * euler_detail::dot(d, gas.velocity, gas.velocity);
-    const double volume_flux = wall ? 0. : euler_detail::dot(d, boundary.velocity, area);
+    // Сметаемый объём за единицу времени. Давление совершает работу и на стенке.
+    const double swept = wn == 0. ? 0. : wn*euler_detail::dot(d,normal,area);
+    const double volume_flux = wall ? 0. : euler_detail::dot(d, boundary.velocity, area)-swept;
     const double boundary_kinetic = wall ? 0. : .5 * euler_detail::dot(d, boundary.velocity, boundary.velocity);
     for (unsigned col = 0; col < width; ++col) {
         Variation v = {};
@@ -92,7 +95,8 @@ AERO_HOST_DEVICE inline bool block(unsigned d, BoundaryConfig patch, const FreeB
         v.p = edge_detail::pressure_column(col, d + 1, gamma, kinetic, gas);
         if (wall) {
             // Через стенку передаётся только давление по нормали.
-            matrix[col] = matrix[(d + 1) * width + col] = 0.;
+            matrix[col] = 0.;
+            matrix[(d + 1) * width + col] = swept*v.p;
             for (unsigned k = 0; k < d; ++k)
                 matrix[(k + 1) * width + col] = area[k] * v.p;
         } else {
@@ -138,7 +142,7 @@ AERO_HOST_DEVICE inline bool block(unsigned d, BoundaryConfig patch, const FreeB
             const double h = gamma / (gamma - 1.) * boundary.pressure + boundary.density * boundary_kinetic;
             const double dh = gamma / (gamma - 1.) * v.p + v.rho * boundary_kinetic +
                 boundary.density * euler_detail::dot(d, boundary.velocity, v.velocity);
-            matrix[(d + 1) * width + col] = h * dq + dh * volume_flux;
+            matrix[(d + 1) * width + col] = h * dq + dh * volume_flux + swept*v.p;
         }
     }
     for (unsigned i = 0; i < width * width; ++i)

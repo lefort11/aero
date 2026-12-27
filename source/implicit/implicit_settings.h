@@ -35,7 +35,7 @@ struct NewtonSettings : MatrixSettings {
     double linear_relative = 1.e-8; // Норма линейной невязки относительно нормы текущей правой части.
     double newton_relative = 1.e-6; // Норма невязки BDF относительно начального значения на этом шаге.
     unsigned max_iterations = 20;   // Предельное число поправок к состоянию за один шаг по времени.
-    bool steady_multigrid = false;  // После обычного шага steady разрешить поправку по агрегатам.
+    bool steady_multigrid = false;  // Разрешить грубую коррекцию после обычного шага steady.
 };
 }
 }

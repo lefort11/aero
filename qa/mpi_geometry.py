@@ -1,13 +1,23 @@
 """Сопоставляет геометрию контрольных объёмов в MPI и на исходной сетке."""
 
 import measurements
-from mpi_common import ROOT, mpi_parser, mpi_workspace
+from mpi_common import check_run_backend, ROOT, mpi_parser, mpi_workspace
 import math
 import re
 from pathlib import Path
 import shutil
 import struct
 import subprocess
+
+
+# Общий обход рёбер одной четырёхугольной ячейки. Координаты, версия
+# AEROMESH и метки границ задаются отдельно в каждом сценарии.
+QUAD_CONNECTIVITY = """FACE_OFFSETS 0 2 4 6 8
+FACE_NODES 0 1 1 2 2 3 3 0
+CELL_OFFSETS 0 4
+CELL_FACES 0 1 2 3
+CELL_ORIENTATIONS 1 1 1 1
+BOUNDARY_FACES 0 1 2 3"""
 
 
 def run(args, success=True, *, env=None):
@@ -24,6 +34,7 @@ def run(args, success=True, *, env=None):
     )
     if measurements.compare(result.returncode == 0, "!=", success):
         raise RuntimeError(f"{args}\n{result.stdout}")
+    check_run_backend(args, result.stdout, success)
     return result.stdout
 
 
@@ -118,6 +129,19 @@ def legacy_archive(current, target, version=1):
     target.write_bytes(data)
 
 
+def tilt_mesh(native, *, scale=None):
+    """Наклоняет плоскую сетку native в 3D и при необходимости меняет масштаб длины."""
+    words = native.read_text().split()
+    count = int(words[words.index("COUNTS") + 1])
+    xyz = [words.index(axis) + 1 for axis in "XYZ"]
+    for i in range(count):
+        x, y = (float(words[j + i]) for j in xyz[:2])
+        words[xyz[2] + i] = repr(0.25 * x + 0.5 * y)
+    if scale is not None:
+        words[words.index("LENGTH_SCALE_TO_METERS") + 1] = scale
+    native.write_text(" ".join(words))
+
+
 def verify_case(work, case, aero, meshdec, launcher):
     """Сопоставляет геометрию одной постановки на исходной сетке и после разбиения."""
     source = ROOT / "qa" / "cases" / case
@@ -126,22 +150,21 @@ def verify_case(work, case, aero, meshdec, launcher):
     native = params / "grid.mesh"
     if case == "shear_jump_2d":
         # Масштабированная плоскость вложена в 3D так, что векторы площадок имеют ненулевую компоненту Z.
-        words = native.read_text().split()
-        count = int(words[words.index("COUNTS") + 1])
-        xyz = [words.index(axis) + 1 for axis in "XYZ"]
-        for i in range(count):
-            x, y = (float(words[j + i]) for j in xyz[:2])
-            words[xyz[2] + i] = repr(0.25 * x + 0.5 * y)
-        words[words.index("LENGTH_SCALE_TO_METERS") + 1] = "0.375"
-        native.write_text(" ".join(words))
+        tilt_mesh(native, scale="0.375")
     out = params / "results"
     def solver_command(directory, ranks=1):
         """У каждого независимого расчёта свой каталог полей и recovery."""
         mpi = [launcher, "-n", ranks] if ranks > 1 else []
         return [*mpi, aero, f"--input={params}", f"--output={directory}"]
 
+    def export_geometry(command):
+        """Проверяет один отчёт о загрузке на весь запуск независимо от числа рангов."""
+        log = run([*command, "--geometry-only"])
+        if log.count("Reading mesh...") != 1 or "Reading mesh... done" not in log:
+            raise AssertionError(log)
+
     command = solver_command(out)
-    run(command + ["--geometry-only"])
+    export_geometry(command)
     reference, _ = geometry(out, 1)
     if case == "pulse_1d":
         run(command)
@@ -155,7 +178,7 @@ def verify_case(work, case, aero, meshdec, launcher):
     settings.write_text(settings.read_text().replace("grid.mesh", "grid.mdec"))
     for ranks in (1, 2, 4):
         shutil.rmtree(out)
-        run([launcher, "-n", ranks, *command, "--geometry-only"])
+        export_geometry([launcher, "-n", ranks, *command])
         result, owners = geometry(out, ranks)
         compare(reference, result)
         if not all(owners):
@@ -220,7 +243,7 @@ def verify_case(work, case, aero, meshdec, launcher):
         struct.pack_into("<Q", data, payload + 8, first_id + 1)
         archive.write_bytes(data)
         error = run([launcher, "-n", 4, *command, "--geometry-only"], success=False)
-        if "global node owner" not in error:
+        if "global node owner" not in error or "Reading mesh... done" in error:
             raise AssertionError(error)
         struct.pack_into("<Q", data, payload + 8, first_id)
         original_link = struct.unpack_from("<Q", data, payload + 48)[0]

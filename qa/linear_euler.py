@@ -4,7 +4,7 @@ import measurements
 import math
 from pathlib import Path
 import shutil
-from mpi_common import ROOT, mpi_parser, mpi_workspace
+from mpi_common import check_backend, ROOT, mpi_parser, mpi_workspace
 from mpi_fields import binary_snapshot
 from mpi_geometry import run, sparse_line
 from run import nodes
@@ -22,10 +22,12 @@ def exact(x, t):
     return {"rho": rho, "ux": u, "p": p, "E": p / 0.4 + 0.5 * u + 0.03125 * rho}
 
 
+# Оценивает ошибку полей относительно аналитического решения в узлах.
 def analytic_error(fields, coordinates):
     return max(abs(fields[k][j] - exact(x, END)[k]) for j, x in enumerate(coordinates) for k in fields)
 
 
+# Создаёт входные файлы задачи для линеаризованных уравнений Эйлера.
 def prepare(case):
     mesh = case / "grid.mesh"
     shutil.copyfile(ROOT / "qa/cases/sod_1d/grid.mesh", mesh)
@@ -39,7 +41,7 @@ def prepare(case):
     (case / "main.txt").write_text(
         "Equations=Linear\nmesh=grid.mesh\nbackend=cpu\ncfl=.35\n"
         "reconstruction=first_order\nreconstruction_variables=characteristic\n"
-        f"euler_solver=lf\ntime_scheme=ssprk3\nfinal_time={END}\nreport_every=1\nomp_threads=2\n"
+        f"riemann_solver=lf\ntime_scheme=ssprk3\nfinal_time={END}\nreport_every=1\nomp_threads=2\n"
     )
     (case / "output.txt").write_text(
         f"[all]\nfile=all.fields\nevery_time={END}\nlayout=global\nmulti=0\n"
@@ -49,14 +51,13 @@ def prepare(case):
     return [point[0] for point in nodes(mesh, 1)]
 
 
+# Запускает команду с дополнительными параметрами и читает результат из dest.
 def solve(command, case, dest, options):
     log = run([*command, f"--input={case}", f"--output={dest}", *options])
-    gpu = "main:backend=cuda" in options
-    backend = "CUDA" if gpu else "CPU"
-    # При запуске mpiexec с одним рангом решатель печатает обычную строку CPU/CUDA.
-    if len(command) > 1 and int(command[-2]) > 1:
-        backend += f" (MPI), processes = {command[-2]}"
-    if "Equations = Linear" not in log or "Completed " not in log or "Active backend = " + backend not in log:
+    gpu = "main:backend=gpu" in options
+    ranks = int(command[-2]) if len(command) > 1 else 1
+    check_backend(log, gpu, ranks=ranks)
+    if "Equations = Linear" not in log or "Completed " not in log:
         raise AssertionError(log)
     return binary_snapshot(dest / "all.fields")
 
@@ -158,7 +159,7 @@ def check_shear(args, aero, mpi, distributed, case, dim):
         "main:reconstruction=MPWENO5",
         "scheme:mp6_hybrid=1",
         f"main:reconstruction_variables={variables}",
-        "main:euler_solver=roe",
+        "main:riemann_solver=roe",
     ]
     reference = solve([aero], case, case / f"shear-cpu{dim}", opts)
     meta, fields = solve(
@@ -189,11 +190,12 @@ def check_exact_report(aero, mpi, case, distributed):
     init.write_text("initial_type formula\nrho=1+t\nux=0\np=1\n")
     (case / "exact.txt").write_text("rho=1+t*(1+cos(2*pi*x))\nux=0\np=1\n")
     formula = (case / "exact.txt").read_text()
+    modes = (("cpu", [aero], []), ("mpi", mpi, distributed))
     for model in ("Euler", "Linear"):
         args = [f"--input={case}", f"main:Equations={model}", "main:report_every=0"]
         exact_file = case / "exact.txt"
         exact_file.write_text(formula)
-        for label, command, extra in (("cpu", [aero], []), ("mpi", mpi, distributed)):
+        for label, command, extra in modes:
             out = case / f"exact-{model}-{label}"
             log = run([*command, *args, f"--output={out}", "main:exact_solution=formula", *extra])
             report = (out / "sol_error.txt").read_text()
@@ -208,7 +210,7 @@ def check_exact_report(aero, mpi, case, distributed):
         exact_file.write_text(f'path = "exact-{model}-cpu/all.fields"\n')
         for offset in (0., .125):
             init.write_text(f"initial_type formula\nrho={1+offset}\nux=0\np=1\n")
-            for label, command, extra in (("cpu", [aero], []), ("mpi", mpi, distributed)):
+            for label, command, extra in modes:
                 out = case / f"snapshot-{model}-{label}-{offset}"
                 log = run([*command, *args, f"--output={out}", "main:exact_solution=fields", *extra])
                 report = (out / "sol_error.txt").read_text()
@@ -228,7 +230,7 @@ def check_exact_report(aero, mpi, case, distributed):
         source = case / f"nonuniform-{model}"
         run([aero, *args, f"--output={source}", "main:exact_solution=off"])
         exact_file.write_text(f'path="{source.name}/all.fields"\n')
-        for label, command, extra in (("cpu", [aero], []), ("mpi", mpi, distributed)):
+        for label, command, extra in modes:
             out = case / f"snapshot-nonuniform-{model}-{label}"
             run([*command, *args, f"--output={out}", "main:exact_solution=fields", *extra])
             report = (out / "sol_error.txt").read_text()
@@ -247,9 +249,9 @@ def check_modes(args, case):
     run([args.meshdec.resolve(), case / "grid.mesh", case / "grid.mdec", "--target-ranks=2", "--compress"])
     devices = args.devices.split(",") if args.devices else []
     if devices:
-        (case / "cuda.txt").write_text("devices=" + ",".join(devices))
+        (case / "gpu.txt").write_text("devices=" + ",".join(devices))
     mpi = [args.mpiexec, "-n", len(devices) or 2, aero]
-    distributed = ["main:mesh=grid.mdec"] + (["main:backend=cuda"] if devices else [])
+    distributed = ["main:mesh=grid.mdec"] + (["main:backend=gpu"] if devices else [])
     check_exact_report(aero, mpi, case, distributed)
     # Проверяем каждый путь реконструкции. На одной сетке сравниваем обычный CPU и MPI.
     variants = [
@@ -266,7 +268,7 @@ def check_modes(args, case):
         options = [
             f"main:reconstruction={scheme}",
             f"main:reconstruction_variables={variables}",
-            f"main:euler_solver={flux}",
+            f"main:riemann_solver={flux}",
             f"main:time_scheme={time}",
         ]
         if time == "bdf1":

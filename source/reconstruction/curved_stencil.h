@@ -49,15 +49,18 @@ class CurvedStencil {
     // В 2D пристенный слой сам является ломаной. Для него используем тот же
     // обход, что и для IJK: пересечения с плоскостью нужны только для PL в 3D.
     template <class Next>
-    bool follow_line(MeshIndex edge, bool fifth, bool limit_each_turn, Next next, CurvedPoints&) const;
+    bool follow_line(MeshIndex edge, bool fifth, bool limit_each_turn, Next next, CurvedPoints&,bool partial) const;
     // Выбирает опорные точки вдоль призматической линии.
-    bool pl_points(MeshIndex, bool, CurvedPoints&) const;
+    bool pl_points(MeshIndex, bool, CurvedPoints&,bool partial) const;
 
   public:
     // При совместной подготовке IJK и прямых шаблонов используем общую таблицу инцидентных ячеек.
     CurvedStencil(const Mesh&, const ReconstructionOptions&, const NodeIncidence* cells = nullptr);
     // Возвращает обе ближние опоры и доступные дальние; false включает прямой шаблон.
-    bool points(MeshIndex edge, bool fifth, CurvedPoints&) const;
+    // Для запроса через стык partial разрешает сохранить единственную найденную сторону.
+    bool points(MeshIndex edge, bool fifth, CurvedPoints&,bool partial=false) const;
+    // Вычисляет смещения ближних опор в осях файла до перенумерации вершин MPI.
+    std::array<Coordinate,2> steps(MeshIndex edge,const CurvedPoints& points) const;
 };
 } // namespace detail
 } // namespace aero

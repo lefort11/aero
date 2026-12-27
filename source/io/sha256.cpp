@@ -35,6 +35,7 @@ bool has_sha_instructions() {
 // На процессорах с SHA-NI четыре раунда обрабатывают те же слова по стандарту SHA-256.
 // Состояние остаётся в регистрах между соседними 64-байтовыми блоками сетки.
 __attribute__((target("sha,ssse3,sse4.1")))
+// Обновляет состояние SHA-256 по последовательности полных блоков входных байтов.
 void sha_blocks(std::uint32_t* state, const unsigned char* data, std::size_t blocks) {
     const __m128i reverse = _mm_setr_epi8(3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12);
     const auto abcd = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(state)),0xb1);

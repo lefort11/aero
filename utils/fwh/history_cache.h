@@ -8,17 +8,20 @@ namespace fwh {
 // Один распакованный диапазон на пару (кадр, столбец). Номера площадок
 // поступают подряд, поэтому новый диапазон можно записать поверх предыдущего.
 class HistoryCache {
-    size_t width_=0,columns_=0;
+    // Ширина кэша в точках и число хранимых столбцов.
+    size_t width_=0,columns_=0,frames_=0; // Число строк кэша ограничено длиной пакета.
     std::unique_ptr<float[]> single_;
     std::unique_ptr<double[]> full_;
 
 public:
+    // Возвращает число точек в кэшируемом диапазоне.
     size_t width() const { return width_; }
 
     // В кэше храним значения с точностью файла. Все преобразования источников
     // происходят после расширения до double, как при прямом чтении.
     void allocate(size_t width,size_t frames,size_t columns,bool single) {
         columns_=columns;
+        frames_=frames;
         width_=width;
         const size_t n=width*frames*columns;
         if (single) single_.reset(new float[n]);
@@ -33,7 +36,7 @@ public:
             file.read_range(frame,field,start,count,output);
             return;
         }
-        const size_t base=(frame*columns_+column)*width_;
+        const size_t base=((frame%frames_)*columns_+column)*width_;
         while (count) {
             const size_t aligned=start-start%width_;
             const size_t first=std::max(begin,aligned);

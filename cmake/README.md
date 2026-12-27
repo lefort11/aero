@@ -1,8 +1,64 @@
 # Сборка Aero с CMake
 
+При одновременных сборках можно выбрать собственный каталог копий программ через `-DAERO_PROGRAM_DIRECTORY=build/local-bin`. По умолчанию программы копируются в `bin` проекта. CTest по-прежнему запускает программы из папки выбранной сборки. При сборке вне дерева проекта создайте каталог `build` в корне исходников для временных файлов тестов.
+
+Цель `aero_solver` включает [multigrid](../source/multigrid/README.md) и заголовки [turkel](../source/turkel/README.md). Цель `aero_runtime` включает [viscosity](../source/viscosity/README.md), [turbulence](../source/turbulence/README.md) и [sponge](../source/sponge/README.md). Все пять каталогов обязательны и при `BUILD_TESTING=OFF`. Для расчёта выберите режимы в [main.txt](../templates/main.txt) и [implicit.txt](../templates/implicit.txt).
+
+При `BUILD_TESTING=ON` для этих модулей доступны цели `implicit-test`, `steady-multigrid-qa`, `turkel-test`, `turkel-qa`, `viscosity-test`, `viscosity-qa`, `turbulence-test`, `turbulence-qa` и `sponge-test`.
+
+Опция `AERO_ENABLE_ROTATION` по умолчанию включена. При наличии `source/rotation/settings.h` сборка добавляет геометрию движения, общий признак `AERO_HAS_ROTATION` для CPU и GPU и тест `rotation`. Сборка с `-DAERO_ENABLE_ROTATION=OFF` или без каталога модуля сохраняет обычный решатель. [Пример запуска](../source/rotation/README.md). В эту сборку с вращением входит и [вывод по блокам](../source/rotation/sliding_output.cpp). Цель `sliding-flow-qa` собирает `visfield` для сравнения со встроенным экспортом.
+
+Если через `AERO_DEVICE_LIBRARY` подключаете ранее собранную библиотеку GPU, её набор модулей должен совпадать с набором модулей хоста. Вращение добавляет точку входа для потоков ALE и параметры движения в данные стадии.
+
 Для пресетов нужны CMake 3.30 или новее, Git и компиляторы C и C++. [Формат пресетов версии 9](https://cmake.org/cmake/help/latest/manual/cmake-presets.7.html#includes) позволяет выбрать генератор по операционной системе. С CMake 3.25–3.29 доступна [сборка без пресетов](#gnu-make-в-linux).
 
 В Linux все пресеты используют GNU Make и `nproc`. Для CUDA нужен nvcc, для HIP — hipcc и ROCm. В Windows используются MinGW64 из MSYS2 и Ninja из PATH или Visual Studio. Для CUDA в Windows нужны CUDA Toolkit 12 и инструменты Visual C++ x64. CMake распаковывает Clang и LLD из `third_party/mingw-llvm` в `deps/llvm` каталога сборки. Исходники Kokkos 3.2.01 и патчи уже входят в проект.
+
+### CUDA и MinGW в Windows
+
+При конфигурации [CudaMinGW.cmake](CudaMinGW.cmake) берёт инструменты MSVC из `VCToolsInstallDir`. Если переменная пуста, CMake вызывает `vswhere.exe` из установщика Visual Studio и читает версию по умолчанию из `VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt`. После смены `VCToolsInstallDir` повторите `cmake --preset windows-cuda-release`.
+
+Для статической линковки CMake копирует три библиотеки x64 в `device` под именами `libLIBCMT.a`, `libOLDNAMES.a` и `libvcruntime.a`. В `device/objects/cuda-headers.json` он задаёт подмену заголовка для Clang, только если `crt/math_functions.hpp` содержит несовместимую с MinGW ветку. Файлы установленных CUDA Toolkit и MSVC остаются без изменений. Для проверки подготовки файлов без компиляции ядер выполните `cmake --build --preset windows-cuda-release --target aero_cuda_headers`.
+
+### Патчи зависимостей
+
+Исходники Kokkos в архиве используют LF. Если в рабочей копии Git заменил окончания строк патча на CRLF, при конфигурации старой версии проекта возможна серия ошибок `patch does not apply`, начиная с `Kokkos_Atomic.hpp:73`. После обновления проекта повторите конфигурацию тем же пресетом, например `cmake --preset windows-cpu-release`. Удалять каталог сборки или менять глобальную настройку `core.autocrlf` не требуется.
+
+Правило в [`.gitattributes`](../.gitattributes) задаёт LF для `third_party/*.patch`. Для уже существующих рабочих копий [CMake](Patches.cmake) подготавливает патчи Kokkos, а в Linux также HDF5 и CGNS, в `deps/patches` внутри каталога сборки. Хеш и команда `git apply` используют одну и ту же копию с LF. Проверку можно запустить из корня проекта командой `cmake -P tests/patches.cmake`.
+
+Тест проверяет хеши после преобразования LF и CRLF, затем применяет патчи к файлам из архивов Kokkos и HDF5. Для HDF5 он также проверяет копирование строк, чтение поля контрольной суммы и сохранение сравнения с вычисленной суммой.
+
+## Сборка для ARM64
+
+Три пресета Release рассчитаны на сборку на целевой платформе. CMake проверяет, что компиляторы C и C++ создают 64-битный код AArch64. На Linux x86-64 можно использовать контейнер `linux/arm64` с эмуляцией. Сам пресет кросс-компилятор не устанавливает.
+
+Во всех трёх пресетах задано `AERO_NATIVE=OFF`. Код CPU собирается с `-O3 -ffp-contract=off`, без привязки к модели процессора. Компилятор сохраняет раздельное округление при умножении и сложении. Явные вызовы `fma` и настройки ядер CUDA сохраняются.
+
+Для CPU в Linux с GCC и OpenMP выполните
+
+```sh
+cmake --workflow --preset linux-arm64-cpu-release
+ctest --preset linux-arm64-cpu-release
+```
+
+Для Linux ARM64 с GPU NVIDIA нужен CUDA Toolkit для вашей платформы. Архитектуру GPU CMake определяет отдельно через `nvidia-smi`. Для запуска тестов GPU нужна доступная карта.
+
+```sh
+cmake --workflow --preset linux-arm64-cuda-release
+ctest --preset linux-arm64-cuda-release -L GPU
+```
+
+Если карта недоступна при сборке, проверьте резервное значение `86` в журнале CMake. Например, для Jetson Orin перед запуском workflow задайте [архитектуру 8.7](https://developer.nvidia.com/cuda/gpus) командой `cmake --preset linux-arm64-cuda-release -DAERO_CUDA_ARCHITECTURES=87`. Настройка сохраняется в каталоге пресета.
+
+На Mac с Apple Silicon нужны инструменты командной строки Xcode, CMake и Python 3 для тестов. Пресет использует Unix Makefiles, задаёт `CMAKE_OSX_ARCHITECTURES=arm64` для программ, HDF5 и CGNS и отключает статическую линковку системных библиотек. Для Apple Clang с OpenMP установите `libomp`. Пример с Homebrew
+
+```sh
+brew install cmake libomp
+CMAKE_BUILD_PARALLEL_LEVEL="$(sysctl -n hw.logicalcpu)" cmake --workflow --preset macos-arm64-cpu-release
+ctest --preset macos-arm64-cpu-release
+```
+
+Если `libomp` установлена вне стандартного каталога Homebrew, перед workflow выполните `cmake --preset macos-arm64-cpu-release -DOpenMP_ROOT=/путь/к/libomp`. Для последовательной сборки без OpenMP используйте `cmake --preset macos-arm64-cpu-release -DAERO_OPENMP=OFF`. MPI на обеих системах определяется автоматически. Пресет macOS выполняет расчёты на CPU.
 
 ## Настройки конкретной машины
 
@@ -78,7 +134,9 @@ cmake --preset linux-cuda-release -DAERO_CUDA_ARCHITECTURES=AUTO
 cmake --workflow --preset linux-cuda-release
 ```
 
-При сборке CUDA в Linux GNU Make может компилировать статические библиотеки CPU одновременно с ядрами GPU. В Release для `device_work_faces.cpp` в CUDA 12.4 и новее включён `--split-compile=0`. Этот флаг разрешает оптимизатору nvcc использовать все ядра процессора внутри одного задания Make. Если не хватает памяти, ограничьте число потоков, например `aero_default(AERO_NVCC_FACES_FLAGS "--split-compile=4")`. Пустая строка отключает этот флаг.
+При сборке CUDA в Linux GNU Make может компилировать статические библиотеки CPU одновременно с ядрами GPU. В Release для `device_work_faces.cpp` в CUDA 12.4 и новее CMake проверяет `--split-compile=0` на небольшом ядре. Этот флаг разрешает оптимизатору nvcc использовать все ядра процессора внутри одного задания Make. Если не хватает памяти, ограничьте число потоков, например `aero_default(AERO_NVCC_FACES_FLAGS "--split-compile=4")`. Пустая строка отключает этот флаг.
+
+Если `llc` отвергает `-split-compile=0`, CMake повторяет проверку без этого параметра. При успехе остальные флаги сохраняются. Результаты проверок записываются в `CMakeFiles/AeroNvccFaces.log` каталога сборки. После обновления проекта достаточно повторить `cmake --workflow --preset linux-cuda-release-programs`.
 
 ### Архитектуры AMD для HIP
 
@@ -100,6 +158,8 @@ cmake --build --preset linux-hip-release
 Для возврата к автоопределению выполните `cmake --preset linux-hip-release -DAERO_HIP_ARCH=AUTO`. При использовании старой копии `Machine.local.cmake` замените в ней `aero_default(AERO_HIP_ARCH gfx906)` на `aero_default(AERO_HIP_ARCH AUTO)`.
 
 ## Выбор MPI
+
+Для CUDA [MPI.cmake](MPI.cmake) проверяет компиляцию и линковку вызова `MPIX_Query_cuda_support()` с выбранной MPI. При отсутствии функции сохраняется сборка с закреплёнными буферами. При наличии функции [решатель](../source/aero/README.md#обмен-полями-на-gpu) дополнительно запрашивает поддержку после инициализации MPI на каждом ранге.
 
 | AERO_MPI | Поведение |
 |---|---|
@@ -161,6 +221,9 @@ cmake --workflow --preset linux-cuda-release-programs
 | `linux-cpu-release` | `build/cmake/linux-cpu-release/bin` |
 | `linux-cuda-release` | `build/cmake/linux-cuda-release/bin` |
 | `linux-hip-release` | `build/cmake/linux-hip-release/bin` |
+| `linux-arm64-cpu-release` | `build/cmake/linux-arm64-cpu-release/bin` |
+| `linux-arm64-cuda-release` | `build/cmake/linux-arm64-cuda-release/bin` |
+| `macos-arm64-cpu-release` | `build/cmake/macos-arm64-cpu-release/bin` |
 | `windows-cpu-release` | `build/cmake/cpu/bin` |
 | `windows-cuda-release` | `build/cmake/cuda/bin` |
 | `windows-cpu-debug` | `build/cmake/windows-cpu-debug/bin` |
@@ -225,7 +288,7 @@ cmake --build --preset windows-cpu-debug --target reconstruction-debug-test
 |---|---|
 | `programs`, `all` | Семь программ или полная сборка с тестами |
 | `publish-programs` | Установка в подкаталог `publish` текущей сборки. Другой путь можно выбрать через `cmake --install build/cmake/machine --prefix ПУТЬ` |
-| `mesh`, `io`, `output`, `eulersolver`, `reconstruction` | Сборка библиотек соответствующих модулей |
+| `mesh`, `io`, `output`, `riemannsolver`, `reconstruction` | Сборка библиотек соответствующих модулей |
 | `initial`, `bc`, `cv`, `explicit`, `timestep`, `residual`, `implicit` | Сборка общей библиотеки `aero_solver` |
 | `converter`, `tecplot` | Сборка `mesh_converter` и `visfield` соответственно |
 | `generate-tecplot-examples` | Сборка `generate_tecplot_examples`. При запуске передайте программе путь к существующему каталогу |
@@ -233,6 +296,7 @@ cmake --build --preset windows-cpu-debug --target reconstruction-debug-test
 | `device-check`, `cuda-check`, `hip-check` | Сборка библиотеки выбранного GPU без запуска расчёта |
 | `bin-runtime`, `kokkos-runtime` | Подготовка каталога программ и зависимостей времени выполнения выбранного исполнителя |
 | `aero-test`, `mesh-test`, `fwh-test`, `mpi-wall-test` | Примеры запуска отдельных групп проверок |
+| `riemannsolver-test`, `riemannsolver-cuda-test`, `riemannsolver-hip-test` | Проверка [решателей задачи Римана](../source/riemannsolver/README.md). Имя теста в CTest — `riemannsolver` |
 | `bc-cuda-test`, `bc-hip-test` | Проверка граничных условий с обязательным использованием GPU |
 | `mpi-gpu-test` | Проверки `mpi_gpu` и `mpi_timing_gpu` при включённых MPI, GPU и `AERO_TEST_GPU_DEVICES` |
 | `clean` | Очистка результатов выбранной сборки |
@@ -262,6 +326,8 @@ ctest --test-dir build/cmake/linux-make --output-on-failure
 ## Конвертер и CGNS
 
 При сборке `programs`, `mesh_converter` или `converter_tests` CMake автоматически собирает статические HDF5 1.14.6 и CGNS 4.4.0 из архивов в `third_party`. Интернет и отдельная установка библиотек не нужны. CMake проверяет SHA-256, в Linux применяет патчи проекта и устанавливает обе библиотеки в `deps/converter/install` внутри каталога сборки. Повторная сборка использует готовые библиотеки. Цель `aero` от них не зависит.
+
+[Патч HDF5 для Linux](../third_party/hdf5-1.14.6-linux.patch) устраняет предупреждения GCC 16 в распакованных исходниках. При чтении метаданных HDF5 по-прежнему декодирует поле уже проверенной контрольной суммы и сдвигает указатель. Патч явно отмечает, что это значение и глубина поиска при отключённой статистике дальше не используются. Драйвер splitter копирует массивы путей целиком, а внешняя ссылка сохраняет обе строки по их длинам вместе с завершающими нулями. Архив и флаги диагностики остаются прежними.
 
 Чтобы собрать и проверить только конвертер, выполните
 
@@ -311,6 +377,6 @@ ctest --preset machine --rerun-failed --output-on-failure
 
 Для другого пресета подставьте его имя вместо `machine`. Параметр `-N` показывает список без запуска. Параметр `-j4` разрешает CTest выполнять несколько проверок одновременно. Для параллельных запусков Open MPI в Docker выделите достаточно разделяемой памяти, например `--shm-size=1g`.
 
-В полной CPU-сборке с MPI регистрируются 53 теста. Без MPI остаются 33, включая последовательные варианты сквозных сценариев. Для проверок MPI нужен `mpiexec` с возможностью запуска четырёх процессов. CTest автоматически создаёт эталон для `mpi_wall`, даже при запуске этой проверки отдельно.
+Состав тестов зависит от модулей и исполнителя. Проверьте его командой `ctest --preset machine -N`. В полной сборке тесты `history` и `output_averages` проверяют таблицы и восстановление окон. Без MPI выполняются последовательные варианты сквозных сценариев. Для проверок MPI нужен `mpiexec` с возможностью запуска четырёх процессов. CTest автоматически создаёт эталон для `mpi_wall`, даже при запуске этой проверки отдельно.
 
-В GPU-сборках модульные тесты включают проверки устройства. Команда `ctest --preset machine -L GPU` выбирает проверки GPU. Для дополнительных сценариев на двух картах задайте `aero_default(AERO_TEST_GPU_DEVICES "0,1")` в `Machine.local.cmake`. После изменения параметра повторите конфигурацию. Например, в PowerShell можно выполнить `cmake --preset windows-cuda-release "-DAERO_TEST_GPU_DEVICES=0,1"` и `cmake --build --preset windows-cuda-release --target mpi-gpu-test`. При включённом MPI появятся `mpi_gpu` и `mpi_timing_gpu`. Для проверки только этих сценариев используйте `ctest --preset machine -R '^mpi_(gpu|timing_gpu)$'`. Описание сценариев приведено в [руководстве QA](../qa/README.md).
+В GPU-сборках модульные тесты включают проверки устройства. На одной карте доступны также `output_averages_gpu`, выборка на поверхности и блочное интегрирование FW-H. Сценарии с явно заданным GPU проверяют фактический исполнитель в журнале. Команда `ctest --preset machine -L GPU` выбирает проверки GPU. Для дополнительных сценариев на двух картах задайте `aero_default(AERO_TEST_GPU_DEVICES "0,1")` в `Machine.local.cmake`. После изменения параметра повторите конфигурацию. Например, в PowerShell можно выполнить `cmake --preset windows-cuda-release "-DAERO_TEST_GPU_DEVICES=0,1"` и `cmake --build --preset windows-cuda-release --target mpi-gpu-test`. При включённом MPI появятся `mpi_gpu` и `mpi_timing_gpu`. Для проверки только этих сценариев используйте `ctest --preset machine -R '^mpi_(gpu|timing_gpu)$'`. Описание сценариев приведено в [руководстве QA](../qa/README.md).

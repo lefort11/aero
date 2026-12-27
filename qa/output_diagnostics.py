@@ -5,7 +5,7 @@ import re
 import struct
 from pathlib import Path
 
-from mpi_common import backend_parser, mpi_workspace
+from mpi_common import backend_modes, check_backend, backend_parser, mpi_workspace
 from mpi_fields import binary_snapshot
 from mpi_geometry import run
 from viscosity import setup, max_difference
@@ -85,11 +85,11 @@ def check(case, args, linear=False):
         if mpi:
             command=[args.mpiexec,"-n","2",*command,"main:mesh=grid.mdec"]
         if gpu:
-            command += ["main:backend=cuda","cuda:devices="+(args.devices if mpi else args.devices.split(",")[0])]
+            command += ["main:backend=gpu","gpu:devices="+(args.devices if mpi else args.devices.split(",")[0])]
         if recover:
             command += ["--recover"]
         log = run(command)
-        assert "Active backend = " + ("CUDA" if gpu else "CPU") in log
+        check_backend(log, gpu, ranks=2 if mpi else 1)
         steps = int(re.search(r"Completed (\d+) steps", log)[1])
         calls = int(re.search(r"(?m)^flux_compute\s+(\d+)", log)[1])
         if scheme in ("euler", "ssprk3") and not recover:
@@ -153,9 +153,7 @@ def check(case, args, linear=False):
     print(f"{model}: maximum dp_dt difference from discrete RHS {rhs_error:.3g}", flush=True)
 
     two_gpus = len(args.devices.split(",")) >= 2
-    for gpu,mpi in ((False,True),(True,False),(True,True)):
-        if (gpu and not args.gpu) or (mpi and not args.mpi): continue
-        if gpu and mpi and not two_gpus: continue
+    for gpu, mpi in backend_modes(args, mpi_first=True):
         records, wall=solve(case/f"full-{gpu}-{mpi}",.033,gpu,mpi)
         assert measurements.compare(len(records), "==", len(ref))
         dp_error = 0.

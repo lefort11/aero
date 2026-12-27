@@ -9,10 +9,8 @@ namespace viscosity {
 // Узел столбца может входить в несколько элементов и встречаться в одном элементе
 // несколькими периодическими копиями. Адреса блоков определяются один раз при старте.
 struct ColumnElement {
-    // Номер ячейки, дающей вклад в столбец.
-    MeshIndex cell;
-    unsigned source;    // Вершина элемента, консервативное состояние которой варьируем.
-    MeshIndex block[8]; // Позиция (строка вершины, столбец источника) в CSR или missing.
+    MeshIndex code; // Номер ячейки и вершины источника в кодировке AES 8*cell+source.
+    MeshIndex block[8]; // Слот CSR либо смещение внутри своего блока, включая метки MPI и compact.
 };
 constexpr MeshIndex missing_block = static_cast<MeshIndex>(-1);
 // Для отброшенной связи пропускаем также её вклад в диагональ. Для чужой
@@ -27,6 +25,9 @@ struct GasDerivative {
     Difference primitive;
     // Производные транспортных коэффициентов.
     Material transport;
+    // Временное место группы столбцов, заполняемое перед обходом элементов.
+    // Для конструктора с = default CUDA сама определяет доступность на CPU и GPU.
+    GasDerivative() = default;
     // Вычисляет производные примитивных и транспортных величин по компоненте состояния.
     AERO_HOST_DEVICE GasDerivative(unsigned dim, const Law& law, const Gas& gas, unsigned variable)
         : primitive{}, transport{} {
@@ -80,6 +81,9 @@ struct Jacobian {
     implicit::IndexList column_nodes; // В компактном режиме находим блок по двум узлам в готовом графе.
     // Элементы, участвующие в заполнении столбцов.
     const ColumnElement* elements;
+    // Для подвижного графа содержит начало столбцов своего блока по номеру узла.
+    // Диагонали адресуются по номеру собственной строки через row_offsets.
+    const MeshIndex* local_first;
     Gradient* gradients;            // Геометрическая часть напряжений и теплопереноса по вершинам элемента.
     double* values;                 // Та же CSR-матрица, в которую добавляется конвективный вклад.
     // Количество обрабатываемых значений матрицы.
@@ -96,15 +100,10 @@ struct Jacobian {
     }
     // Формирует адреса матричных блоков для производных одного элемента.
     AERO_HOST_DEVICE ColumnGraph column_graph() const { return {row_offsets,column_nodes}; }
-    // Обходим столбец: изменение одной компоненты U в одном узле. Потоки CPU
-    // и GPU пишут в разные столбцы даже при совпадении строк, атомарные операции не нужны.
-    AERO_HOST_DEVICE void add_column(const GradientSlice& slice, unsigned variable,
-                                     MeshIndex first_vertex,CoordinatePairTile coordinate_pairs = {}) const {
-        if (slice.first == slice.end) return;
-        const MeshIndex node = slice.node;
-        const unsigned dim = aes.dim, width = dim+2;
+    // Возвращает производную по компоненте variable узла node с текущим замыканием.
+    AERO_HOST_DEVICE GasDerivative derivative_at(MeshIndex node,unsigned variable) const {
+        const unsigned dim=aes.dim;
         GasDerivative derivative(dim,aes.law,aes.gas[node],variable);
-#ifdef AERO_HAS_TURBULENCE
         if (aes.eddy_nu) {
             // В матрице Ньютона фиксируем ν_t. Производные ρν_t и работы напряжений
             // остаются в блоке газа; в полной невязке Sigma обновляется при каждой пробе.
@@ -128,70 +127,95 @@ struct Jacobian {
             for(unsigned m=0;m<dim;++m) derivative.transport.mu_velocity[m]+=
                 dmut*gas.velocity[m]+rho_w*f*derivative.primitive.velocity[m];
         }
-#endif
+        return derivative;
+    }
+
+    // Добавляет столбцы начиная с variable по элементам slice. На CPU одна
+    // геометрия пары обслуживает весь узловой блок, на GPU компоненты
+    // распределены по потокам. Порядок вкладов в каждое число остаётся общим.
+    // first_vertex и coordinate_pairs задают начало и геометрию текущей группы.
+    template<unsigned capacity=1>
+    AERO_HOST_DEVICE void add_column(const GradientSlice& slice, unsigned variable,
+                                     MeshIndex first_vertex,CoordinatePairTile coordinate_pairs = {}) const {
+        if (slice.first == slice.end) return;
+        const MeshIndex node = slice.node;
+        const unsigned dim = aes.dim, width = dim+2;
+        const unsigned count=capacity==1 ? 1u : width;
+        GasDerivative derivatives[capacity];
+        for (unsigned c=0;c<count;++c) derivatives[c]=derivative_at(node,variable+c);
         for (MeshIndex k=slice.first; k<slice.end; ++k) {
             // При работе на одной карте связь узел–элемент уже есть в AES.
             // Для MPI храним подготовленные адреса, включая строки соседнего процесса.
-            const MeshIndex code=column_nodes ? aes.incidence[k] : 0;
-            const MeshIndex element=column_nodes ? code/8 : elements[k].cell;
-            const unsigned j=column_nodes ? static_cast<unsigned>(code%8) : elements[k].source;
+            const MeshIndex code=column_nodes ? aes.incidence[k] : elements[k].code;
+            const MeshIndex element=code/8;
+            const unsigned j=static_cast<unsigned>(code%8);
             const auto& cell=aes.cells[element];
-            const auto diagonal=column_nodes ? row_offsets[node] : elements[k].block[j];
-            double balance[5]{};
+            auto diagonal=column_nodes ? row_offsets[node] : elements[k].block[j];
+            if (local_first && diagonal!=missing_block) diagonal=row_offsets[diagonal];
+            double balance[capacity][5]{};
             for (unsigned i = 0; i < cell.count; ++i) {
                 // После периодической склейки поток между копиями одного узла внутренний.
                 if (cell.node[i] == node) continue;
-                const auto slot=column_nodes ? column_graph().find_neighbour(cell.node[i],node) : elements[k].block[i];
+                auto slot=column_nodes ? column_graph().find_neighbour(cell.node[i],node) : elements[k].block[i];
                 if (slot == omitted_pair || (slot == missing_block && diagonal == missing_block)) continue;
+                if (local_first && slot!=missing_block) slot+=local_first[cell.node[i]];
 
                 // Правило произведения. Меняются разности u и p/rho на паре i,j,
                 // а также усреднённые по ВСЕМ вершинам коэффициенты перед градиентами.
-                Gradient direct{};
-                if (aes.tetra.cells) {
-                    const PairMetric pair{coordinate_pairs.get(aes.tetra,element,i,j),aes.stencil.heat(cell,i,j)};
-                    add_gradient(dim, pair,i>j,derivative.primitive,direct);
-                } else {
-                    add_gradient(dim, aes.pair_metric(cell,i,j),false,derivative.primitive,direct);
-                }
-                double field[5]{}, coefficient[5]{};
-                aes.material[element].add_flux(dim,direct,field);
-                // Рабочий массив начинается с первой вершины текущей группы элементов.
-                derivative.transport.add_flux(dim,gradients[cell.first_vertex-first_vertex+i],coefficient);
-                for (unsigned r = 1; r < width; ++r) {
-                    const double value = field[r] + coefficient[r]*cell.inverse_count;
-                    if (slot != missing_block) layout.view(values,slot,width,false).add(r*width+variable,value);
-                    balance[r] -= value;
+                const auto pair=aes.tetra.cells
+                    ? PairMetric{coordinate_pairs.get(aes.tetra,element,i,j),aes.stencil.heat(cell,i,j)}
+                    : aes.pair_metric(cell,i,j);
+                for (unsigned c=0;c<count;++c) {
+                    Gradient direct{};
+                    add_gradient(dim,pair,aes.tetra.cells && i>j,derivatives[c].primitive,direct);
+                    double field[5]{}, coefficient[5]{};
+                    aes.material[element].add_flux(dim,direct,field);
+                    derivatives[c].transport.add_flux(dim,gradients[cell.first_vertex-first_vertex+i],coefficient);
+                    for (unsigned r = 1; r < width; ++r) {
+                        const double value = field[r] + coefficient[r]*cell.inverse_count;
+                        if (slot != missing_block) layout.view(values,slot,width,false).add(r*width+variable+c,value);
+                        balance[c][r] -= value;
+                    }
                 }
             }
             // Сумма производных внутренней невязки всех строк по U_j равна нулю.
             // В диагонали учитываем также соседние строки, принадлежащие другому рангу.
             if (diagonal != missing_block)
-                for (unsigned r = 1; r < width; ++r)
-                    layout.view(values,diagonal,width,true).add(r*width+variable,balance[r]);
+                for (unsigned c=0;c<count;++c) for (unsigned r = 1; r < width; ++r)
+                    layout.view(values,diagonal,width,true).add(r*width+variable+c,balance[c][r]);
         }
     }
     // Добавляет производные вязких вкладов в выбранный столбец матрицы.
+    template<unsigned capacity=1>
     AERO_HOST_DEVICE void assemble_column(MeshIndex node, unsigned variable) const {
         // Весь столбец сразу. На одной карте список смежных элементов уже есть в AES.
         const IndexArray<MeshIndex> starts = column_nodes ? aes.offsets : IndexArray<MeshIndex>(offsets);
         const GradientSlice slice{node,starts[node],starts[node+1]};
-        add_column(slice,variable,0);
+        add_column<capacity>(slice,variable,0);
     }
 };
 
+// Подготовка состояния газа для сборки вязкого якобиана на CPU и GPU.
 template<class Grid>
 struct PrepareJacobianGas {
+    // Представление сетки и выходных узловых данных.
     Grid grid;
+    // Консервативные переменные текущего состояния в порядке узлов.
     const double* state;
+    // Записывает производные величины газа для узла node в буферы сетки.
     AERO_HOST_DEVICE void operator()(MeshIndex node) const { grid.prepare_gas(node,state,nullptr); }
 };
 
+// Подготовка ячеечных данных для сборки столбцов матрицы.
 template<class Matrix>
 struct PrepareJacobianCell {
+    // Представление матрицы с рабочими массивами ячеек.
     Matrix matrix;
+    // Заполняет промежуточные данные матрицы для ячейки cell.
     AERO_HOST_DEVICE void operator()(MeshIndex cell) const { matrix.prepare_cell(cell); }
 };
 
+// Очищает и собирает matrix по состоянию state. Политика assembly выбирает место выполнения и формат хранения.
 template<class Assembly>
 void assemble_jacobian(const Jacobian& matrix, const double* state, const Assembly& assembly) {
     double* values = matrix.values;

@@ -1,0 +1,12 @@
+--- a/cmake/kokkos_corner_cases.cmake
++++ b/cmake/kokkos_corner_cases.cmake
+@@ -25 +25 @@
+-IF(KOKKOS_CXX_COMPILER_ID STREQUAL AppleClang AND KOKKOS_ENABLE_OPENMP)
++IF(KOKKOS_CXX_COMPILER_ID STREQUAL AppleClang AND KOKKOS_ENABLE_OPENMP AND NOT TARGET OpenMP::OpenMP_CXX)
+--- a/cmake/kokkos_enable_devices.cmake
++++ b/cmake/kokkos_enable_devices.cmake
+@@ -42 +42,3 @@
+-  IF(KOKKOS_CXX_COMPILER_ID STREQUAL Clang AND "x${CMAKE_CXX_SIMULATE_ID}" STREQUAL "xMSVC")
++  IF(KOKKOS_CXX_COMPILER_ID STREQUAL AppleClang AND TARGET OpenMP::OpenMP_CXX)
++    COMPILER_SPECIFIC_LIBS(AppleClang OpenMP::OpenMP_CXX)
++  ELSEIF(KOKKOS_CXX_COMPILER_ID STREQUAL Clang AND "x${CMAKE_CXX_SIMULATE_ID}" STREQUAL "xMSVC")

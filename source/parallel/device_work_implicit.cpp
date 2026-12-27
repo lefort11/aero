@@ -5,17 +5,20 @@
 #include "../implicit/block_jacobi_detail.h"
 #include "../implicit/csgs_sweep.h"
 #include "../implicit/matrix_execution.h"
+#include "../implicit/column_rows.h"
 #include "../implicit/bicgstab_vectors.h"
 #include "../implicit/newton_vectors.h"
 #include "../implicit/time_prediction.h"
 #include "../io/steady_report.h"
-#ifdef AERO_HAS_MULTIGRID
 #include "../multigrid/transfer.h"
-#endif
 #include "device_execution.h"
 
 namespace aero {
 namespace device_work {
+// Проводит проход pass построителя CSR в контексте выбранной карты.
+const char* aero_device_columns(int device,const implicit::ColumnPlan& plan,unsigned pass) {
+    return on_device(nullptr,[&](const Execution& exec){plan.run(exec,pass);},device);
+}
 // Выделяет память диагональных блоков предобусловливателя на GPU.
 const char* aero_device_jacobi_allocate(int device, implicit::JacobiBlocks& blocks) {
     return on_device(nullptr, [&](const Execution&) {
@@ -86,7 +89,6 @@ const char* aero_device_spatial_apply(int device, const implicit::SpatialBlocks&
                                       const double* x, double* y) {
     return on_device(nullptr,[&](const Execution& exec) { implicit::matrix_rows::multiply(exec,matrix,x,y); },device);
 }
-#ifdef AERO_HAS_MULTIGRID
 // Выполняет ограничение или продление многосеточного вектора на GPU.
 const char* aero_device_multigrid_transfer(int device, MeshIndex count, const multigrid::Transfer& transfer) {
     return run_rows(device, "Aero: steady multigrid transfer", count, transfer);
@@ -95,7 +97,6 @@ const char* aero_device_multigrid_transfer(int device, MeshIndex count, const mu
 const char* aero_device_multigrid_update(int device, MeshIndex count, const multigrid::VectorUpdate& update) {
     return run_rows(device, "Aero: steady multigrid coarse vectors", count, update);
 }
-#endif
 // Вычисляет невязку неявного шага и её норму на GPU.
 const char* aero_device_newton_residual(int device, MeshIndex rows, const implicit::NewtonUpdate& update, double* norm) {
     return on_device(nullptr,[&](const Execution& exec) {

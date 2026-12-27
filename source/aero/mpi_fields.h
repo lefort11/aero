@@ -2,7 +2,7 @@
 #define AERO_MPI_FIELDS_H
 #include "../io/diagnostic_fields.h"
 #include "indexed_io.h"
-#include "../eulersolver/linear_euler.h"
+#include "../riemannsolver/linear_euler.h"
 #include "../io/output_settings.h"
 
 namespace aero {

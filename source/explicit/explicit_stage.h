@@ -30,7 +30,7 @@ struct Stages {
 };
 
 // Эйлер и первая стадия SSPRK3 начинают с одной и той же формулы при t_n.
-constexpr Stage first_euler_stage() {
+AERO_HOST_DEVICE constexpr Stage first_euler_stage() {
     return {0.0, 0.0, 1.0};
 }
 // Возвращает таблицу единственной стадии явного метода Эйлера.
@@ -52,6 +52,20 @@ AERO_HOST_DEVICE inline bool advance_component(Stage stage, double step_start, d
     next = stage.combine(step_start, forward);
     // Запрещаем принять стадию с NaN или бесконечностью.
     return next >= -max_finite_double && next <= max_finite_double;
+}
+
+// Обновляет width компонент неподвижного узла из текущего состояния и суммы потоков.
+// При save сохраняет начало шага в old в том же проходе, до изменения current.
+// balance — сумма потоков, volume — объём, dt — шаг. next может совпадать с current
+// или balance. Возвращает false при выходе компоненты за диапазон конечных чисел.
+KOKKOS_FORCEINLINE_FUNCTION bool advance_gas(Stage row, unsigned width, double* old, double* current,
+                                             double* balance, double volume, double dt, double* next, bool save) {
+    for (unsigned c=0;c<5;++c) if (c<width) {
+        if (save) old[c]=current[c];
+        const double start=row.uses_step_start() ? old[c] : current[c];
+        if (!advance_component(row,start,current[c],balance[c],volume,dt,next[c])) return false;
+    }
+    return true;
 }
 
 // Вид массивов для применения одной стадии к плотному полю. Один и тот же обход компонент на CPU и CUDA.

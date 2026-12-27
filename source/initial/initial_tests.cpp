@@ -193,6 +193,29 @@ void files() {
         require(read_initial_file(m, 1.4, cfg.path) == expected, "snapshot component order");
         require(read_selected_state(selected, data.path, "U", 1.4, {}) == std::vector<double>({1, 0, 3, 2, 2, 6}),
                 "selected conservative snapshot rows");
+        // У слайдинга к началу чтения сетка может быть уже освобождена.
+        // Проверяем подстановку блока, смену набора узлов и повторную
+        // привязку столбцов при неизменном файле настроек.
+        std::istringstream input("initial_type=file\npath=\"{block}\"\nfield=U\n");
+        InitialInput source(input,1,1.4,"build",{},0.,nullptr);
+        require(source.from_file() && source.checkpoint().empty(),"expected snapshot source");
+        double row[3]{};
+        source.bind(nullptr,&selected,data.filename);
+        source.evaluate(1,{},row);
+        near(row[0],2.);
+        near(row[1],2.);
+        near(row[2],6.);
+        const std::vector<MeshIndex> other={1};
+        const FieldNodeSelection next{other,snap.mesh_sha256,snap.dimension,snap.counts};
+        source.bind(nullptr,&next,data.filename);
+        source.evaluate(0,{},row);
+        near(row[0],1.);
+        near(row[1],-1.);
+        near(row[2],4.);
+        rejects([&] {source.evaluate(1,{},row);},"snapshot node");
+        auto wrong=next;
+        ++wrong.counts[1];
+        rejects([&] {source.bind(nullptr,&wrong,data.filename);},"counts mismatch");
         const auto u = load(m, block + "rho=density\nux=\"gas velocity\" horizontal\np=pressure");
         for (std::size_t i = 0; i < u.size(); ++i)
             near(u[i], expected[i]);

@@ -55,14 +55,22 @@ ReconstructionIndex ReconstructionStencil::incomplete_sides() const {
 
 // Одна точка входа для обычной сетки, периодического покрытия и локальной сетки MPI.
 ReconstructionStencil prepare_reconstruction(const Mesh& mesh, const ReconstructionOptions& options) {
+    ReconstructionStencil result;
+    result.data_ = detail::prepare_data(mesh,options,nullptr);
+    return result;
+}
+
+// Одна проверка настройки и одна сборка строк для всех потребителей.
+ReconstructionStencilData detail::prepare_data(const Mesh& mesh,const ReconstructionOptions& options,EdgeRays* rays) {
     const auto scheme = reconstruction_scheme(options.scheme);
+    if (is_sparse_pg(options.scheme))
+        throw ReconstructionError("Sparse PG requires the median moment operator, not a ray stencil");
     // Mesh проверяет топологию при создании и предоставляет связность только для чтения.
     if (uses_slope_rows(scheme.family) &&
         (!(options.weno_epsilon > 0) || !std::isfinite(options.weno_epsilon))) {
         throw ReconstructionError("WENO epsilon must be positive and finite");
     }
-    ReconstructionStencil result;
-    auto& data = result.data_;
+    ReconstructionStencilData data;
     const auto view = mesh.view();
     data.scheme = options.scheme;
     data.mp5_alpha = options.mp5_alpha;
@@ -83,10 +91,10 @@ ReconstructionStencil prepare_reconstruction(const Mesh& mesh, const Reconstruct
     case ReconstructionFamily::Ebr:
     case ReconstructionFamily::Mp:
     case ReconstructionFamily::Weno:
-        detail::build_layer_stencil(mesh, options, scheme, data);
+        detail::build_layer_stencil(mesh, options, scheme, data,rays);
         break;
     }
-    return result;
+    return data;
 }
 
 // Строит линейные строки и геометрические масштабы реконструкции EBR.

@@ -1,5 +1,12 @@
 #include <iostream>
 #include "partition_operator.h"
+#ifdef AERO_HAS_PETROVGALERKIN
+#include "../petrovgalerkin/execution.h"
+#endif
+#include "steady_control.h"
+#include "step_reconstruction.h"
+#include "../io/history/sampling.h"
+#include "wall_history.h"
 #ifdef AERO_WITH_KOKKOS_GPU
 #include "../io/report.h"
 #include "../io/steady_report.h"
@@ -9,19 +16,20 @@
 #include "../bc/sem/execution.h"
 #include "../io/settings.h"
 #include "partition_kernels.h"
+#include "../turbulence/evolution.h"
+#ifdef AERO_HAS_ROTATION
+#include "../rotation/flux.h"
+#include "../rotation/torque.h"
+#endif
 #include "../parallel/parallel_for.h"
 #ifdef AERO_WITH_KOKKOS_GPU
 #include "../implicit/block_layout.h"
 #include "../implicit/spatial_jacobian.h"
 #include "../parallel/device_check.h"
 #include "../parallel/device_work.h"
-#ifdef AERO_HAS_MULTIGRID
 #include "../multigrid/coarse_step.h"
-#endif
 #include "../io/fields.h"
-#ifdef AERO_HAS_VISCOSITY
 #include "../viscosity/jacobian.h"
-#endif
 #endif
 #include "../residual/step_execution.h"
 #include <algorithm>
@@ -58,6 +66,12 @@ PartitionOperator::PartitionOperator(const MeshPartition& part, CvView cv, const
             nodes_.imports[owner].push_back(node);
         }
     }
+    // На коротких пакетах второй запуск дороже обмена. Общий размер
+    // сетки задаёт одинаковое расписание на всех рангах без редукции.
+    // На CPU дополнительный обход индексов и запуск потоков ещё заметны
+    // при 18 тыс. узлов. На GPU расчёт уже перекрывает обмен на такой сетке.
+    const Id min_nodes_per_batch=cuda?2048:32768;
+    split_faces_=world.size>1 && part.global_counts[0]/world.size>=min_nodes_per_batch;
     add_edge_surfaces(mesh, cv, periodic, frame, requests);
     const auto edge_count = surfaces_.size();
     add_boundary_surfaces(cv, periodic, part.physical_patches, patches, frame, options.gamma, requests);
@@ -121,7 +135,7 @@ void PartitionOperator::add_edge_surfaces(MeshView mesh, CvView cv, const Period
             return;
         }
         if (local) compute_[index] = index;
-        else compute_.push_back(index);
+        else if (!split_faces_ || receiver!=sender) compute_.push_back(index);
         if (requests) {
             const auto original =
                 periodic ? periodic->edges[edge].original : std::make_pair(ids_[begin], ids_[end]);
@@ -136,7 +150,24 @@ void PartitionOperator::add_edge_surfaces(MeshView mesh, CvView cv, const Period
     // На целой сетке каждый поток пишет в свою готовую позицию. При обмене
     // через MPI компактные списки соседей заполняются в прежнем порядке.
     if (local) parallel_for(count, prepare_edge);
-    else for (Id edge = 0; edge < count; ++edge) prepare_edge(edge);
+    else {
+        for (Id edge = 0; edge < count; ++edge) prepare_edge(edge);
+        if (!split_faces_) return;
+        // В начало списка исполнителя попадают только нужные соседям
+        // площадки. Все остальные можно считать во время обмена, в том числе
+        // на ранге без экспорта. Номера граней и порядок сумм не меняются.
+        export_end_=compute_.size();
+        for (Id i=0;i<surfaces_.size();++i) {
+            const auto& f=surfaces_[i];
+            if (owners_[f.begin]==world_.rank && owners_[f.end]==world_.rank)
+                compute_.push_back(i);
+        }
+        // При одностороннем обмене получатель может заранее декодировать
+        // газ и обработать столько же своих граней, пока сосед готовит экспорт.
+        Id incoming=0;
+        for (const auto& rows:edges_.imports) incoming+=rows.size();
+        export_end_=std::min<Id>(compute_.size(),std::max(export_end_,incoming));
+    }
 }
 
 // Добавляет физические границы, за которые отвечает эта подобласть.
@@ -164,7 +195,7 @@ void PartitionOperator::add_boundary_surfaces(CvView cv, const PeriodicPartition
 
 // Число узлов состояния с учётом удалённых узлов шаблонов реконструкции.
 Id PartitionOperator::state_nodes() const {
-    return ids_.size() + stencil_.extra_nodes.size();
+    return ids_.size() + stencil_.extra_nodes.size() + stencil_.images.size();
 }
 
 // Возвращает объём работы и обменов процесса для отчёта о разбиении.
@@ -201,7 +232,6 @@ Id PartitionOperator::prepare_stencil(const MeshPartition& part, const PeriodicP
     return world_.sum(stencil_.incomplete);
 }
 
-#ifdef AERO_HAS_VISCOSITY
 // Подготавливает геометрию и рабочие массивы вязкого оператора.
 void PartitionOperator::prepare_viscosity(const MeshPartition& part, const PeriodicPartition* seam,
         const ResidualFrame& frame, const RunSettings& run) {
@@ -218,11 +248,9 @@ void PartitionOperator::prepare_viscosity(const MeshPartition& part, const Perio
     world_.local([&] {
         aes_.reset(new viscosity::Aes);
         if (run.use_cuda) aes_->prepare_device_geometry();
-#ifdef AERO_HAS_TURBULENCE
         cfl_gas_only_ = run.cfl_gas_only;
         aes_->configure_les(run.turbulence,settings.prandtl,run.use_cuda,
                             world_.size==1 && !run.uses_implicit_time());
-#endif
         if (!direct) for (Id i = 0; i < ids_.size(); ++i) slots.emplace(ids_[i],i);
         for (Id k = 0; k < stencil_.extra_nodes.size(); ++k)
             slots.emplace(stencil_.extra_nodes[k].first,ids_.size()+k);
@@ -239,39 +267,43 @@ void PartitionOperator::prepare_viscosity(const MeshPartition& part, const Perio
         }
         return local;
     };
-#ifdef AERO_HAS_TURBULENCE
     aes_->configure_node_scale(part,seam,frame,world_,{grid_.surfaces,grid_.incidence,grid_.offsets},
                                grid_.edges,grid_.nodes,volumes_,run.turbulence_zone,surfaces_.data());
-#endif
     aes_->prepare(part,seam,frame,world_,settings,grid_.options.gamma,run.mach,grid_.nodes,locate);
     world_.local([&] {
-        for (Id face = grid_.edges; face < grid_.faces; ++face) {
-            const auto& s = surfaces_[face];
-            if (grid_.patches.by_patch[s.patch].type() == BoundaryType::Wall)
-                aes_->wall[s.begin] = 1;
+        if (grid_.faces>grid_.edges)
+            aes_->mark_walls(surfaces_.data()+grid_.edges,grid_.faces-grid_.edges,grid_.patches);
+        grid_.options.motion.thermal=aes_->thermal_data();
+#ifdef AERO_HAS_ROTATION
+        if (motion_ && motion_->moving() && aes_->has_walls()) {
+            if (motion_->velocity.empty()) motion_->prepare_velocity(part,frame);
+            grid_.options.motion.velocity=motion_->velocity.data();
         }
+#endif
         if (!run.use_cuda) {
             aes_->allocate_host(state_nodes(),run.uses_implicit_time());
             grid_.options.diffusion = aes_->view().rows;
             grid_.options.wall = aes_->wall.data();
         }
+#ifdef AERO_HAS_PETROVGALERKIN
+        // Прогонка PG всегда выполняется на хосте. Даже при расчёте на
+        // карте ей нужна маска AES, чтобы исключить поправку импульса
+        // стенки до вычисления старших мод и до пробы полной невязки.
+        // Активная геометрия карты получает свою копию в partition_gpu.cpp.
+        else if (run.pg_v_cycle) grid_.options.wall = aes_->wall.data();
+#endif
         prepare_nodal_gas();
         if (!stencil_.row_owner.empty()) grid_.stencil = stencil_.view(state_nodes());
     });
 }
-// При задании u=0 убираем только кинетическую энергию: начальные p и T сохраняются.
-void PartitionOperator::apply_wall_row(Id node, double* u) const {
-    if (!aes_->wall[node]) return;
-    for (unsigned m = 1; m+1 < width_; ++m) {
-        u[width_-1] -= .5 * (u[m]/u[0])*u[m];
-        u[m] = 0.;
-    }
+// Привязывает строку полного или выборочного поля к общей маске и кинематике.
+void PartitionOperator::apply_wall_row(Id node,double* u) const {
+    aes_->initialize_wall(node,u,grid_.options);
 }
 // Применяет условие прилипания на собственных узлах полного поля.
 void PartitionOperator::apply_wall(std::vector<double>& field) const {
-    for (Id node : owned) apply_wall_row(node, field.data() + node * width_);
+    for (Id node : owned) apply_wall_row(node,field.data()+node*width_);
 }
-#endif
 
 // Готовит данные ограничения шагов по опорам реконструкции.
 void PartitionOperator::prepare_stencil_rates(bool cuda) {
@@ -298,38 +330,31 @@ void PartitionOperator::prepare_stencil_rates(bool cuda) {
 
 // Согласует с соседями порядок узлов и рёбер и выделяет буферы для повторных обменов.
 void PartitionOperator::connect(bool cuda, bool implicit_time) {
-    Processes::Messages node_requests, edge_keys;
+    // Ключ базовой сетки — номер узла в meshdec. Согласование запросов
+    // общее с составной сеткой, где к номеру добавляется номер блока.
+    nodes_.resolve<Id>(world_,[&](Id i) {
+        return i<ids_.size()?ids_[i]:stencil_.extra_nodes[i-ids_.size()].first;
+    },[&](Id global) {
+        const auto it=std::lower_bound(ids_.begin(),ids_.end(),global);
+        if (it==ids_.end() || *it!=global) throw MeshError("Missing requested state");
+        const auto local=static_cast<Id>(it-ids_.begin());
+        if (owners_[local]!=world_.rank) throw MeshError("Invalid state owner");
+        return local;
+    });
+    Processes::Messages edge_keys;
     world_.local([&] {
-        node_requests.resize(world_.size);
         edge_keys.resize(world_.size);
         for (int p = 0; p < world_.size; ++p) {
-            for (Id i : nodes_.imports[p]) {
-                const Id global = i < ids_.size() ? ids_[i] : stencil_.extra_nodes[i - ids_.size()].first;
-                mdec::append_word(node_requests[p], global);
-            }
             for (Id f : edges_.exports[p]) {
                 mdec::append_word(edge_keys[p], ids_[surfaces_[f].begin]);
                 mdec::append_word(edge_keys[p], ids_[surfaces_[f].end]);
             }
         }
     });
-    const auto requests = world_.exchange(node_requests);
     const auto keys = world_.exchange(edge_keys);
     // Один раз сверяем порядок по глобальным номерам. На шагах MPI уже передаёт только числа.
     world_.local([&] {
         for (int p = 0; p < world_.size; ++p) {
-            for (std::size_t k = 0; k < requests[p].size(); k += 8) {
-                const Id global = mdec::read_word(requests[p], k);
-                const auto it = std::lower_bound(ids_.begin(), ids_.end(), global);
-                if (it == ids_.end() || *it != global) {
-                    throw MeshError("Missing requested state");
-                }
-                const auto local = static_cast<Id>(it - ids_.begin());
-                if (owners_[local] != world_.rank) {
-                    throw MeshError("Invalid state owner");
-                }
-                nodes_.exports[p].push_back(local);
-            }
             if (keys[p].size() % 16 || keys[p].size() / 16 != edges_.imports[p].size()) {
                 throw MeshError("Interface edge count mismatch");
             }
@@ -348,7 +373,6 @@ void PartitionOperator::connect(bool cuda, bool implicit_time) {
             pressure_exchange_.reset(new PartitionTransfers(nodes_, 1));
             pressure_exchange_->allocate(false); // Поля для файлов собираются в памяти CPU.
         }
-#ifdef AERO_HAS_TURBULENCE
         if(sa_active() || (aes_ && aes_->view().computes_les())) {
             turbulence_exchange_.reset(new PartitionTransfers(nodes_,1));
             turbulence_exchange_->allocate(cuda);
@@ -357,7 +381,6 @@ void PartitionOperator::connect(bool cuda, bool implicit_time) {
             sa_edge_exchange_.reset(new PartitionTransfers(edges_,1));
             sa_edge_exchange_->allocate(cuda);
         }
-#endif
         if (implicit_time) {
             derivative_exchange_.reset(new PartitionTransfers(edges_, 2 * width_ * width_));
             derivative_exchange_->allocate(cuda);
@@ -369,20 +392,38 @@ void PartitionOperator::connect(bool cuda, bool implicit_time) {
 #ifdef AERO_WITH_KOKKOS_GPU
 // Размещает данные сетки и индексы обмена в общей области памяти GPU.
 void PartitionOperator::layout_gpu(bool compact_buffer) {
-#ifdef AERO_HAS_VISCOSITY
     gpu_->set_viscosity(aes_.get());
-#endif
     gpu_->layout(grid_, compute_, owned, volumes_, state_nodes(), compact_buffer, world_.size == 1, inlets_);
-#ifdef AERO_HAS_SPONGE
-    // Один и тот же проход считает байты при пробе и размещает массивы при окончательной загрузке.
-    if (sponge_) {
-        auto& absorption=sponge_->stage;
-        if (sponge_->blocks.empty()) sponge_->device_slots=gpu_->layout_sponge(sponge_->slots);
-        else absorption.blocks=gpu_->layout_sponge(sponge_->blocks);
-        sponge_->device_reference = gpu_->layout_node_scalars(sponge_->count * width_);
-        absorption.field={gpu_->layout_sponge(sponge_->rates),sponge_->device_reference,true};
+#ifdef AERO_HAS_ROTATION
+    if (motion_) {
+        gpu_->set_spin(motion_->spin);
+        motion_->device_flux=gpu_->layout_node_scalars(motion_->flux.size(),motion_->flux.data());
+        if (!motion_->moments.empty()) {
+            static_assert(sizeof(Coordinate)==3*sizeof(double),"unexpected coordinate layout");
+            motion_->device_moments=reinterpret_cast<const Coordinate*>(
+                gpu_->layout_node_scalars(3*motion_->moments.size(),motion_->moments.front().begin()));
+            if (motion_->device_moments) std::vector<Coordinate>().swap(motion_->moments);
+        }
+        if (!motion_->arms.empty()) {
+            static_assert(sizeof(rotation::StressMoment)==9*sizeof(double),"unexpected moment layout");
+            const auto* ptr=gpu_->layout_node_scalars(9*motion_->arms.size(),motion_->arms.front().arm[0].values);
+            if (ptr) {
+                motion_->shear.moments=reinterpret_cast<const rotation::StressMoment*>(ptr);
+                std::vector<rotation::StressMoment>().swap(motion_->arms);
+            }
+        }
+        if (!motion_->velocity.empty())
+            motion_->device_velocity=gpu_->layout_node_scalars(motion_->velocity.size(),motion_->velocity.data());
+        const bool keep=grid_.options.motion.velocity!=nullptr; // Поля на CPU инициализируются после размещения GPU.
+        if (keep) gpu_->set_wall_velocity(motion_->device_velocity);
+        // Пробная раскладка возвращает nullptr. После окончательной синхронной
+        // загрузки статические коэффициенты блока нужны только на устройстве.
+        if (motion_->device_flux) std::vector<double>().swap(motion_->flux);
+        if (!keep && motion_->device_velocity) std::vector<double>().swap(motion_->velocity);
     }
 #endif
+    // Один и тот же проход считает байты при пробе и размещает массивы при окончательной загрузке.
+    if (sponge_) gpu_->layout_sponge(*sponge_,width_);
     if (heights_) device_heights_ = gpu_->layout_node_scalars(grid_.nodes, heights_);
     if (need_pressure_rate_) device_pressure_rate_ = gpu_->layout_node_scalars(owned.size());
     if (steady_steps_) {
@@ -391,30 +432,34 @@ void PartitionOperator::layout_gpu(bool compact_buffer) {
     }
     if (neighbour_limit_) {
         neighbour_limit_->scratch = gpu_->layout_node_scalars(grid_.nodes);
-        if (neighbour_limit_->halo) neighbour_limit_->halo->prepare_gpu(*gpu_);
+        if (neighbour_limit_->halo) gpu_->layout_transfers(*neighbour_limit_->halo);
     }
     if (track_time_) device_moments_ = gpu_->layout_moments(grid_.nodes);
     if (stencil_rates_) {
         auto& patch = *stencil_rates_;
         patch.nodes = gpu_->layout_node_scalars(patch.stride*state_nodes());
         patch.edges = gpu_->layout_node_scalars(patch.stride*grid_.edges);
-        if (patch.node_exchange) patch.node_exchange->prepare_gpu(*gpu_);
-        if (patch.edge_exchange) patch.edge_exchange->prepare_gpu(*gpu_);
+        if (patch.node_exchange) gpu_->layout_transfers(*patch.node_exchange);
+        if (patch.edge_exchange) gpu_->layout_transfers(*patch.edge_exchange);
     }
-    nodes_.prepare_gpu(*gpu_);
-    edges_.prepare_gpu(*gpu_);
-#ifdef AERO_HAS_TURBULENCE
-    if(turbulence_exchange_) turbulence_exchange_->prepare_gpu(*gpu_);
+    if (!symmetry_.empty()) device_symmetry_=gpu_->layout_sector(symmetry_);
+    if (sector_) {
+        sector_->device_rows=gpu_->layout_sector(sector_->rows);
+        sector_->device_images=gpu_->layout_sector(stencil_.images);
+        if (world_.size>1 || sector_->transport) sector_->device_sums=gpu_->layout_node_scalars(sector_->sums.size());
+        gpu_->layout_transfers(sector_->exchange);
+    }
+    gpu_->layout_transfers(nodes_);
+    gpu_->layout_transfers(edges_);
+    if(turbulence_exchange_) gpu_->layout_transfers(*turbulence_exchange_);
     if (sa_high_order_) sa_correction_ = gpu_->layout_node_scalars(grid_.edges);
-    if (sa_edge_exchange_) sa_edge_exchange_->prepare_gpu(*gpu_);
-#endif
+    if (sa_edge_exchange_) gpu_->layout_transfers(*sa_edge_exchange_);
     if (derivative_exchange_) {
-        derivative_exchange_->prepare_gpu(*gpu_);
+        gpu_->layout_transfers(*derivative_exchange_);
         gpu_->layout_linear_input(state_nodes() * width_);
     }
 }
 
-#ifdef AERO_HAS_VISCOSITY
 // Для компактного неявного расчёта на одной карте все эти поля вычисляются
 // заново после каждой поправки. Предиктор и сборка якобиана их не занимают:
 // вектора начинают запись только при входе в сам BiCGSTAB.
@@ -432,12 +477,11 @@ static implicit::KrylovScratch krylov_workspace(const residual_detail::Geometry&
     result.borrow(gas,g.nodes*sizeof(viscosity::Gas),unknowns);
     return result;
 }
-#endif
 
 // Верхняя граница дополнительной памяти BDF1. У кратных рёбер CSR может объединить
-// несколько вхождений в один блок. Оценка относится только к собственным строкам.
+// несколько вхождений в один блок. В строках owned для scalar учитываем и SA.
 static MeshIndex estimated_matrix_bytes(const residual_detail::Geometry& g, const std::vector<MeshIndex>& owned,
-                                        const implicit::NewtonSettings& settings) {
+                                        const implicit::NewtonSettings& settings,bool scalar) {
     const MeshIndex width = g.components(), block = width * width * sizeof(double);
     MeshIndex columns = owned.size(); // Одна диагональ на узел, один внедиагональный блок на соседа.
     for (auto node : owned)
@@ -446,6 +490,7 @@ static MeshIndex estimated_matrix_bytes(const residual_detail::Geometry& g, cons
     const MeshIndex neighbours = columns - owned.size();
     const MeshIndex neighbour_block = width * width * sizeof(implicit::LinearCoefficient);
     MeshIndex bytes = partition_bytes(0, columns, sizeof(MeshIndex));
+    if (scalar) bytes=partition_bytes(bytes,settings.csgs ? neighbours : columns,sizeof(implicit::LinearCoefficient));
     bytes = partition_bytes(bytes, owned.size(), block);
     bytes = partition_bytes(bytes, neighbours, neighbour_block);
     if (implicit::mixed_linear || settings.csgs)
@@ -456,13 +501,15 @@ static MeshIndex estimated_matrix_bytes(const residual_detail::Geometry& g, cons
 }
 
 // Оценивает объём памяти неявных матриц, векторов и вязких рабочих данных.
+// При scalar учитываем коэффициенты SA. В режиме modal свои поля Ньютона
+// и рабочие векторы SA входят в отдельную оценку PG.
 static MeshIndex implicit_storage_bytes(const residual_detail::Geometry& g, const std::vector<MeshIndex>& owned,
                                         const implicit::NewtonSettings& settings, MeshIndex gradient_bytes,
-                                        const implicit::GpuMatrixPlan* plan=nullptr, unsigned shared_vectors=0,
-                                        bool shared_start=false) {
+                                        const implicit::GpuMatrixPlan* plan, unsigned shared_vectors,
+                                        bool shared_start, bool modal,bool scalar) {
     const MeshIndex width=g.components(), block=width*width*sizeof(double);
     // Для компактного якобиана уже известны все столбцы и выравнивание цветных проходов.
-    MeshIndex bytes=plan ? implicit::gpu_matrix_bytes(*plan) : estimated_matrix_bytes(g,owned,settings);
+    MeshIndex bytes=plan ? implicit::gpu_matrix_bytes(*plan,scalar) : estimated_matrix_bytes(g,owned,settings,scalar);
     // Производные по концам ребра занимают два блока, граничная площадка — один.
     // До них в той же рабочей области собираются вязкие градиенты.
     const auto face_bytes = partition_bytes(partition_bytes(0, g.faces, block), g.edges, block);
@@ -473,42 +520,70 @@ static MeshIndex implicit_storage_bytes(const residual_detail::Geometry& g, cons
     // История BDF2 и промежуточное поле CSGS выделяются по запросу.
     const auto capacity = std::max<MeshIndex>(1,owned.size()*width);
     if (g.options.background.active() || settings.jacobian_update_every>1) bytes = partition_bytes(bytes, owned.size(), width*sizeof(double));
-    if (settings.second_order) bytes=partition_bytes(bytes,capacity,sizeof(double));
+    if (settings.second_order && !modal) bytes=partition_bytes(bytes,capacity,sizeof(double));
     if (settings.csgs && !plan) {
         bytes=partition_bytes(bytes,capacity,sizeof(double));
         bytes=partition_bytes(bytes,owned.size(),2*sizeof(MeshIndex)); // Порядок и обратный порядок.
         bytes=partition_bytes(bytes,g.nodes,sizeof(MeshIndex));       // Полный узел -> собственная строка.
     }
     if (owned.empty()) return partition_bytes(bytes, 2, sizeof(double)); // Рабочие адреса двух пустых буферов.
-    return partition_bytes(bytes, owned.size(), (implicit::NewtonFieldCount-unsigned(shared_start) + implicit::KrylovFieldCount-shared_vectors) *
+    // У PG остаётся BdfLinearSystem для средних, но поля BdfStep, в том числе
+    // история BDF2, заменены собственным рабочим пространством всех мод.
+    const unsigned fields=modal?0u:implicit::NewtonFieldCount-unsigned(shared_start);
+    return partition_bytes(bytes, owned.size(), (fields + implicit::KrylovFieldCount-shared_vectors) *
                                                 width * sizeof(double));
 }
 
-// Оценивает объём по той же раскладке и резервирует память карты.
-void PartitionOperator::reserve_gpu(bool compact_buffer, GpuMemoryFit& fit, const implicit::NewtonSettings* settings) {
-    shared_csgs_ = settings && settings->csgs;
-    shared_step_start_=settings && !settings->second_order && world_.size==1 && grid_.options.retry_nonphysical;
-    MeshIndex extra = 0, gradient_bytes = 0;
-#ifdef AERO_HAS_VISCOSITY
+// Считает объём отложенных массивов неявного шага. Размер градиентов нужен и при повторной раскладке.
+MeshIndex PartitionOperator::implicit_gpu_bytes(const implicit::NewtonSettings* settings, MeshIndex& gradient_bytes,
+                                                 bool modal,bool scalar) const {
+    MeshIndex extra = 0;
+    gradient_bytes = 0;
     if (settings && aes_) {
         const auto v = aes_->view();
         // На смешанной сетке часть пар добавляет новые столбцы; считаем верхнюю границу до резервирования карты.
         if (!settings->compact_jacobian)
             extra = partition_bytes(extra,v.neighbour_count,
                 sizeof(Id)*(1u+unsigned(implicit::mixed_linear || settings->csgs))
-                +width_*width_*sizeof(implicit::LinearCoefficient));
+                +(width_*width_+unsigned(scalar))*sizeof(implicit::LinearCoefficient));
         extra = partition_bytes(extra,state_nodes()+1,sizeof(Id));
         extra = partition_bytes(extra,v.vertex_count,sizeof(viscosity::ColumnElement));
         gradient_bytes = partition_bytes(0,v.vertex_count,sizeof(viscosity::Gradient));
         if (settings->csgs) extra = partition_bytes(extra,state_nodes()-grid_.nodes,sizeof(Id));
     }
-#endif
     if (settings) extra = partition_bytes(extra, 1, implicit_storage_bytes(grid_, owned, *settings, gradient_bytes,
-                                                                         nullptr,0,shared_step_start_));
-#ifdef AERO_HAS_MULTIGRID
+                                                                         nullptr,0,shared_step_start_,modal,scalar));
+    return extra;
+}
+
+// Оценивает память грубого уровня с учётом рабочего пространства выбранной раскладки.
+MeshIndex PartitionOperator::coarse_gpu_bytes(const implicit::NewtonSettings* settings) const {
+    MeshIndex coarse_bytes=0;
+    if (coarse_graph_) {
+        implicit::KrylovScratch scratch;
+        if (world_.size==1 && aes_ && aes_->uses_device_cell_gradients() && settings && settings->compact_jacobian)
+            scratch=krylov_workspace(grid_,aes_->uses_implicit_coordinates());
+        coarse_bytes=multigrid::CoarseStep::storage_bytes(*coarse_graph_,owned.size(),width_,scratch,true);
+    }
+    return coarse_bytes;
+}
+
+// Оценивает объём по той же раскладке и резервирует память карты.
+void PartitionOperator::reserve_gpu(bool compact_buffer, GpuMemoryFit& fit, const implicit::NewtonSettings* settings) {
+    shared_csgs_ = settings && settings->csgs;
+    shared_step_start_=settings && !settings->second_order && world_.size==1 && grid_.options.retry_nonphysical;
+    MeshIndex gradient_bytes = 0;
+    const bool modal=fit.pg.modal!=0;
+    const bool scalar=settings && sa_active();
+    MeshIndex scalar_vectors=0;
+    if (scalar && !modal) {
+        const auto fields=turbulence::scalar_work_fields(width_,settings->jacobian_update_every>1);
+        scalar_vectors=partition_bytes(0,std::max<MeshIndex>(1,owned.size()),fields*sizeof(double));
+        if (world_.size>1) scalar_vectors=partition_bytes(scalar_vectors,state_nodes(),sizeof(double));
+    }
+    MeshIndex extra = implicit_gpu_bytes(settings, gradient_bytes,modal,scalar);
     if (settings && settings->steady_multigrid)
         coarse_graph_=std::make_shared<multigrid::Aggregates>(grid_,owned.size(),world_.size==1 ? nullptr : owned.data());
-#endif
     // Пробует разместить рабочие данные в доступной памяти GPU.
     bool compact_gas_cache=false;
     // Каждая попытка считает запас от одного исходного бюджета, в том числе
@@ -518,22 +593,15 @@ void PartitionOperator::reserve_gpu(bool compact_buffer, GpuMemoryFit& fit, cons
         gpu_.reset(new PartitionGpu);
         gpu_->cache_compact_gas(compact_gas_cache);
         layout_gpu(compact_buffer);
-        MeshIndex coarse_bytes=0;
-#ifdef AERO_HAS_MULTIGRID
-        if (coarse_graph_) {
-            implicit::KrylovScratch scratch;
-#ifdef AERO_HAS_VISCOSITY
-            if (world_.size==1 && aes_ && aes_->uses_device_cell_gradients() && settings && settings->compact_jacobian)
-                scratch=krylov_workspace(grid_,aes_->uses_implicit_coordinates());
-#endif
-            coarse_bytes=multigrid::CoarseStep::storage_bytes(*coarse_graph_,owned.size(),width_,scratch,true);
-        }
-#endif
+        const MeshIndex coarse_bytes = coarse_gpu_bytes(settings);
+        const MeshIndex implicit_bytes=partition_bytes(extra,1,scalar_vectors);
         if (fit.free_bytes) {
-            const auto deferred = partition_bytes(extra, 1, coarse_bytes);
+            // Матрицу PG размещаем сразу после раскладки. Интерполяция и
+            // рабочие поля появятся позднее при первом неявном шаге.
+            const auto deferred = partition_bytes(partition_bytes(implicit_bytes,1,coarse_bytes),1,fit.pg.total()-fit.pg.sparse);
             fit.budget = std::min(initial_budget, GpuMemoryFit::layout_budget(fit.free_bytes, deferred));
         }
-        fit.failed = !gpu_->reserve(fit, extra,coarse_bytes);
+        fit.failed = !gpu_->reserve(fit, implicit_bytes,coarse_bytes);
     };
     // Сохраняем кэш газа и нормалей, пока он помещается вместе с рабочими полями.
     // Для остальных сеток уже выбрана короткая запись по размерности элемента.
@@ -544,7 +612,6 @@ void PartitionOperator::reserve_gpu(bool compact_buffer, GpuMemoryFit& fit, cons
             try_layout();
         }
     };
-#ifdef AERO_HAS_VISCOSITY
     // Обе компактные раскладки собирают блоки в готовом графе матрицы.
     // Выбираем их по объёму фактических таблиц после осмотра связности сетки.
     const auto try_compact_geometry = [&] {
@@ -562,7 +629,7 @@ void PartitionOperator::reserve_gpu(bool compact_buffer, GpuMemoryFit& fit, cons
             }
             extra=implicit_storage_bytes(grid_,owned,*settings,aes_->has_gradient_tiles() ? 0 : gradient_bytes,
                                          matrix_plan_.get(),krylov_workspace(grid_,aes_->uses_implicit_coordinates()).count,
-                                         shared_step_start_);
+                                         shared_step_start_,modal,scalar);
         }
         try_layout();
     };
@@ -571,12 +638,10 @@ void PartitionOperator::reserve_gpu(bool compact_buffer, GpuMemoryFit& fit, cons
         // Если нормали не помещаются, оставляем узловой газ отдельно.
         try_compact_geometry();
         if (fit.failed) grid_.packed = {};
-#ifdef AERO_HAS_TURBULENCE
         // Узловой газ обслуживает все грани и материал явной стадии. Сначала
         // пробуем сохранить его без массива нормалей, затем сверяем размер
         // той же аффинной геометрии с минимальным набором рабочих массивов.
         compact_gas_cache=fit.failed && !settings && world_.size==1 && aes_->view().c_des>0.;
-#endif
         // Узловой газ использует каждое ребро. Сначала пробуем сохранить его,
         // освобождая необязательные таблицы осреднения материальных коэффициентов.
         const auto fit_material = [&] {
@@ -611,9 +676,6 @@ void PartitionOperator::reserve_gpu(bool compact_buffer, GpuMemoryFit& fit, cons
         }
     }
     if (aes_ && !fit.failed) aes_->finish_device_geometry();
-#else
-    fit_common();
-#endif
 }
 
 // Загружает текущее и начальное поля в размеченную память GPU.
@@ -625,12 +687,10 @@ void PartitionOperator::upload_state(const std::vector<double>& state, const std
 // Сохраняет поле перед попыткой шага или восстанавливает его после отказа.
 void PartitionOperator::copy_backup(std::vector<double>& state, std::vector<double>& backup, bool restore) {
     if (restore) gas_current_ = false;
-#ifdef AERO_HAS_TURBULENCE
     if(sa_active()) {
         if(restore) sa_dt_=0.;
         sa_apply(sa_step(),restore?turbulence::Operation::RestoreBackup:turbulence::Operation::SaveBackup);
     }
-#endif
 #ifdef AERO_WITH_KOKKOS_GPU
     if (gpu_) { gpu_->copy_backup(state.size(), restore); return; }
 #endif
@@ -685,8 +745,7 @@ bool PartitionOperator::failed_nodes(const std::vector<double>& state, std::vect
     }
 #endif
     auto* cache = implicit ? partition_detail::validation_cache(grid_, world_.size == 1, owned.size()) : nullptr;
-    for (Id node : owned)
-        if (!partition_detail::admissible_node(grid_, state.data(), node, cache)) failed.push_back(node);
+    partition_detail::failed_gas_nodes(grid_,state.data(),owned,failed,cache);
     return failed.empty() && cache;
 }
 
@@ -712,15 +771,10 @@ void PartitionOperator::set_flux_weights(double upwind, double hybrid) {
 // При смене CFL печатаем переход и применённый коэффициент MP, если схема его использует.
 void PartitionOperator::set_courant(double previous_cfl, double cfl, bool implicit_time) {
     auto& mp = grid_.stencil.mp5;
-    mp.alpha = mp5_alpha_for_time_scheme(cfl, implicit_time);
+    mp.alpha = step_alpha(previous_cfl,cfl,implicit_time,!world_.rank,mp.enabled || mp.weno);
 #ifdef AERO_WITH_KOKKOS_GPU
     if (gpu_) gpu_->set_alpha(mp.alpha);
 #endif
-    if (!world_.rank && previous_cfl != cfl) {
-        std::cout << "CFL " << previous_cfl << " -> " << cfl;
-        if (mp.enabled || mp.weno) std::cout << " | MP alpha = " << mp.alpha;
-        std::cout << std::endl;
-    }
 }
 
 // Для low и on достаточно отказа одного конца ребра, чтобы брать оба следа из узлов.
@@ -744,8 +798,7 @@ void PartitionOperator::set_low_order(std::vector<double>& marks) {
         auto& face = surfaces_[e];
         // При сбросе low берём постоянные ограничения из исходного шаблона.
         // Текущий флаг площадки может содержать метку предыдущего отказа.
-        face.use_nodal_traces = stencil_.nodal_traces[e] ||
-                                marks[width_ * face.begin] || marks[width_ * face.end];
+        mark_step_face(face,stencil_.nodal_traces[e],marks.data(),width_);
     });
 #ifdef AERO_WITH_KOKKOS_GPU
     if (gpu_) gpu_->update_surfaces(surfaces_);
@@ -771,15 +824,17 @@ void PartitionOperator::prepare_surface_readback(std::vector<Id> slots) {
     gpu_->prepare_surface_readback(std::move(slots));
 }
 #endif
-void PartitionOperator::download(std::vector<double>& state, bool surface_only) const {
+// Предел limit ограничивает копирование префиксом датчиков при редком выводе срезов.
+void PartitionOperator::download(std::vector<double>& state, bool surface_only, std::size_t limit) const {
 #ifdef AERO_WITH_KOKKOS_GPU
     if (gpu_) {
-        if (surface_only) gpu_->download_surface(state);
+        if (surface_only) gpu_->download_surface(state,limit);
         else gpu_->download(state);
     }
 #else
     (void)state;
     (void)surface_only;
+    (void)limit;
 #endif
 }
 
@@ -790,9 +845,7 @@ void PartitionOperator::halo(std::vector<double>& u, double* seconds) {
     if (gpu_) field = gpu_->active_grid().state;
 #endif
     nodes_.transfer(world_, {width_, field, nullptr}, device(), seconds);
-#ifdef AERO_HAS_TURBULENCE
     if(sa_active()) sa_exchange();
-#endif
 }
 
 // Накопление выполняется там же, где хранится принятое состояние. На GPU
@@ -938,15 +991,8 @@ void PartitionOperator::output_gradients(const std::vector<double>& state, std::
     const unsigned stride = exchange ? width_ : 1;
     const GradientOutputColumn curl_column(rotation, grid_.nodes, buffer, stride, 0);
     const GradientOutputColumn density_column(schlieren, grid_.nodes, buffer, stride, 1);
-    // Извлекает компоненты скорости из текущего газового поля.
-    const auto velocity=[&](Id i,unsigned axis) {
-        const double* u=state.data()+i*width_;
-        return grid_.options.background.active()?u[axis+1]:u[axis+1]/u[0];
-    };
-    parallel_for(owned.size(),[&](Id row){
-        const auto i=owned[row];
-        diagnostic::Curl curl{};
-        double gradient[3]{};
+    // Возвращает интегральные составляющие до деления на объём и взятия модуля.
+    const auto moments=[&](Id i,diagnostic::Curl& curl,double* gradient) {
         for (auto k=offsets_[i];k<offsets_[i+1];++k) {
             const auto entry=incidence_[k];
             if (entry.face()>=grid_.edges) continue;
@@ -961,13 +1007,55 @@ void PartitionOperator::output_gradients(const std::vector<double>& state, std::
             }
             if (rotation) {
                 double jump[3]{};
-                for (unsigned a=0;a<grid_.dim;++a) jump[a]=velocity(j,a)-velocity(i,a);
+                history::velocity_jump(state.data()+i*width_,state.data()+j*width_,grid_.dim,
+                                       grid_.options.background.active(),jump);
                 curl.add(face.area,jump,factor);
             }
         }
+    };
+    parallel_for(owned.size(),[&](Id row){
+        const auto i=owned[row];
+        diagnostic::Curl curl{};
+        double gradient[3]{};
+        moments(i,curl,gradient);
         if (rotation) curl_column.store(i,curl.magnitude(1./volumes_[i]));
         if (schlieren) density_column.store(i,std::sqrt(euler_detail::dot(grid_.dim,gradient,gradient))/volumes_[i]);
     });
+    if (sector_) {
+        // Сначала суммируем векторы в общих осях. Модули двух половин
+        // складывать нельзя. Буфер и порядок обмена совпадают с невязкой.
+        auto& s=*sector_;
+        const unsigned size=width_+1;
+        parallel_for(s.rows.size(),[&](Id k) {
+            diagnostic::Curl curl{};
+            double grad[3]{};
+            moments(s.rows[k].node,curl,grad);
+            auto* data=s.sums.data()+k*size;
+            std::copy_n(curl.value,3,data);
+            std::copy_n(grad,grid_.dim,data+3);
+        });
+        if (exchange) s.exchange.transfer(world_,{size,s.sums.data(),nullptr});
+        parallel_for(s.rows.size(),[&](Id k) {
+            const auto& row=s.rows[k];
+            const auto* local=s.sums.data()+size*k;
+            const auto* mate=s.sums.data()+size*row.mate;
+            // В плоской задаче ротор перпендикулярен плоскости.
+            const auto norm=[&](unsigned offset,unsigned d) {
+                Coordinate total{},other{};
+                std::copy_n(local+offset,d,total.begin());
+                if (row.step()) {
+                    std::copy_n(mate+offset,d,other.begin());
+                    auto turn=s.turn;
+                    turn.sine*=-row.step();
+                    turn.apply(3,other.begin());
+                    total=total+other;
+                } else total=s.turn.axis*dot3(total,s.turn.axis);
+                return coordinate_length(total)/volumes_[row.node];
+            };
+            if (rotation) curl_column.store(row.node,norm(0,3));
+            if (schlieren) density_column.store(row.node,norm(3,grid_.dim));
+        });
+    }
     if (!exchange) return;
     halo_host(buffer);
     parallel_for(grid_.nodes,[&](Id i) {
@@ -981,14 +1069,42 @@ void PartitionOperator::halo_host(std::vector<double>& u) {
     nodes_.transfer(world_, {width_, u.data(), nullptr});
 }
 
-// Вычисляет потоки на принадлежащих процессу поверхностях и получает остальные от соседей.
-bool PartitionOperator::assemble_fluxes(const std::vector<double>& u, const std::vector<double>& initial,
-                                        SolverTimings& timing, bool trial, bool retry_boundary, bool intermediate_explicit, bool validated_gas) {
-#ifndef AERO_HAS_VISCOSITY
-    (void)intermediate_explicit; // Пропуск сборки диффузионного CFL нужен только вязкому оператору.
+#ifdef AERO_HAS_PETROVGALERKIN
+// На хост нужны только физические границы для касательного продолжения PG.
+// Внутренние потоки остаются на устройстве для последующей работы SA.
+void PartitionOperator::read_pg_boundary() {
+#ifdef AERO_WITH_KOKKOS_GPU
+    if (gpu_) {
+        const auto n=grid_.faces-grid_.edges;
+        if (n) {
+            flux_.resize(n);
+            pg::read_active(0,flux_.data(),gpu_->active_grid().flux+grid_.edges,n);
+        }
+    }
 #endif
+}
+
+// Одна формула для локального вклада и непосредственной сборки в поле PG.
+// rhs находится в памяти активного исполнителя.
+void PartitionOperator::add_pg_physics(double* rhs,bool first_order,bool combine,bool sipg) {
+#ifdef AERO_WITH_KOKKOS_GPU
+    if (gpu_) {
+        const auto& g=gpu_->active_grid();
+        pg::BalanceRow job{g.geometry,g.owned,g.flux,g.volumes,rhs,first_order,combine,sipg};
+        device_work::check(device_work::aero_pg_balance(job,owned.size()));
+        return;
+    }
+#endif
+    pg::BalanceRow job{grid_,owned.data(),flux_.data(),volumes_,rhs,first_order,combine,sipg};
+    parallel_for(owned.size(),job);
+}
+#endif
+
+// Вычисляет потоки на принадлежащих процессу поверхностях и получает остальные от соседей.
+bool PartitionOperator::assemble_fluxes(std::vector<double>& u, const std::vector<double>& initial,
+                                        SolverTimings& timing, FluxUse use, bool trial, bool retry_boundary, bool validated_gas) {
+    const bool intermediate_explicit=use==FluxUse::Intermediate;
     if (bdf_) bdf_->invalidate_spatial_balance();
-#ifdef AERO_HAS_TURBULENCE
     if(sa_active()) sa_exchange();
     if (aes_ && aes_->view().computes_les()) {
         // У пробной поправки Ньютона рабочая вязкость SA фиксирована. Газ нужен
@@ -997,12 +1113,72 @@ bool PartitionOperator::assemble_fluxes(const std::vector<double>& u, const std:
         update_les(u,timing,frozen_ddes ? viscosity::Evaluation::DdesGasOnly : viscosity::Evaluation::LesClosure);
         ddes_filter_pending_ = frozen_ddes;
     }
-#endif
     bool physical = true;
     std::vector<Id> failed;
     // Вычисляет очередной этап оператора для текущего состояния поля.
+    // Индексы помечают, какие значения уже можно отправлять. Порядок
+    // поверхностей и суммирования невязок при разбиении не меняется.
+    residual_detail::FaceBatch tail{};
+    auto* const compute_seconds=timing.counter(SolverTimings::Flux);
+    const auto convective=[&](residual_detail::FaceBatch batch) {
+#ifdef AERO_HAS_ROTATION
+        if (motion_ && motion_->moving()) {
+            rotation::Faces movement{motion_->flux.data(),motion_->spin.project(boundary_time_),0,false};
+#ifdef AERO_WITH_KOKKOS_GPU
+            if (gpu_) {
+                movement.speed=motion_->device_flux;
+                const auto& grid=gpu_->active_grid();
+                // На одной карте промежуточные стадии SSPRK3 могут ждать
+                // проверки до конца очереди. Нумерацию задаёт PartitionGpu::update.
+                if (grid.stage_offset) movement.failure_offset=grid.stage_offset-grid.geometry.faces;
+                device_work::check(device_work::aero_device_rotation_faces(batch,movement,grid.bad));
+            } else
+#endif
+                residual_detail::cpu_face_fluxes(batch,ids_.data(),&movement);
+        } else
+#endif
+        {
+#ifdef AERO_WITH_KOKKOS_GPU
+            if (gpu_) gpu_->fluxes(batch);
+            else
+#endif
+                residual_detail::cpu_face_fluxes(batch, ids_.data());
+        }
+    };
+    const auto finish_fluxes=[&] {
+        // Скорость сетки меняет только конвективный поток. Общая сборка AES
+        // обязательна также для ALE, в том числе перед вычислением строк SA.
+        if (sector_ && world_.size==1) complete_sector();
+        if (aes_) {
+            const auto phase = viscosity::Evaluation::Full;
+#ifdef AERO_WITH_KOKKOS_GPU
+            if (gpu_) gpu_->viscous_fluxes(phase,!intermediate_explicit);
+            else
+#endif
+                aes_->evaluate(u.data(), grid_.packed.gas, gas_current_ && grid_.packed.gas, phase,!intermediate_explicit);
+        }
+    };
+    const auto check_fluxes=[&] {
+#ifdef AERO_WITH_KOKKOS_GPU
+        if (!gpu_) return;
+#ifdef AERO_HAS_ROTATION
+        // На одной карте отложенные стадии и height проверяют ошибку
+        // вместе со следующей операцией. У двух частей MPI общий флаг.
+        if (motion_ && motion_->moving() && (gpu_->active_grid().stage_offset ||
+                (use==FluxUse::BeforeCfl && heights_ && world_.size==1))) return;
+#endif
+        gpu_->check_fluxes();
+#endif
+    };
+    // Для режима с откатом сначала нужна общая проверка всего пакета.
+    bool split=split_faces_ && !trial && !retry_boundary;
+    bool overlap=split;
+    if (aes_) {
+        split=false;
+        overlap=true;
+    }
     const auto compute = [&] {
-        WallTimer timer(timing.counter(SolverTimings::Flux));
+        WallTimer timer(compute_seconds);
         // Подготавливаем скорость до выбора режима Роу, без ветвления в цикле граней.
         sem::apply(inlets_,boundary_time_,boundary_profiles_.data());
         // Каждый процесс вычисляет назначенные ему поверхности, включая физические площадки своих узлов.
@@ -1015,27 +1191,30 @@ bool PartitionOperator::assemble_fluxes(const std::vector<double>& u, const std:
                                        nullptr, nullptr, gas_current_};
         // Флаг относится только к этому вызову после проверки того же пробного поля.
         batch.gas_current = batch.gas_current || validated_gas;
-        if (first_order_start) batch.use_first_order();
+        if (!stencil_.images.empty()) {
+            double* state=u.data();
 #ifdef AERO_WITH_KOKKOS_GPU
-        if (gpu_) gpu_->fluxes(batch);
-        else
+            if (gpu_) state=gpu_->active_grid().state;
 #endif
-            residual_detail::cpu_face_fluxes(batch, ids_.data());
-#ifdef AERO_HAS_VISCOSITY
-        if (aes_) {
-            const auto phase = viscosity::Evaluation::Full;
-#ifdef AERO_WITH_KOKKOS_GPU
-            if (gpu_) gpu_->viscous_fluxes(phase,!intermediate_explicit);
-            else
-#endif
-                aes_->evaluate(u.data(), grid_.packed.gas, gas_current_ && grid_.packed.gas, phase,!intermediate_explicit);
+            update_sector_images(state,batch.gas_current?batch.geometry.packed.gas:nullptr,false);
         }
-#endif
-#ifdef AERO_WITH_KOKKOS_GPU
-        if (gpu_) gpu_->check_fluxes();
-#endif
+        if (first_order_start) batch.use_first_order();
+        if (split && export_end_<batch.count) {
+            tail=batch;
+            // Первая часть уже декодирует газ для всех узлов.
+            if (export_end_) tail.gas_current=true;
+            tail.indices+=export_end_;
+            tail.count-=export_end_;
+            batch.count=export_end_;
+        }
+        if (!tail.count || batch.count) convective(batch);
+        if (world_.size==1) finish_fluxes();
+        if (!split) check_fluxes();
     };
-    world_.local([&] {
+    // GPU ставит первую часть перед упаковкой, вторую во время обмена.
+    // Проверку флага выполняем после MPI_Waitall, чтобы MPI мог передавать
+    // данные, пока устройство обрабатывает локальные площадки.
+    if (!split) world_.local([&] {
         try { compute(); }
         catch (const BoundaryFluxFailure& e) {
             if (!trial && !retry_boundary) throw;
@@ -1052,16 +1231,14 @@ bool PartitionOperator::assemble_fluxes(const std::vector<double>& u, const std:
     if (retry_boundary && !trial) {
         RejectedGasState::check(world_, failed);
     }
-#ifdef AERO_HAS_TURBULENCE
     // Обновляет рабочую вязкость SA вместе с пробным газовым состоянием.
     const auto update_sa=[&] {
-        if (sa_active() && sa_dt_ == 0.) evaluate_sa(u,timing,false,false,false,intermediate_explicit);
+        if (use!=FluxUse::PgGas && sa_active() && sa_dt_ == 0.)
+            evaluate_sa(u,timing,false,false,false,intermediate_explicit);
     };
-#endif
     if (world_.size == 1) {
-#ifdef AERO_HAS_TURBULENCE
+        if (physical && sector_) complete_sector_diffusion();
         if (physical) update_sa();
-#endif
         return physical;
     }
     // До обмена потоками все процессы должны принять одно решение об откате.
@@ -1071,28 +1248,48 @@ bool PartitionOperator::assemble_fluxes(const std::vector<double>& u, const std:
 #ifdef AERO_WITH_KOKKOS_GPU
     if (gpu_) flux = gpu_->active_grid().flux;
 #endif
-    edges_.transfer(world_, {width_, nullptr, flux}, device(),
-                           timing.counter(SolverTimings::FluxExchange));
-#ifdef AERO_HAS_TURBULENCE
+    const auto local_fluxes=[&] {
+        WallTimer timer(compute_seconds);
+        if (tail.count) convective(tail);
+        finish_fluxes();
+    };
+    auto* const exchange_seconds=timing.counter(SolverTimings::FluxExchange);
+    const auto validate=[&] {
+        WallTimer timer(compute_seconds);
+        check_fluxes();
+    };
+    PartitionTransfers::ExchangeStage stage(compute,validate);
+    if (overlap) edges_.overlap(world_,{width_,nullptr,flux},device(),local_fluxes,exchange_seconds,
+                                false,{},split?&stage:nullptr);
+    else edges_.transfer(world_,{width_,nullptr,flux},device(),exchange_seconds);
+    if (sector_) {
+        WallTimer timer(timing.counter(SolverTimings::FluxExchange));
+        complete_sector();
+        complete_sector_diffusion();
+    }
     update_sa();
-#endif
     return true;
+}
+
+// При откате масштабируем фактический минимум, сохраняя отношения соседних шагов.
+double PartitionOperator::reduce_auto_attempt(double failed_dt,double factor) {
+    sa_rate_dt_=0.;
+    retry_dt_=steady_detail::reduced_time(failed_dt,factor);
+    return retry_dt_;
 }
 
 // После отказа повторяем ту же попытку с половиной фактически использованного шага.
 void PartitionOperator::retry_auto_step(double failed_dt) {
     // У BDF газ уже восстановлен из U_n. SA имеет собственную копию начала этого шага.
-#ifdef AERO_HAS_TURBULENCE
     if (sa_active()) {
         sa_dt_ = 0.;
         sa_prediction_pending_ = false;
         world_.local([&] { sa_apply(sa_step(),turbulence::Operation::RestoreStart); });
         sa_exchange();
     }
-#endif
     gas_current_ = false;
-    if (++retries_ > 12) throw std::runtime_error("Auto LTS: BiCGSTAB failed after 12 step reductions");
-    reduce_auto_attempt(failed_dt, .5);
+    sa_rate_dt_=0.;
+    retry_dt_=steady_detail::retry(retries_,failed_dt);
 }
 
 // Ищем владельца один раз. Для отчёта читаем только данные выбранного узла.
@@ -1130,9 +1327,7 @@ void PartitionOperator::read_rate_probe(double accepted_dt, double* values, Mesh
             for (unsigned k=0; k<2; ++k) marks[k] = read(stencil_rates_->nodes + stencil_rates_->stride*node+2+k);
         }
         values[3] = rate_control_ && rate_samples_ > 1 ? read(rate_history_ + LocalRateLimit::Width*probe_row_ + LocalRateLimit::CflFraction) : 1.;
-#ifdef AERO_HAS_TURBULENCE
         if (sa_active()) values[2] = std::abs(read(sa_step().transport.sa.rate+node));
-#endif
     });
     if (world_.size > 1) world_.broadcast(values, 4, probe_owner_);
     if (!review) return;
@@ -1177,9 +1372,9 @@ void PartitionOperator::prepare_steady_steps(bool gpu, LocalStepMode mode, doubl
     adaptive_step_ = adaptive_step;
     // В режиме work достаточно общей пространственной нормы и счётчика СЛАУ.
     // Поля с историей по узлам и межпроцессный обмен шаблонов ему не нужны.
-    rate_control_ = residual_limit == ResidualLimit::Node || residual_limit == ResidualLimit::Stencil;
+    rate_control_=steady_detail::rate_limit(residual_limit);
     cfl_after_limit_ = residual_limit == ResidualLimit::Cfl;
-    if (residual_limit == ResidualLimit::Work || residual_limit == ResidualLimit::Stencil || cfl_after_limit_)
+    if (steady_detail::work_limit(residual_limit))
         step_spread_.reset(new SteadyStepSpread);
     if (residual_limit == ResidualLimit::Stencil) {
         stencil_rates_.reset(new StencilRateStorage);
@@ -1240,65 +1435,183 @@ void PartitionOperator::prepare_neighbour_step_limit(double ratio, bool cuda) {
 // Уменьшает шаги до выполнения ограничения на соседних узлах.
 void PartitionOperator::limit_neighbour_steps() {
     auto& limit = *neighbour_limit_;
-    if (maximum_step_ == minimum_step_) {
-        limit.before = limit.after = 1.;
-        return; // Все фактические шаги одинаковы, включая случай общего max_ratio=1.
-    }
-    const auto gas = cfl_grid();
-    bool first = true;
-    for (;;) {
-        double*& current = steady_steps_->values;
-        if (limit.halo) limit.halo->transfer(world_, {1,current,nullptr}, device());
-        const residual_detail::NeighbourStepSweep sweep{gas.owned, gas.offsets, gas.speeds.incidence,
-            gas.speeds.surfaces, grid_.edges, current, limit.scratch, limit.ratio, minimum_step_};
-        residual_detail::NeighbourStepRange range{1., 0., 0};
-        world_.local([&] {
-            if (owned.empty()) return; // Пустой ранг всё равно участвует в обменах и проверке сходимости.
-#ifdef AERO_WITH_KOKKOS_GPU
-            if (gpu_) {
-                device_work::check(device_work::aero_device_neighbour_steps(sweep, owned.size(), &range));
-                return;
-            }
-#endif
-            host_parallel::ensure_runtime();
-            residual_detail::sweep_neighbour_steps(host_parallel::Range(0,owned.size()), sweep, range);
+    steady_detail::neighbours(world_,device()!=nullptr,cfl_grid(),grid_.edges,minimum_step_,maximum_step_,
+        steady_steps_->values,limit,[&](double* current) {
+            if (sector_) complete_sector({SectorField::Minimum,current,1,false});
+            if (limit.halo) limit.halo->transfer(world_,{1,current,nullptr},device());
         });
-        if (first) limit.before = world_.reduce_double(range.ratio, true);
-        // Минимальный узловой dt не меняется: каждому соседу разрешён как минимум
-        // этот шаг. Пропорциональное уменьшение всей попытки тоже сохраняет все отношения.
-        if (limit.ratio == 1.) {
-            std::swap(current, limit.scratch);
-            maximum_step_ = minimum_step_;
-            limit.after = 1.;
-            return;
-        }
-        const bool changed = world_.size == 1 ? range.changed != 0 : world_.sum(range.changed) != 0;
-        if (!changed) {
-            // Записанные значения уже совпадают с исходными. Оставляем поле с заполненными halo.
-            maximum_step_ = world_.reduce_double(range.maximum, true);
-            limit.after = first ? limit.before : world_.reduce_double(range.ratio, true);
-            return;
-        }
-        // Одновременно переходим к новым шагам на ВСЕХ разделах, даже если
-        // на этом ранге пока не было уменьшения. Следующий проход увидит изменения соседа.
-        std::swap(current, limit.scratch);
-        first = false;
-    }
 }
+
+#ifdef AERO_HAS_PETROVGALERKIN
+// Данные принадлежат оператору и действуют до следующей сборки потока.
+residual_detail::FluxCfl PartitionOperator::pg_cfl_grid() const { return cfl_grid(); }
+
+// Поле шагов уже записано в steady_steps_. При выключенном ограничении обмен не нужен.
+void PartitionOperator::limit_pg_steps(double minimum,double maximum) {
+    minimum_step_=minimum;
+    maximum_step_=maximum;
+    if (neighbour_limit_) limit_neighbour_steps();
+}
+#endif
 
 // Для общего и локального шага используем те же геометрию, газ и вязкие ограничения.
 residual_detail::FluxCfl PartitionOperator::cfl_grid() const {
     const double* sa_rate = nullptr;
-#ifdef AERO_HAS_TURBULENCE
     if (sa_limits_step()) sa_rate = sa_step().transport.sa.diagonal;
-#endif
 #ifdef AERO_WITH_KOKKOS_GPU
     if (gpu_) {
         const auto& g = gpu_->active_grid();
-        return {g.geometry, g.flux, g.volumes, g.owned, g.owned_count, sa_rate, device_heights_,g.state};
+        residual_detail::FluxCfl values{g.geometry,g.flux,g.volumes,g.owned,g.owned_count,sa_rate,device_heights_,g.state};
+#ifdef AERO_HAS_ROTATION
+        if (motion_) values.grid_velocity=motion_->device_velocity;
+#endif
+        return values;
     }
 #endif
-    return {grid_, flux_.data(), volumes_, world_.size == 1 ? nullptr : owned.data(), owned.size(), sa_rate, heights_};
+    residual_detail::FluxCfl values{grid_,flux_.data(),volumes_,world_.size==1 ? nullptr : owned.data(),owned.size(),sa_rate,heights_};
+#ifdef AERO_HAS_ROTATION
+    if (motion_ && motion_->moving() && heights_) values.grid_velocity=motion_->velocity.data();
+#endif
+    return values;
+}
+
+// Одна выборка собственных граничных площадок для одноблочного и многоблочного операторов.
+void history::select_wall(Wall& wall,const std::vector<Surface>& surfaces,MeshIndex edges,
+                          const std::vector<MeshIndex>& patches,bool device) {
+    for (MeshIndex f=edges;f<surfaces.size();++f)
+        if (std::find(patches.begin(),patches.end(),surfaces[f].patch)!=patches.end()) wall.faces.push_back(f);
+#ifdef AERO_WITH_KOKKOS_GPU
+    if (device) {
+        gpu::checked(gpu::current(&wall.storage.device));
+        wall.indices=wall.storage.upload(wall.faces);
+    }
+#else
+    (void)device;
+#endif
+}
+
+// Выбирает метки patches из геометрии оператора и учитывает память индексов на карте.
+void PartitionOperator::prepare_force(history::Wall& wall,const std::vector<Id>& patches) const {
+#ifdef AERO_WITH_KOKKOS_GPU
+    const bool device=bool(gpu_);
+#else
+    const bool device=false;
+#endif
+    history::select_wall(wall,surfaces_,grid_.edges,patches,device);
+#ifdef AERO_WITH_KOKKOS_GPU
+    if (wall.indices) gpu_->record_late_allocation(wall.faces.size()*sizeof(*wall.indices));
+#endif
+}
+
+// Общая редукция читает только стенки. Пустая часть блока вносит нулевую нагрузку.
+history::Load history::integrate_wall(const Wall& wall,Force force,bool device,const double* weights,
+                                      double omega,const Coordinate* moments) {
+    Load sum{};
+    const auto count=wall.faces.size();
+    if (!count) return sum;
+#ifdef AERO_WITH_KOKKOS_GPU
+    if (device) force.faces=wall.indices;
+    else
+#else
+    (void)device;
+#endif
+    {
+        force.faces=wall.faces.data();
+        host_parallel::ensure_runtime();
+    }
+#ifdef AERO_HAS_ROTATION
+    if (wall.torque || moments) {
+        if (!weights && !moments) throw std::logic_error("torque: missing wall geometry");
+        rotation::Torque work{force,weights,omega,moments};
+#ifdef AERO_WITH_KOKKOS_GPU
+        if (device) device_work::check(device_work::aero_device_history_torque(work,count,&sum));
+        else
+#endif
+            history::integrate(host_parallel::Range(0,count),work,sum);
+        return sum;
+    }
+#else
+    (void)weights; (void)omega; (void)moments;
+#endif
+#ifdef AERO_WITH_KOKKOS_GPU
+    if (device) device_work::check(device_work::aero_device_history_force(force,count,&sum.force));
+    else
+#endif
+        history::integrate(host_parallel::Range(0,count),force,sum.force);
+    return sum;
+}
+
+// Передаёт общей редукции указатели на текущий слой и геометрию выбранного исполнителя.
+history::Force PartitionOperator::wall_data(const std::vector<double>& state,double reference) const {
+    history::Force force{};
+    const EulerFluxResult* flux=flux_.data();
+    force.pressure=reference;
+    if (aes_) force.law=aes_->view().law;
+#ifdef AERO_HAS_ROTATION
+    if (motion_) force.shear=motion_->shear;
+#endif
+#ifdef AERO_WITH_KOKKOS_GPU
+    if (gpu_) {
+        const auto& g=gpu_->active_grid();
+        force.grid=g.geometry;
+        force.volumes=g.volumes;
+        force.state=g.state;
+        flux=g.flux;
+    } else
+#endif
+    {
+        force.grid=grid_;
+        force.volumes=volumes_;
+        force.state=state.data();
+    }
+    // На каждом ранге после внутренних рёбер идут собственные физические площадки.
+    // Массив находится на том же исполнителе, что и принятый слой force.state.
+    if (pg_wall_loads_) force.sipg_wall=flux+grid_.edges;
+    return force;
+}
+
+// Суммирует по wall нагрузки принятого слоя state относительно давления reference.
+history::Load PartitionOperator::wall_force(const history::Wall& wall,const std::vector<double>& state,
+                                            double reference) const {
+    const auto force=wall_data(state,reference);
+#ifdef AERO_WITH_KOKKOS_GPU
+    const bool device=bool(gpu_);
+#else
+    const bool device=false;
+#endif
+#ifdef AERO_HAS_ROTATION
+    if (motion_ && (wall.torque || wall.vector_moment))
+        return history::integrate_wall(wall,force,device,device?motion_->device_flux:motion_->flux.data(),
+            motion_->spin.omega,wall.vector_moment?(device?motion_->device_moments:motion_->moments.data()):nullptr);
+#endif
+    return history::integrate_wall(wall,force,device);
+}
+
+// Используем те же адреса и ограничения, что и при выборе шага, до обновления потоков.
+void PartitionOperator::sample_steps(history::Samples& samples, double dt) const {
+    const auto count=samples.slots.size();
+    if (!count) return;
+    const bool local=steady_steps_ && steady_steps_->local;
+    history::LocalSample sample{cfl_grid(),local ? steady_steps_->values : nullptr,
+                                local ? dt/minimum_step_ : 1.,dt,samples.values.data()};
+    sample.gas.count=count;
+    sample.gas.owned=samples.slots.data();
+#ifdef AERO_WITH_KOKKOS_GPU
+    if (gpu_) {
+        if (!samples.indices) {
+            gpu::checked(gpu::current(&samples.storage.device));
+            samples.indices=samples.storage.upload(samples.slots);
+            samples.buffer=samples.storage.allocate<history::LocalValue>(count);
+            gpu_->record_late_allocation(count*(sizeof(*samples.indices)+sizeof(*samples.buffer)));
+        }
+        sample.gas.owned=samples.indices;
+        sample.result=samples.buffer;
+        device_work::check(device_work::aero_device_history_local(sample,count));
+        gpu::checked(gpu::copy(samples.values.data(),sample.result,count*sizeof(*sample.result),gpu::Copy::ToHost));
+        return;
+    }
+#endif
+    parallel_for(count,sample);
 }
 
 // Вычисляет локальные шаги по CFL и возвращает общий минимум.
@@ -1311,98 +1624,39 @@ double PartitionOperator::prepare_local_steps(double cfl) {
     }
     const bool adapting = step_mode_ == LocalStepMode::Auto && previous_cfl_ > 0.;
     const bool scale_after_limit = step_mode_ == LocalStepMode::Auto && cfl_after_limit_;
-    residual_detail::StepRange range{max_finite_double, 0., 0, 0};
-    world_.local([&] {
-        if (owned.empty()) return;
-        AdaptiveStepChange change{};
-        if (adapting) {
-            change.old_field = bdf_->start_field();
-            change.field = accepted_field_;
-            change.dim = grid_.dim;
-            change.gamma = grid_.options.gamma;
-            change.background = grid_.options.background;
-            const bool hold = recovered_step_;
-            if (scale_after_limit) {
-                // Возвращаем фактически принятый шаг к CFL=1, в том числе после повтора.
-                change.fraction = accepted_fraction_ / previous_cfl_;
-            } else {
-                // После тяжёлого решения удерживаем принятый dt даже при повышении CFL.
-                const double cfl_change = cfl / previous_cfl_;
-                change.fraction = accepted_fraction_ * (hold ? std::min(cfl_change, 1.) : cfl_change);
-            }
-            change.targets = adaptive_step_;
-            change.ceiling = hold ? 1. : adaptive_step_.max_factor;
-#ifdef AERO_HAS_TURBULENCE
-            if (sa_limits_step()) {
-                const auto sa = sa_step().transport.sa;
-                change.old_sa = sa.old;
-                change.sa = sa.w;
-                change.material = sa.nodal_material;
-            }
-#endif
-        }
-        LocalRateLimit feedback{};
-        if (adapting && rate_samples_) {
-            feedback = {rate_history_, bdf_->spatial_rates(), nullptr, gas_rate_max_, sa_rate_max_,
-                        minimum_step_*change.fraction, LocalRateLimit::review_due(rate_samples_),
-                        stencil_rates_ ? stencil_rates_->nodes : nullptr,
-                        stencil_rates_ ? stencil_rates_->stride : 0u};
-#ifdef AERO_HAS_TURBULENCE
-            if (sa_limits_step()) feedback.sa_rate = sa_step().transport.sa.rate;
-#endif
-        }
-        const residual_detail::LocalSteadySteps steps{cfl_grid(), scale_after_limit ? 1. : cfl, change, steady_steps_->values,
-                                                    feedback, rate_samples_ == 1};
-#ifdef AERO_WITH_KOKKOS_GPU
-        if (gpu_) {
-            device_work::check(device_work::aero_device_local_steps(steps, &range));
-            return;
-        }
-#endif
-        host_parallel::ensure_runtime();
-        residual_detail::collect_local_steps(host_parallel::Range(0, owned.size()), steps, range);
-    });
-    rate_limited_ = range.limited;
-    rate_capped_ = range.capped;
-    minimum_step_ = world_.minimum(range.minimum);
-    maximum_step_ = world_.reduce_double(range.maximum, true);
-    if (!(minimum_step_ > 0. && maximum_step_ >= minimum_step_))
-        throw std::domain_error("Invalid local steady time step");
-    // Минимум уже учитывает и газ, и SA на всех процессах. Ограничиваем поле один
-    // раз перед Ньютоном: матрица, невязка и перенос SA затем читают один шаг узла.
-    // В auto ограничиваем уже адаптированный шаг относительно минимума текущего слоя.
-    double ratio = steady_steps_->max_ratio;
-    if (auto* spread = step_spread()) {
-        ratio = spread->limit(ratio);
-        applied_ratio_ = ratio;
-    }
-    if (ratio >= 1. && minimum_step_ <= max_finite_double / ratio) {
-        const double ceiling = minimum_step_ * ratio;
-        if (maximum_step_ > ceiling) {
-            world_.local([&] {
-                if (range.maximum <= ceiling) return;
-                const residual_detail::LimitLocalSteps limit{cfl_grid().owned, steady_steps_->values, ceiling};
-#ifdef AERO_WITH_KOKKOS_GPU
-                if (gpu_) {
-                    device_work::check(device_work::aero_device_limit_local_steps(limit, owned.size()));
-                    return;
-                }
-#endif
-                residual_detail::cap_local_steps(host_parallel::Range(0, owned.size()), limit);
-            });
-            maximum_step_ = ceiling; // В report попадает фактически применённый максимум.
+    AdaptiveStepChange change{};
+    LocalRateLimit feedback{};
+    if (adapting && !owned.empty()) {
+        change=steady_detail::gas_change(adaptive_step_,grid_.dim,grid_.options.gamma,
+            bdf_->start_field(),accepted_field_,accepted_fraction_,cfl,previous_cfl_,scale_after_limit,recovered_step_);
+        change.background=grid_.options.background;
+        if (sa_limits_step()) {
+            const auto sa = sa_step().transport.sa;
+            change.old_sa = sa.old;
+            change.sa = sa.w;
+            change.material = sa.nodal_material;
         }
     }
+    if (adapting && rate_samples_ && !owned.empty()) {
+        feedback = {rate_history_, bdf_->spatial_rates(), nullptr, gas_rate_max_, sa_rate_max_,
+                    minimum_step_*change.fraction, LocalRateLimit::review_due(rate_samples_),
+                    stencil_rates_ ? stencil_rates_->nodes : nullptr,
+                    stencil_rates_ ? stencil_rates_->stride : 0u};
+        if (sa_limits_step()) feedback.sa_rate = sa_step().transport.sa.rate;
+    }
+    const residual_detail::LocalSteadySteps steps{cfl_grid(),scale_after_limit?1.:cfl,change,
+        steady_steps_->values,feedback,rate_samples_==1};
+    double ratio=steady_steps_->max_ratio;
+    if (auto* spread=step_spread()) applied_ratio_=ratio=spread->limit(ratio);
+    const auto range=steady_detail::collect(world_,device()!=nullptr,steps,ratio);
+    rate_limited_=range.limited;
+    rate_capped_=range.capped;
+    minimum_step_=range.minimum;
+    maximum_step_=range.maximum;
+    if (sector_) complete_sector({SectorField::Minimum,steady_steps_->values,1,false});
     if (neighbour_limit_) limit_neighbour_steps();
     current_step_cfl_ = cfl;
-    if (scale_after_limit) {
-        // Интегратор умножает каждый узловой шаг на принятый dt / minimum_step_.
-        const double dt = minimum_step_ * cfl;
-        if (!(dt > 0.) || !std::isfinite(maximum_step_ * cfl))
-            throw std::domain_error("Invalid CFL-scaled local steady time step");
-        return dt;
-    }
-    return minimum_step_;
+    return steady_detail::proposed_time(minimum_step_,maximum_step_,scale_after_limit,cfl);
 }
 
 // Находит допустимый шаг по собственным узлам и берёт минимум по всем процессам.
@@ -1413,6 +1667,20 @@ double PartitionOperator::cfl_step(double cfl) {
     world_.local([&] {
 #ifdef AERO_WITH_KOKKOS_GPU
         if (gpu_) {
+#ifdef AERO_HAS_ROTATION
+            // Если расчёт высот обнаружил недопустимый газ, в первую очередь
+            // сообщаем об ошибке предшествующего пакета потоков, как и без очереди.
+            if (motion_ && motion_->moving() && heights_ && world_.size==1) {
+                try {
+                    local=residual_detail::gpu_flux_cfl(cfl_grid(),cfl,nullptr,ids_.data());
+                } catch (const std::domain_error&) {
+                    gpu_->check_fluxes();
+                    throw;
+                }
+                gpu_->check_fluxes();
+                return;
+            }
+#endif
             local = residual_detail::gpu_flux_cfl(cfl_grid(), cfl, nullptr, ids_.data());
             return;
         }
@@ -1429,24 +1697,19 @@ double PartitionOperator::cfl_step(double cfl) {
 // Раскладываем только собственные компоненты x, затем используем обычный обмен узлами.
  // На GPU и рабочее поле, и индексы упаковки остаются в памяти выбранной карты.
 const double* PartitionOperator::extend_linear_vector(const double* compact) {
-    double* field = linear_input_.data();
-    world_.local([&] {
 #ifdef AERO_WITH_KOKKOS_GPU
-        if (gpu_) {
-            field = gpu_->expand_owned(compact);
-            return;
-        }
+    if (gpu_) return nodes_.extend(world_,gpu_->linear_input(),compact,
+                                   gpu_->active_grid().owned,owned.size(),true);
 #endif
-        const partition_detail::RecordField values{width_, field, nullptr};
-        parallel_for(owned.size(), [&](MeshIndex k) { values.copy_record(owned[k], k, compact, nullptr); });
-    });
-    nodes_.transfer(world_, {width_, field, nullptr}, device());
-    return field;
+    return nodes_.extend(world_,linear_input_.data(),compact,owned.data(),owned.size(),false);
 }
 
 // Задаёт обмены и редукции распределённой линейной системы.
 implicit::Partition PartitionOperator::linear_partition() {
     implicit::Partition part;
+    if (sector_) part.sector=[this](double* data,bool scalar,bool compact) {
+        complete_sector({scalar?SectorField::Scalar:SectorField::Gas,data,scalar?1u:width_,compact});
+    };
     if (world_.size==1) part.trial_flux=flux_.data();
 #ifdef AERO_WITH_KOKKOS_GPU
     part.shared_csgs = shared_csgs_;
@@ -1459,7 +1722,15 @@ implicit::Partition PartitionOperator::linear_partition() {
     if (gpu_ && world_.size==1) part.trial_flux=gpu_->active_grid().flux;
 #endif
     part.steady_steps = steady_steps_.get();
-#ifdef AERO_HAS_VISCOSITY
+#ifdef AERO_HAS_ROTATION
+    if (motion_ && motion_->moving()) {
+        part.motion.frame.spin=motion_->spin;
+        part.motion.frame.frozen=part.steady_steps!=nullptr;
+        part.motion.speed=motion_->device_flux ? motion_->device_flux : motion_->flux.data();
+        part.phase_time=&boundary_time_;
+    }
+#endif
+    if (part.steady_steps && sponge_) part.absorption.rows=sponge_->rows();
     if (aes_) {
         part.host_aes = aes_->view();
         part.compact_jacobian = compact_jacobian_;
@@ -1475,7 +1746,6 @@ implicit::Partition PartitionOperator::linear_partition() {
         }
 #endif
     }
-#endif
     if (world_.size == 1) return part;
     part.rows = owned.size();
     part.faces = compute_.size();
@@ -1547,10 +1817,7 @@ void PartitionOperator::collect_stencil_rates(const double* sa_rate, const Euler
         owners = device_grid.owned;
     }
 #endif
-    bool reconstruct_sa = false;
-#ifdef AERO_HAS_TURBULENCE
-    reconstruct_sa = sa_rate && sa_high_order_;
-#endif
+    const bool reconstruct_sa = sa_rate && sa_high_order_;
     const LocalRateLimit feedback{rate_history_,bdf_->spatial_rates(),sa_rate,gas_rate_max_,sa_rate_max_,0.,true,nullptr,0};
     StencilRates work{geometry->stencil, geometry->surfaces, geometry->incidence, geometry->offsets,
         owners, computed, grid_.edges, feedback, flux, patch.nodes, patch.edges,
@@ -1580,9 +1847,7 @@ void PartitionOperator::collect_stencil_rates(const double* sa_rate, const Euler
 
 // Возвращает максимальную невязку SA либо ноль при выключенной модели.
 double PartitionOperator::steady_sa_rate() {
-#ifdef AERO_HAS_TURBULENCE
     if (sa_active()) return sa_max(sa_step(),turbulence::Norm::Rate);
-#endif
     return 0.;
 }
 
@@ -1593,11 +1858,8 @@ double PartitionOperator::steady_residual(std::vector<double>& state, const std:
     const bool sample = accepted && step_mode_ == LocalStepMode::Auto;
     // Диагностике нужны свежие нормы и на переходе порядка, когда историю не пополняем.
     const bool keep_rows = (sample && rate_control_) || ((sample || observe) && probe_row_ != ~MeshIndex(0));
-    bool keep_balance = false;
-#ifdef AERO_HAS_TURBULENCE
-    keep_balance = sample && sa_active() && !aes_->view().c_des;
-#endif
-    const double gas = bdf_->spatial_rate_norm(fields.volumes, fields.flux, keep_rows, keep_balance);
+    const bool keep_balance = sample && sa_active() && !aes_->view().c_des;
+    const double gas = bdf_->spatial_rate_norm(fields.volumes, fields.flux, keep_rows, keep_balance,fields.state);
     const double sa = steady_sa_rate();
     if (sample && rate_control_) {
         gas_rate_max_ = gas;
@@ -1607,53 +1869,26 @@ double PartitionOperator::steady_residual(std::vector<double>& state, const std:
         // при выборе следующего шага. Остальные 31 слой обхода шаблона и MPI-обменов не требуют.
         if (stencil_rates_ && LocalRateLimit::review_due(rate_samples_)) {
             const double* sa_rate = nullptr;
-#ifdef AERO_HAS_TURBULENCE
             if (sa_limits_step()) sa_rate = sa_step().transport.sa.rate;
-#endif
             collect_stencil_rates(sa_rate, fields.flux);
         }
     }
     return std::max(gas, sa);
 }
 
-#ifdef AERO_HAS_MULTIGRID
 // Пробует грубосеточную коррекцию по текущему расписанию.
 void PartitionOperator::try_steady_multigrid(std::vector<double>& state,const std::vector<double>& initial,
                                             double dt,const implicit::NewtonSettings& settings,SolverTimings& timing) {
-    if (!coarse_schedule_.due()) {
-        coarse_schedule_.ordinary_step();
-        return;
-    }
-    const auto fields = implicit_fields(state,initial);
-    // Здесь SA уже завершил шаг. Каждая проба пересчитывает газовые потоки
-    // и перенос SA по пробному полю, но не создаёт нового слоя по времени.
-    double after = HUGE_VAL;
-    double best_trial = HUGE_VAL;
-    // Вычисляет полную невязку пробного состояния перед принятием коррекции.
-    const auto trial_norm = [&] {
-        if (!assemble_fluxes(state,initial,timing,true)) return HUGE_VAL;
-        try { after = steady_residual(state,initial,false); }
-        catch (const std::domain_error&) { return HUGE_VAL; } // Неконечная проба отклоняется на всех рангах.
-        best_trial = std::min(best_trial,after);
-        return after;
+    const auto fields=implicit_fields(state,initial);
+    // SA уже завершил шаг. Во время проб меняются только газовые поля и потоки.
+    const auto measure=[&] {
+        if (!assemble_fluxes(state,initial,timing,FluxUse::Immediate,true)) return HUGE_VAL;
+        try {return steady_residual(state,initial,false);}
+        catch (const std::domain_error&) {return HUGE_VAL;}
     };
-    // Восстанавливает потоки принятого состояния после отклонённой пробы.
-    const auto restore_flux = [&] { assemble_fluxes(state,initial,timing); };
-    const auto correction = bdf_->correct_steady(fields.state,fields.initial,fields.volumes,fields.flux,
-                                                 dt,settings,steady_sa_rate(),trial_norm,restore_flux);
-    const double fraction = correction.scale;
-    const double before = correction.initial_norm;
-    coarse_schedule_.tested(fraction > 0.);
-    if (world_.rank == 0) {
-        std::cout << "Steady multigrid: " << (fraction > 0. ? "accepted" : "skipped")
-            << ", scale = " << fraction << ", spatial residual = " << before << " -> "
-            << (fraction > 0. ? after : before);
-        if (!fraction && std::isfinite(best_trial)) std::cout << ", best trial = " << best_trial;
-        if (fraction > 0.) std::cout << ", direction = " << (correction.history ? "last step" : "aggregates");
-        std::cout << '\n';
-    }
+    steady_detail::try_multigrid(world_,coarse_schedule_,*bdf_,fields.state,fields.initial,fields.volumes,
+        fields.flux,dt,settings,steady_sa_rate(),measure,[&] {assemble_fluxes(state,initial,timing);});
 }
-#endif
 
 // Выполняет неявный шаг газа с согласованным обновлением турбулентности.
 implicit::NewtonResult PartitionOperator::advance_bdf(std::vector<double>& state, const std::vector<double>& initial,
@@ -1661,21 +1896,20 @@ implicit::NewtonResult PartitionOperator::advance_bdf(std::vector<double>& state
     const auto fields = implicit_fields(state, initial);
     // При попадании в t_fo или срок вывода сокращаем все узловые шаги в одной пропорции.
     // На протяжении Ньютона, включая пробные поправки и обновления SA, шаги уже зафиксированы.
-    const double dt_or_fraction = steady_steps_ && steady_steps_->local ? dt / minimum_step_ : dt;
+    const double dt_or_fraction = steady_detail::step_fraction(steady_steps_.get(),dt,minimum_step_);
     // При каждой поправке используем тот же поток и ту же реконструкцию из main.txt.
     // В матрицу поправки входят производные выбранного потока первого порядка.
     const auto refresh = [&] {
         const bool validated_gas = validate && validate();
-        assemble_fluxes(state, initial, timing, false, bool(validate), false, validated_gas);
+        assemble_fluxes(state, initial, timing, FluxUse::Immediate, false, bool(validate), validated_gas);
     };
     // Все пробы газового блока используют одну рабочую вязкость. При откате
     // предиктора восстанавливается только газ: поле SA ещё не изменялось.
     const auto trial = [&] {
         const bool validated_gas = validate && validate();
-        return assemble_fluxes(state, initial, timing, true, false, false, validated_gas);
+        return assemble_fluxes(state, initial, timing, FluxUse::Immediate, true, false, validated_gas);
     };
     std::function<implicit::TransportResult()> advance_transport;
-#ifdef AERO_HAS_TURBULENCE
     if (sa_active()) {
         sa_settings_ = settings;
         begin_sa_linear_step(!validate);
@@ -1684,31 +1918,20 @@ implicit::NewtonResult PartitionOperator::advance_bdf(std::vector<double>& state
         // Допуск от начального физического дефекта фиксируется один раз до
         // газового блока. Последующие согласования используют те же w_n и w_(n-1).
         const auto start = sa_step();
-        const double initial_sa = sa_max(start,turbulence::Norm::SaveStartBdf);
-        if (!std::isfinite(initial_sa)) throw std::domain_error("SA: nonfinite initial residual");
-        sa_target_ = std::max(settings.newton_relative*initial_sa,
-                              32.*std::numeric_limits<double>::epsilon()*start.transport.sa.ambient);
+        sa_target_=turbulence::begin_layer(world_,start,settings.newton_relative,device()!=nullptr);
         advance_transport = [&] {
-            auto transport = evaluate_sa(state,timing,false,true);
-            if (transport.residual != 0.)
-                transport.residual = sa_target_ > 0. ? (transport.residual/sa_target_)*settings.newton_relative : HUGE_VAL;
-            return transport;
+            return turbulence::scaled(evaluate_sa(state,timing,false,true),sa_target_,settings.newton_relative);
         };
     }
-#endif
     const auto result=bdf_->advance(fields.state, fields.initial, fields.volumes, fields.flux, dt_or_fraction,
                                     settings, refresh, trial, {}, timing.bdf_phases(), !validate,
                                     0., {}, advance_transport);
-#ifdef AERO_HAS_TURBULENCE
     if(sa_active()) {
         commit_sa_linear_step(dt);
         if(sa_bdf2_) sa_apply(sa_step(),turbulence::Operation::CommitHistory);
         sa_previous_dt_=sa_bdf2_?dt:0.; sa_dt_=0.;
     }
-#endif
-#ifdef AERO_HAS_MULTIGRID
     if (settings.steady_multigrid) try_steady_multigrid(state,initial,dt_or_fraction,settings,timing);
-#endif
     if (step_mode_ == LocalStepMode::Auto) {
         accepted_field_ = fields.state;
         previous_cfl_ = current_step_cfl_;
@@ -1723,24 +1946,17 @@ implicit::NewtonResult PartitionOperator::advance_bdf(std::vector<double>& state
 // Обновляет собственные узлы на одной стадии интегратора.
 void PartitionOperator::update_owned(explicit_detail::Stage stage, std::vector<double>& start, double dt,
                                      std::vector<double>& state, bool save_original, const std::vector<double>* backup, bool last) {
-#ifdef AERO_HAS_SPONGE
     // На промежуточных стадиях SSPRK3 и при отдельной релаксации маска пуста.
     const auto absorption=last && sponge_ ? sponge_->stage : sponge::Stage{};
-#else
-    (void)last;
-#endif
 #ifdef AERO_WITH_KOKKOS_GPU
     if (gpu_) {
-#ifdef AERO_HAS_SPONGE
         gpu_->set_stage_sponge(absorption);
-#endif
-#ifdef AERO_HAS_TURBULENCE
         if (sa_active() && !gpu_->has_stage_material()) {
             auto step=sa_step(); step.stage=stage; step.dt=dt; step.save_stage_start=save_original;
             sa_apply(step,turbulence::Operation::Explicit);
         }
-#endif
-        gpu_->update(stage, dt, save_original, backup != nullptr);
+        gpu_->update(stage, dt, save_original, backup != nullptr, last || world_.size>1);
+        if (!symmetry_.empty()) apply_symmetry(state,false);
         return;
     }
 #endif
@@ -1748,20 +1964,17 @@ void PartitionOperator::update_owned(explicit_detail::Stage stage, std::vector<d
     // На всех узлах одно число уравнений. Выбираем перед стадией тот же вариант
     // сборки строки, что и на GPU: длина суммы потоков известна при компиляции.
     const viscosity::Operator* transport = nullptr;
-#ifdef AERO_HAS_VISCOSITY
     // На одном процессе обновлены все узлы. Вычисляем вязкость, пока новое состояние
     // ещё в кэше. Для MPI ждём обмена и готовим вязкость сразу для своих и соседних узлов.
     if (!nodes && grid_.packed.gas && aes_) transport = &aes_->view();
-#endif
     const turbulence::View* sa = nullptr;
-#ifdef AERO_HAS_TURBULENCE
     if (sa_active()) sa = &aes_->view().sa;
-#endif
     partition_detail::Index bad = ~partition_detail::Index(0);
     partition_detail::Grid g{};
-#ifdef AERO_HAS_SPONGE
-    g.absorption=absorption;
+#ifdef AERO_HAS_ROTATION
+    if (motion_) g.spin=motion_->spin;
 #endif
+    g.absorption=absorption;
     g.geometry=grid_;
     g.flux=flux_.data();
     g.owned=nodes;
@@ -1775,6 +1988,7 @@ void PartitionOperator::update_owned(explicit_detail::Stage stage, std::vector<d
     partition_detail::advance_rows<false>(host_parallel::Execution(),g,stage,dt,save,transport,sa);
     if (bad!=~partition_detail::Index(0))
         throw std::domain_error("Invalid Euler stage state at global node " + std::to_string(ids_[bad]));
+    if (!symmetry_.empty()) apply_symmetry(state,false);
     gas_current_ = world_.size == 1;
 }
 

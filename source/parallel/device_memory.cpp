@@ -131,10 +131,14 @@ static std::size_t local_video_memory(const native::Properties& card, std::size_
 }
 #endif
 
-// Запрашивает память активного устройства у CUDA/HIP и учитывает ограничения
-// локального сегмента ОС там, где они доступны. Запас затем задаёт общий планировщик.
+// Запрашивает свободный и полный объём памяти активного устройства напрямую у CUDA или HIP.
+Status driver_memory_info(std::size_t* available, std::size_t* total) {
+    return platform(native::memory_info(available, total));
+}
+
+// Для планирования разделов учитываем также ограничение локальной видеопамяти WDDM.
 Status memory_info(std::size_t* available, std::size_t* total) {
-    const Status status = platform(native::memory_info(available, total));
+    const Status status = driver_memory_info(available, total);
 #ifdef AERO_QUERY_WDDM_MEMORY
     if (status == Status::Success && available) {
         int device = 0;
@@ -181,7 +185,7 @@ Status release_pinned(void* ptr) { return discard<Pinned>(ptr); }
 // Получает адрес закреплённого буфера, доступный из кода GPU.
 Status mapped_pointer(void** alias, void* host) { return platform(native::mapped_pointer(alias, host, 0)); }
 // Ставит копирование байтов в очередь указанного потока.
-Status copy_async(void* dst, const void* src, std::size_t bytes, Copy direction, Stream stream) {
+Status enqueue_copy(void* dst, const void* src, std::size_t bytes, Copy direction, Stream stream) {
     if (!bytes)
         return Status::Success;
     return run([&] {

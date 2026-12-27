@@ -2,7 +2,7 @@
 #include "../mesh/coordinate.h"
 #include "../mesh/mesh_index.h"
 #include "../mesh/compact_table.h"
-#include "../eulersolver/euler.h"
+#include "../riemannsolver/euler.h"
 #include "../parallel/fixed_matrix.h"
 #include <array>
 
@@ -46,6 +46,8 @@ AERO_HOST_DEVICE inline double stress_volume_part(double xx, double yy, double z
 // Коэффициенты пары постоянны на неподвижной сетке. При обходе в обратном
 // направлении матрица напряжений транспонируется, а коэффициент тепла тот же.
 struct PairMetric {
+    // Тепловой вес по скалярному произведению градиентов для температуры p/rho.
+    AERO_HOST_DEVICE static double heat_entry(double thermal,double gamma) {return thermal/(gamma-1.);}
     // Геометрические коэффициенты тензора вязких напряжений.
     FixedMatrix<double,3,3> stress;
     // Геометрический коэффициент теплопереноса.
@@ -150,7 +152,8 @@ template<class GasState>
 AERO_HOST_DEVICE inline Difference difference(unsigned dim, const GasState& from, const GasState& to) {
     Difference change{};
     change.thermal = to.pressure_over_density - from.pressure_over_density;
-    for (unsigned k = 0; k < dim; ++k) change.velocity[k] = to.velocity[k] - from.velocity[k];
+    for (unsigned k = 0; k < 3; ++k) if (k < dim)
+        change.velocity[k] = to.velocity[k] - from.velocity[k];
     return change;
 }
 // Умножаем готовую геометрическую матрицу на разности скоростей. Тем же кодом
@@ -158,16 +161,21 @@ AERO_HOST_DEVICE inline Difference difference(unsigned dim, const GasState& from
 AERO_HOST_DEVICE inline void add_gradient(unsigned dim, const PairMetric& pair, bool reverse,
                                            const Difference& change, Gradient& sum) {
     sum.heat += pair.heat * change.thermal;
-    for (unsigned m = 0; m < dim; ++m) {
+    // Как и при построении пары, индексы локальных массивов ограничены
+    // их вместимостью. Неактивные компоненты не участвуют даже с нулевым весом.
+    for (unsigned m = 0; m < 3; ++m) if (m < dim) {
         double stress = 0.;
-        for (unsigned n = 0; n < dim; ++n)
+        for (unsigned n = 0; n < 3; ++n) if (n < dim)
             stress += (reverse ? pair.stress(n, m) : pair.stress(m, n)) * change.velocity[n];
         sum.stress[m] += stress;
     }
 }
 // Геометрия газа и скалярной диффузии. У гексаэдров данные напряжений
 // лежат в AffineHex, в остальных случаях используется запись переменной длины.
+struct AffineView;
 struct GradientStencil {
+    // Возвращает уже собранные коэффициенты элемента смешанной сетки для границ и пар AES.
+    AERO_HOST_DEVICE AffineView shape(unsigned dim,const CellView& cell) const;
     const double* coefficients; // Компактные формы смешанной или плоской сетки.
     const double* pair_heat; // Скалярные веса в исходном порядке пар.
 

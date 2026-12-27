@@ -11,6 +11,7 @@ struct Surface {
     std::string label;                 // Имя столбцов идентифицирует микрофон, имя файла — кусок.
     std::string mesh;                  // Геометрия .mesh либо .submesh.
     std::vector<std::string> history;  // Пути к последовательным сегментам .fields.
+    std::vector<std::string> sources{""}; // Явное разложение стенки либо один полный сигнал без суффикса.
     std::string normals;               // inside, mesh либо flip.
     Coordinate inside{};               // Внутренняя точка для режима inside.
 };
@@ -36,8 +37,9 @@ struct Settings {
 // Разбирает файл настроек, разрешает относительные пути и проверяет обязательные ключи.
 Settings read_settings(const std::string& path);
 // Формирует имя таблицы куска, оставляя прежнее имя для полного сигнала.
-inline std::string table_name(const Surface& surface,Term term) {
-    return surface.label+(term==Term::Far ? "_1r.tsv" : term==Term::Near ? "_1r2.tsv" : ".tsv");
+inline std::string table_name(const Surface& surface,Term term,const std::string& source="") {
+    return surface.label+(source.empty() ? "" : "_"+source)+
+           (term==Term::Far ? "_1r.tsv" : term==Term::Near ? "_1r2.tsv" : ".tsv");
 }
 }
 }

@@ -1,5 +1,7 @@
 #pragma once
 #include "scalar_system.h"
+#include "evolution.h"
+#include "../implicit/bdf1_step.h"
 #ifdef AERO_WITH_KOKKOS_GPU
 #include "../parallel/device_work.h"
 #endif
@@ -19,7 +21,8 @@ class ScalarSolver : public implicit::KrylovOperations<ScalarSolver> {
     std::vector<double> host_; // Такое же рабочее пространство на CPU.
     std::vector<implicit::LinearCoefficient> coefficients_; // Внедиагональные значения CPU.
     ScalarOperation row_{}; // Текущее представление матрицы и уравнения.
-    implicit::ScalarTopology graph_; // Разметка газовой матрицы и свободный прямой вектор.
+    std::function<implicit::ScalarTopology(bool)> topology_; // Общая структура матрицы газа BDF либо средних PG.
+    implicit::ScalarTopology graph_{}; // Разметка газовой матрицы после первого запроса коэффициентов.
     double *rhs_, *halo_; // Правая часть и полноразмерный обменный вектор MPI.
 
     implicit::PredictionHistory history_{implicit::KrylovScratch{}}; // История в собственных свободных векторах.
@@ -28,6 +31,24 @@ class ScalarSolver : public implicit::KrylovOperations<ScalarSolver> {
     bool reuse_=false; // На первом согласовании можно перенести пространственную матрицу.
     double* previous_steps_=nullptr; // Узловые dt для обновления временной диагонали.
     double leading_=0.; // Временной коэффициент последней сборки.
+    // Запрашивает у газа общую раскраску только для CSGS. Временная проба
+    // SA использует собственные узлы и до этой функции обходится без CSR.
+    void bind_matrix(bool colored) {
+        graph_=topology_(colored);
+        auto& m=row_.matrix;
+        m.rows=graph_.rows; m.columns=graph_.columns; m.sweep=graph_.sweep;
+        m.colored=graph_.offsets!=nullptr;
+#ifdef AERO_WITH_KOKKOS_GPU
+        if (device>=0) {
+            gpu::DeviceScope scope(device);
+            gpu::checked(scope.status);
+            m.neighbours=buffers_.arrays.allocate<implicit::LinearCoefficient>(graph_.slots);
+            return;
+        }
+#endif
+        coefficients_.resize(graph_.slots);
+        m.neighbours=coefficients_.data();
+    }
     // Выполняет построчную операцию на исполнителе полей.
     void launch(ScalarAction action,const double* input,double* output,const double* halo=nullptr,double fraction=1.) const {
         auto op=row_;
@@ -47,13 +68,22 @@ public:
     implicit::KrylovVectors work{}; // Векторы общего алгоритма BiCGSTAB.
     // Передаёт обмены единому решателю.
     const implicit::Partition& partition() const { return part_; }
-    // Размещает поля единожды на сетку. Первый участок берётся из свободной газовой RHS.
-    ScalarSolver(const implicit::ScalarTopology& graph,implicit::Partition part,int id,MeshIndex rows,
-                 MeshIndex nodes,double* gas_rhs,unsigned width,bool cache_steps,const std::function<void(double*)>& exchange)
-        : part_(std::move(part)),graph_(graph),device(id),count(rows) {
+    // Размечает rows собственных строк и nodes узлов с ореолом на исполнителе id.
+    // Заимствует width векторов из правой части gas. Для переноса матрицы между
+    // слоями cache_steps выделяет память шагов. exchange обновляет скалярный ореол part.
+    ScalarSolver(implicit::BdfStep& gas,implicit::Partition part,int id,MeshIndex rows,
+                 MeshIndex nodes,unsigned width,bool cache_steps,const std::function<void(double*)>& exchange)
+        :ScalarSolver(gas,gas.report_workspace(),std::move(part),id,rows,nodes,width,cache_steps,exchange) {}
+    // Связывает матрицу gas с предоставленным буфером gas_rhs. При PG он
+    // свободен между применениями предобусловливателя газовых средних.
+    template<class Gas>
+    ScalarSolver(Gas& gas,double* gas_rhs,implicit::Partition part,int id,MeshIndex rows,
+                 MeshIndex nodes,unsigned width,bool cache_steps,const std::function<void(double*)>& exchange)
+        :part_(std::move(part)),topology_([&gas](bool colored){return gas.scalar_topology(colored);}),
+         device(id),count(rows) {
         const bool distributed=bool(part_.extend_vector);
         const auto n=std::max<MeshIndex>(1,rows);
-        double* buf=buffers_.allocate(device,host_,(8-width+unsigned(cache_steps))*n+(distributed ? nodes : 0));
+        double* buf=buffers_.allocate(device,host_,scalar_work_fields(width,cache_steps)*n+(distributed ? nodes : 0));
         double* v[6];
         for (unsigned j=0;j<6;++j) v[j]=j<width && rows ? gas_rhs+j*rows :
                                               (j<width ? buf : buf+(j-width)*n);
@@ -64,26 +94,22 @@ public:
             if (v[j]!=work.z) history_space.field[history_space.count++]=v[j];
         history_=implicit::PredictionHistory(history_space);
         auto& m=row_.matrix;
-        m.rows=graph.rows; m.columns=graph.columns; m.sweep=graph.sweep;
-        m.colored=graph.offsets!=nullptr; m.owned=part_.owned;
+        m.owned=part_.owned;
         m.diagonal=buf+(6-width)*n; rhs_=m.diagonal+n; previous_steps_=cache_steps ? rhs_+n : nullptr; halo_=rhs_+n*(1+unsigned(cache_steps));
-#ifdef AERO_WITH_KOKKOS_GPU
-        if (device>=0) {
-            gpu::DeviceScope scope(device);
-            gpu::checked(scope.status);
-            m.neighbours=buffers_.arrays.allocate<implicit::LinearCoefficient>(graph.slots);
-        } else
-#endif
-        { coefficients_.resize(graph.slots); m.neighbours=coefficients_.data(); }
         if (distributed) part_.extend_vector=[this,exchange](const double* compact) {
             part_.local([&]{launch(ScalarAction::Extend,compact,halo_);});
             exchange(halo_); return halo_;
         };
     }
     // Обновляет поля уравнения без копий и пересчитывает матрицу по запросу Ньютона.
-    void prepare(const Step& step,GasFaces faces,bool simplified,bool assemble) {
-        row_.physics={step,faces,simplified};
-        if (assemble || !ready) { part_.local([&]{launch(ScalarAction::Assemble,nullptr,nullptr);}); ready=true; }
+    void prepare(const Step& step,GasFaces faces,const implicit::NewtonSettings& settings,bool assemble) {
+        row_.physics={step,faces,settings.simplified_jacobian};
+        if (!assemble && ready) return;
+        part_.local([&]{
+            if (!graph_.rows) bind_matrix(settings.csgs);
+            launch(ScalarAction::Assemble,nullptr,nullptr);
+        });
+        ready=true;
     }
     // Открывает шаг с тем же интервалом обновления якобиана, что у газа.
     void begin_step(unsigned interval) {
@@ -92,8 +118,16 @@ public:
     }
     // Первая сборка нового физического слоя при необходимости меняет только массу.
     void prepare_stage(const Step& step,GasFaces faces,const implicit::NewtonSettings& settings) {
-        const bool assemble=!ready || !settings.simplified_newton() || (first_stage_ && !reuse_);
-        prepare(step,faces,settings.simplified_jacobian,assemble);
+        // Полный Ньютон собирает матрицу перед каждой поправкой. Без
+        // предиктора начальное поле не меняется, вторая сборка была бы
+        // тождественна первой. Временной пробе матрица тоже не нужна.
+        if (!settings.simplified_newton()) {
+            row_.physics={step,faces,settings.simplified_jacobian};
+            ready=false;
+            return;
+        }
+        const bool assemble=!ready || (first_stage_ && !reuse_);
+        prepare(step,faces,settings,assemble);
         if (assemble) {
             age_=0;
             if (previous_steps_) part_.local([&]{launch(ScalarAction::SaveStep,nullptr,previous_steps_);});
@@ -113,14 +147,20 @@ public:
     void apply(const double* x,double* y) {
         const double* extended=part_.extend_vector ? part_.extend_vector(x) : x;
         part_.local([&]{launch(ScalarAction::Product,x,y,extended);});
+        part_.project(y,true);
     }
     // Применяет выбранный в конфигурации Якоби или CSGS.
     void predict(const double* b,double* x) {
-        if (!graph_.offsets) { part_.local([&]{launch(ScalarAction::Jacobi,b,x);}); return; }
+        if (!graph_.offsets) {
+            part_.local([&]{launch(ScalarAction::Jacobi,b,x);});
+            part_.project(x,true);
+            return;
+        }
         auto sweep=graph_.sweep;
         sweep.diagonal={count,1,nullptr,nullptr,row_.matrix.diagonal,nullptr};
         sweep.blocks=nullptr; sweep.neighbour_values=row_.matrix.neighbours;
         implicit::ordered_sweep(sweep,*graph_.offsets,device,part_,graph_.forward,b,x);
+        part_.project(x,true);
     }
     // Правое предобусловливание общего алгоритма BiCGSTAB.
     void apply_preconditioned(const double* x,double* image,bool) { predict(x,work.z); apply(work.z,image); }

@@ -1,3 +1,4 @@
+#include "../mesh/spatial_search.h"
 #include "surface_sampling.h"
 #include "../mesh/surface_geometry.h"
 #include <algorithm>
@@ -14,7 +15,20 @@ bool cell_weights(const MeshPartition& part, MeshIndex id, Coordinate x, Surface
     const auto nodes = cell.node_ids();
     const auto center = mean_point(mesh,nodes);
     const auto p = x-center;
-    const double eps = 128 * std::numeric_limits<double>::epsilon();
+    const double eps = surface_weight_tolerance();
+    // Для одномерной сетки датчик лежит на самом отрезке, плоскости грани нет.
+    if (mesh.dimension==1 && nodes.size==2) {
+        const auto start=mesh.coordinate(nodes[0]);
+        const auto edge=mesh.coordinate(nodes[1])-start;
+        const double length2=dot3(edge,edge);
+        if (!(length2>0.)) return false;
+        const double t=dot3(x-start,edge)/length2;
+        if (!(t>=-eps && t<=1.+eps) || coordinate_length((x-start)-edge*t)>eps*std::sqrt(length2)) return false;
+        result.clear();
+        if (t<1.) result.push_back({part.nodes[nodes[0]],std::min(1.,1.-t)});
+        if (t>0.) result.push_back({part.nodes[nodes[1]],std::min(1.,t)});
+        return true;
+    }
     for (auto fid : cell.face_ids()) {
         const auto face = mesh.face_nodes(fid);
         const auto h = mesh.dimension == 3 ? mean_point(mesh,face)-center : Coordinate{};
@@ -27,8 +41,7 @@ bool cell_weights(const MeshPartition& part, MeshIndex id, Coordinate x, Surface
             if (mesh.dimension == 3) {
                 const double det = dot3(normal,h);
                 if (!det) continue;
-                wa = dot3(p,cross3(v,h))/det;
-                wb = dot3(p,cross3(h,u))/det;
+                spatial::edge_weights(p,u,v,h,det,wa,wb);
                 wf = dot3(p,normal)/det;
             } else {
                 const double det = dot3(normal,normal);
@@ -59,38 +72,29 @@ bool cell_weights(const MeshPartition& part, MeshIndex id, Coordinate x, Surface
 }
 }
 
+// Строит индекс ячеек, у которых первый узел принадлежит процессу rank.
 SurfaceLocator::SurfaceLocator(const MeshPartition& part, int rank) : part_(part) {
     const auto mesh = part.mesh.view();
     for (MeshIndex id=0;id<mesh.cell_count;++id) {
         const auto nodes = mesh.cell(id).node_ids();
         if (part.node_owners[nodes[0]] != rank) continue;
         Box box{mesh.coordinate(nodes[0]),mesh.coordinate(nodes[0])};
-        for (auto n:nodes) for (unsigned d=0;d<3;++d) {
-            const double x=mesh.coordinate(n)[d];
-            box.lo[d]=std::min(box.lo[d],x);
-            box.hi[d]=std::max(box.hi[d],x);
-        }
+        for (auto n:nodes) spatial::include(box.lo,box.hi,mesh.coordinate(n));
         cells_.push_back({id,box});
     }
     if (!cells_.empty()) build(0,cells_.size());
 }
 
+// Делит диапазон ячеек по координате и возвращает индекс созданной ветви.
 size_t SurfaceLocator::build(size_t begin, size_t end) {
     Box box=cells_[begin].box;
-    for (size_t i=begin+1;i<end;++i) for (unsigned d=0;d<3;++d) {
-        box.lo[d]=std::min(box.lo[d],cells_[i].box.lo[d]);
-        box.hi[d]=std::max(box.hi[d],cells_[i].box.hi[d]);
-    }
+    for (size_t i=begin+1;i<end;++i)
+        spatial::expand(box.lo,box.hi,cells_[i].box.lo,cells_[i].box.hi);
     const size_t index=tree_.size();
     tree_.push_back({box,begin,end,0,0});
     if (end-begin>8) {
-        const auto extent=box.hi-box.lo;
-        const auto axis=std::max_element(extent.begin(),extent.end())-extent.begin();
-        const size_t mid=begin+(end-begin)/2;
-        std::nth_element(cells_.begin()+begin,cells_.begin()+mid,cells_.begin()+end,
-            [axis](const Entry& a,const Entry& b) {
-                return a.box.lo[axis]+a.box.hi[axis] < b.box.lo[axis]+b.box.hi[axis];
-            });
+        const auto middle=spatial::split(cells_.begin()+begin,cells_.begin()+end,box);
+        const size_t mid=static_cast<size_t>(middle-cells_.begin());
         const auto left=build(begin,mid), right=build(mid,end);
         tree_[index].left=left;
         tree_[index].right=right;
@@ -98,6 +102,7 @@ size_t SurfaceLocator::build(size_t begin, size_t end) {
     return index;
 }
 
+// Отбрасывает неподходящие ветви и сохраняет лучшую ячейку с весами.
 void SurfaceLocator::search(size_t index, Coordinate point, MeshIndex& best, SurfaceStencil& weights) const {
     const auto inside=[&](const Box& box) {
         for (unsigned d=0;d<3;++d) {
@@ -121,6 +126,7 @@ void SurfaceLocator::search(size_t index, Coordinate point, MeshIndex& best, Sur
     }
 }
 
+// Ищет точку на разделе и возвращает исходный номер выбранной ячейки.
 MeshIndex SurfaceLocator::locate(Coordinate point, SurfaceStencil& weights) const {
     MeshIndex best=~MeshIndex(0);
     if (!tree_.empty()) search(0,point,best,weights);

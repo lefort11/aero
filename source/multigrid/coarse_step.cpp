@@ -62,9 +62,9 @@ CoarseStep::CoarseStep(const residual_detail::Geometry& host, const residual_det
     transfer_.owned = partition.owned;
     transfer_.width = active.components();
     transfer_.gamma = active.options.gamma;
-#ifdef AERO_HAS_VISCOSITY
+    transfer_.turkel_min_mach=active.options.turkel_min_mach;
     transfer_.wall = active.options.wall;
-#endif
+    transfer_.motion=active.options.motion;
     // Грубый оператор применяем как Pᵀ J P. Вторая матрица и буфер для обмена
     // грубыми блоками не требуются даже при CSGS и компактном вязком якобиане.
     const MeshIndex stride = std::max<MeshIndex>(1,size_);
@@ -106,6 +106,8 @@ void CoarseStep::transfer(Transfer::Operation op,double* coarse) {
     partition_.local([&] {
         implicit::apply_rows(device_, size_, transfer_);
     });
+    if (op==Transfer::Prolong || op==Transfer::HistoryDirection)
+        partition_.project(transfer_.fine);
 }
 
 // Выполняет выбранное поэлементное обновление рабочих векторов коррекции.
@@ -169,6 +171,7 @@ bool CoarseStep::solve(implicit::BdfLinearSystem& matrix) {
 void CoarseStep::set_fraction(Transfer::Operation trial,double fraction) {
     transfer_.fraction = fraction;
     transfer(trial,solution_);
+    partition_.project(transfer_.state,false,false);
     if (partition_.share_state) partition_.share_state(transfer_.state);
 }
 
@@ -226,7 +229,10 @@ double CoarseStep::try_direction(Transfer::Operation trial,double fraction,doubl
 double CoarseStep::correct(implicit::BdfLinearSystem& matrix,double* state,const double* volumes,double dt,
                           double* negative_residual,double* product,double accepted_norm,
                           const std::function<double()>& trial_norm,const std::function<void()>& restore_flux,
-                          const double* start) {
+                          const double* start,TimeOrigin origin) {
+    // PG не использует направление истории, но для вычитания временного
+    // блока ему всё равно нужен опорный газ в начале псевдошага.
+    transfer_.origin=origin.state ? origin : TimeOrigin{start,nullptr};
     transfer_.state = state;
     transfer_.fine = negative_residual;
     transfer_.product = product;

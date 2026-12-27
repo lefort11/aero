@@ -1,5 +1,5 @@
 #include "../../tests/mesh_fixture.h"
-#include "periodic.h"
+#include "periodic_geometry.h"
 #include "../../tests/test_checks.h"
 #include <cmath>
 #include <iostream>
@@ -130,9 +130,45 @@ Mesh box(unsigned d) {
     return Mesh(std::move(m));
 }
 }
+// Проверяет чтение поворотной пары, знак угла, нормировку оси и замыкание
+// круга. У квадратного сектора общая вершина оси является первой в ячейке.
+static void test_sector() {
+    const auto parse_pair=[](const std::string& spec,unsigned dim) {
+        PeriodicPair pair{};
+        BoundaryPatches patches;
+        std::istringstream input("bc_type rotational_periodic\npatch ym\npair xm\n"+spec);
+        require(read_boundary(input,dim,patches,pair).type()==BoundaryType::RotationalPeriodic,
+                "sector parser");
+        return pair;
+    };
+    SectorMap map;
+    map.pair=parse_pair("angle -90\ncenter 0 0 0\naxis 0 0 -2",2);
+    require(map.pair.has_center && map.pair.axis[2]==-1.,"normalized axis");
+    auto turn=map.turn(1);
+    double v[]={2.,-3.,4.};
+    turn.apply(3,v);
+    near(v[0],3.); near(v[1],2.); near(v[2],4.);
+    map.tolerance=1.e-10;
+    std::vector<SectorDonor> donors;
+    const auto cover=sector_stencil_cover(box(2),map,{{0,0},{1,2}},2,donors);
+    require(cover.view().cell_count==4 && cover.view().node_count==9 && donors.size()==5,
+            "sector cover around the axis");
+    for (const auto* bad:{"","angle 0","angle 91","angle 360","angle 90\naxis 0 0 0",
+                         "angle 90\ntranslation 0 0 1","angle 90\nangle 90"}) {
+        try { parse_pair(bad,3); }
+        catch (const std::invalid_argument&) { continue; }
+        throw std::runtime_error(std::string("invalid sector accepted: ")+bad);
+    }
+    bool rejected=false;
+    try { parse_pair("angle 90",1); }
+    catch (const std::invalid_argument&) { rejected=true; }
+    require(rejected,"1D sector accepted");
+}
+
 // Проверяет склейку и потоки периодических границ.
 void test_periodic(bool require_gpu) {
     line_test(require_gpu);
+    test_sector();
     const PeriodicPair x = parse("patch xm\npair xp\ntranslation 1 0 0");
     const PeriodicPair y = parse("patch ym\npair yp\ntranslation 0 1 0");
     const PeriodicPair z = parse("patch zm\npair zp\ntranslation 0 0 1");
@@ -156,6 +192,31 @@ void test_periodic(bool require_gpu) {
         rejected = true;
     }
     require(rejected, "nonconforming subdivisions accepted");
+    // У полной сетки PG массив частей заполняется с самого начала обхода
+    // ячеек. Несовпадающие грани должны быть обнаружены ещё до этого обхода.
+    MedianPieces pieces;
+    std::vector<Id> dof;
+    std::vector<double> volumes;
+    rejected = false;
+    try {
+        periodic_detail::build_pg_dual(nonmatching,{x},pieces,dof,volumes);
+    } catch (const MeshError&) {
+        rejected = true;
+    }
+    require(rejected && pieces.empty(), "periodic matching must precede the median dual");
+
+    // Узлы попадают в явно заданный допуск поиска, но длины срезов различаются.
+    // После построения геометрии остаётся обязательной проверка каждой площадки.
+    MeshData stretched=box(2).data();
+    stretched.y[3]+=0.001;
+    Mesh unequal(std::move(stretched));
+    rejected = false;
+    try {
+        PeriodicDomain invalid(unequal,{x},0.01);
+    } catch (const MeshError& error) {
+        rejected = std::string(error.what()).find("incompatible area")!=std::string::npos;
+    }
+    require(rejected,"matching coordinates hid incompatible face areas");
     for (unsigned d : {2u, 3u}) {
         Mesh mesh = box(d);
         PeriodicDomain partial(mesh, {x});
@@ -167,6 +228,12 @@ void test_periodic(bool require_gpu) {
         require(v.node_count == 1 && !v.boundary_count && v.edge_count == d,
                 "corner equivalence or duplicate seam edge");
         near(v.volumes[0], 1);
+        const auto dual=periodic_detail::build_pg_dual(mesh,pairs,pieces,dof,volumes);
+        require(pieces.size()==1 && !pieces.front().empty() && dual->view().boundary_count>0,
+                "missing original geometry for PG");
+        require(volumes.size()==1 && volumes.front()==v.volumes[0] &&
+                dof.size()==v.original_node_count && std::equal(dof.begin(),dof.end(),v.node_dof),
+                "PG and periodic geometry must agree");
         for (Id e = 0; e < v.edge_count; ++e) {
             const CvVector area = v.edges[e].area;
             near(std::sqrt(area.x * area.x + area.y * area.y + area.z * area.z), 1);

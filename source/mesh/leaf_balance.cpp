@@ -144,7 +144,7 @@ LeafLayout balance_gpu_leaves(Id leaves, const LeafPrefix& prefix, const std::ve
     // Ограничивает диапазон листьев допустимыми условиями размещения GPU.
     const auto allowed = [&](int rank, Id first, Id end, bool estimate) {
         const auto& card = cards[rank];
-        if (estimate && prefix(end).work - prefix(first).work > card.work_capacity)
+        if (estimate && prefix(end).storage - prefix(first).storage > card.work_capacity)
             return false;
         for (const auto& range : card.rejected)
             if (first <= range.first && end >= range.second)

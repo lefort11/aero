@@ -15,6 +15,7 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <utility>
 
 namespace {
 using namespace aero;
@@ -379,40 +380,40 @@ void check_fields(const Mesh& mesh, const FieldSnapshot& snapshot, const PltRead
     for (std::size_t i = 0; i < mesh.data().x.size(); ++i)
         require(z.value(0,i) == mesh.data().x[i], "Coordinate units");
 }
+// Экспортирует тестовые поля mesh во всех размерностях, сверяет их с исходными
+// и передаёт зоны без копирования. Читатель ссылается на bytes только здесь.
+std::vector<DecodedZone> checked_zones(const Mesh& mesh) {
+    const auto data = fields(mesh);
+    const auto bytes = export_bytes(mesh, data);
+    PltReader reader(bytes);
+    check_fields(mesh, data, reader);
+    return std::move(reader.zones);
+}
+
 // Проверки топологии зон и значений полей с разным расположением.
 void register_zones() {
     add("1D nonuniform topology and all field locations", [] {
-        const Mesh mesh = line();
-        const FieldSnapshot data = fields(mesh);
-        const std::string bytes = export_bytes(mesh, data);
-        const PltReader reader(bytes);
-        check_fields(mesh, data, reader);
-        require(reader.zones[0].connectivity == std::vector<I32>({0, 1, 1, 2}), "Line segments");
-        require(reader.zones[2].type == 0 && reader.zones[2].nodes == 3, "Point faces");
+        const auto zones = checked_zones(line());
+        require(zones[0].connectivity == std::vector<I32>({0, 1, 1, 2}), "Line segments");
+        require(zones[2].type == 0 && zones[2].nodes == 3, "Point faces");
     });
     add("2D concave polygon and shared face orientation", [] {
         for (const Mesh& mesh : {polygon(), strip(2)}) {
-            const auto data = fields(mesh);
-            const std::string bytes = export_bytes(mesh, data);
-            const PltReader reader(bytes);
-            check_fields(mesh, data, reader);
-            const auto& z = reader.zones[0];
+            const auto zones = checked_zones(mesh);
+            const auto& z = zones[0];
             require(z.type == 6 && z.cells == static_cast<I32>(mesh.view().cell_count), "Unsplit polygons");
             require(std::equal(z.connectivity.begin(), z.connectivity.end(),
                                mesh.data().face_nodes.indices.begin()),
                     "Original face nodes");
             if (mesh.view().cell_count == 2)
                 require(z.left[1] == 0 && z.right[1] == 1, "Shared edge sides");
-            require(reader.zones[2].type == 1, "Face segments");
+            require(zones[2].type == 1, "Face segments");
         }
     });
     add("3D tetrahedra prisms hexahedra arbitrary polyhedra", [] {
         for (const Mesh& mesh : {tetrahedra(), prism(3), prism(4), prism(7)}) {
-            const auto data = fields(mesh);
-            const std::string bytes = export_bytes(mesh, data);
-            const PltReader reader(bytes);
-            check_fields(mesh, data, reader);
-            const auto& z = reader.zones[0];
+            const auto zones = checked_zones(mesh);
+            const auto& z = zones[0];
             require(z.type == 7, "Polyhedron zone");
             require(std::equal(z.offsets.begin(), z.offsets.end(), mesh.data().face_nodes.offsets.begin()),
                     "Original polyhedron CSR");
@@ -423,7 +424,7 @@ void register_zones() {
                                 static_cast<I32>(c),
                             "Outward face belongs to left cell");
                 }
-            const auto& surface = reader.zones[2];
+            const auto& surface = zones[2];
             require(surface.type == 6 && surface.cells == static_cast<I32>(mesh.view().face_count),
                     "Whole face polygons");
             for (std::size_t i = 0; i < mesh.data().face_nodes.indices.size(); ++i)
@@ -664,7 +665,7 @@ void register_cli() {
         changed = mesh.data();
         changed.x[1] = std::numeric_limits<double>::max();
         const Mesh large(changed);
-        check_fields(large, fields(large), PltReader(export_bytes(large, fields(large))));
+        checked_zones(large);
     });
     add("existing outputs inputs and failed streams are protected", [] {
         const Mesh mesh = line();

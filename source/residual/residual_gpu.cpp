@@ -1,6 +1,6 @@
 #define AERO_RESIDUAL_KERNEL_ONLY
 #define AERO_BC_KERNEL_ONLY
-#define AERO_EULERSOLVER_KERNEL_ONLY
+#define AERO_RIEMANNSOLVER_KERNEL_ONLY
 #define AERO_RECONSTRUCTION_KERNEL_ONLY
 #include "residual_detail.h"
 #include "../parallel/device_memory.h"

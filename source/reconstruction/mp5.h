@@ -203,8 +203,16 @@ AERO_HOST_DEVICE inline double increment(double outer, double inner, double cent
 }
 
 // Доля пропуска первой поправки MP6 равна 1−w в MP5 и флагу нелинейной ветви в MPWENO5.
-struct SideData { double raw; Bounds bounds; double skip_weight; };
-struct PairData { SideData left, right; };
+struct SideData {
+    double raw;         // Значение до ограничения.
+    Bounds bounds;      // Допустимый диапазон для этой стороны.
+    double skip_weight; // Доля пропуска поправки.
+};
+// Данные ограничителя с двух сторон одной грани.
+struct PairData {
+    SideData left;  // Реконструкция слева.
+    SideData right; // Реконструкция справа.
+};
 
 // В полном двумерном шаблоне наклоны уже в регистрах. Левой и правой стороне
 // нужна одна центральная кривизна с противоположными знаками.

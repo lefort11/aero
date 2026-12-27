@@ -200,7 +200,7 @@ void test_sa_convection() {
     face.end = 1;
     aero::EulerFluxResult gas{};
     double result = 0.;
-    const SaEdgeConvection edge{stencil,&face,nullptr,&gas,w,&result,1.,0.};
+    const SaEdgeConvection edge{stencil,&face,nullptr,&gas,w,&result,1.,0.,nullptr};
     // Вычисляет эталонный поток SA для проверки конвективного оператора.
     const auto flux = [&](double mass, unsigned char mask) {
         gas.flux[0] = mass;
@@ -216,7 +216,7 @@ void test_sa_convection() {
     face.outside_zone=1;
     face.use_nodal_traces=0;
     gas.flux[0]=2.;
-    const SaEdgeConvection blended{stencil,&face,nullptr,&gas,w,&result,0.,0.};
+    const SaEdgeConvection blended{stencil,&face,nullptr,&gas,w,&result,0.,0.,nullptr};
     blended(0);
     aero_test::require(result==2., "SA zone overrides EBR blending");
     face.outside_zone=0;
@@ -250,7 +250,7 @@ void test_sa_convection() {
     stencil.slope_weights=slope_weights;
     stencil.mp5.enabled=true;
     stencil.mp5.alpha=4.;
-    const SaEdgeConvection mp{stencil,&face,nullptr,&gas,profile,&result,1.,0.};
+    const SaEdgeConvection mp{stencil,&face,nullptr,&gas,profile,&result,1.,0.,nullptr};
     gas.flux[0]=2.;
     mp(0);
     aero_test::require(std::abs(result-aero::mp5::increment(.2,.25,.35,.6,4.))<1.e-14,"left MP5 SA flux");
@@ -262,12 +262,12 @@ void test_sa_convection() {
         gas.flux[0]=mass;
         stencil.mp5.weno=true;
         stencil.mp5.correction=false;
-        const SaEdgeConvection external{stencil,&face,nullptr,&gas,profile,&result,1.,0.};
+        const SaEdgeConvection external{stencil,&face,nullptr,&gas,profile,&result,1.,0.,nullptr};
         external(0);
         const double reference=result;
         stencil.mp5.correction=true;
         face.outside_zone=1;
-        const SaEdgeConvection hybrid{stencil,&face,nullptr,&gas,profile,&result,.3,.6};
+        const SaEdgeConvection hybrid{stencil,&face,nullptr,&gas,profile,&result,.3,.6,nullptr};
         hybrid(0);
         aero_test::require(reference==result, "SA zone overrides MP6 and MPWENO5 correction");
         face.outside_zone=0;
@@ -531,9 +531,60 @@ void test_sa_line() {
     aero_test::require(w[3]==0. && plain[3]==0., "SA line wall");
 }
 
+// Проверяет сборку вектора и тензора из двух половин, затем проекцию
+// на оси. Поворот на 180° сохраняет поперечную анизотропию, на 90° — нет.
+void test_sector_moments() {
+    const auto check=[](double actual,double expected) {
+        aero_test::require(std::abs(actual-expected)<1.e-11,"SA sector gradient");
+    };
+    for (unsigned dim : {2u,3u}) {
+        const auto index=(aero::MeshIndex(1)<<34)+7;
+        aero::SectorNode row{0,0,1,aero::SectorNode::encode(index,1)};
+        aero_test::require(row.compact()==index && row.step()==1,"sector row index");
+        double buffer[28]{};
+        Transport transport{};
+        transport.dim=dim;
+        transport.rotation={{{0.,0.,1.}},1.,0.};
+        transport.seam=&row;
+        transport.moments=buffer;
+        auto* mate=buffer+aero::SectorNode::moments(dim)+2;
+        mate[1]=5.;
+        mate[dim]=2.;
+        mate[dim+1]=3.;
+        mate[dim+dim+1]=4.;
+        if (dim==3) mate[2]=6.;
+        double dw[3]{};
+        VelocityGradient du{};
+        transport.sector_gradients(0,dw,du);
+        check(dw[0],5.);
+        check(dw[1],0.);
+        check(du(0,0),4.);
+        check(du(1,0),-3.);
+        check(du(0,1),0.);
+        check(du(1,1),2.);
+        row.position=aero::SectorNode::encode(0,0);
+        row.mate=0;
+        transport.moments=mate-2;
+        for (unsigned copies : {4u,2u}) {
+            transport.copies=copies;
+            if (copies==2) transport.rotation={{{0.,0.,1.}},0.,-1.};
+            double axial[3]{};
+            VelocityGradient tensor{};
+            transport.sector_gradients(0,axial,tensor);
+            check(axial[0],0.);
+            check(axial[1],0.);
+            if (dim==3) check(axial[2],6.);
+            check(tensor(0,0),copies==4?3.:2.);
+            check(tensor(0,1),copies==4?1.5:3.);
+            check(tensor(1,0),copies==4?-1.5:0.);
+        }
+    }
+}
+
 // Запускает проверки модуля и возвращает ненулевой код при ошибке.
 int main() {
     try {
+        test_sector_moments();
         // Для геометрической последовательности поправок получаем точную сумму.
         // Нарастающие поправки и отрицательное пробное значение оставляют обычный шаг.
         aero_test::require(extrapolated_viscosity(1.5,.5,1.)==2.,"implicit SA geometric corrections");

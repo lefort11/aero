@@ -1,5 +1,6 @@
 #pragma once
 #include "../mesh/coordinate.h"
+#include "../io/block_path.h"
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -68,7 +69,7 @@ public:
 
     // Координата x возрастает вдоль гашения. Для цилиндра угол равен нулю.
     // В режиме normal проецируем r - h*tan(angle) на нормаль к образующей.
-    double coordinate(const Coordinate& point) const {
+    AERO_HOST_DEVICE double coordinate(const Coordinate& point) const {
         const auto offset = point - origin_;
         const double h = dot3(offset, axis_);
         if (flat_) return axial_scale_ * h;
@@ -80,11 +81,26 @@ public:
     double rate(const Coordinate& point) const {
         const double x = coordinate(point);
         if (!std::isfinite(x)) throw std::domain_error("sponge: nonfinite coordinate");
+        return value(x);
+    }
+
+    // Вычисляет вклад по готовой координате x в единицах длины.
+    // Данные профиля проверены при чтении, формула общая для CPU и GPU.
+    AERO_HOST_DEVICE double value(double x) const {
         if (x <= start_ || x > end_) return 0.;
         // Сравниваем непосредственно с x2. Например, 0.7 + 0.3 даёт 1,
         // но проверка 1 - 0.7 > 0.3 потеряла бы всю крайнюю линию сетки.
         if (x == end_) return amplitude_;
-        return amplitude_ * std::pow((x - start_) / thickness_, degree_);
+        return amplitude_ * ::pow((x - start_) / thickness_, degree_);
+    }
+
+    // Проверка нужна и неподвижному сектору, включая сборку без rotation.
+    // Возвращает true, если при вращении вокруг прямой (center,axis)
+    // координата слоя постоянна. Параллельной плоскости достаточно
+    // нормали вдоль оси, у круглых слоёв должна совпасть и сама прямая.
+    bool invariant(Coordinate center,Coordinate axis) const {
+        return coordinate_length(cross3(axis_,axis))==0. &&
+               (flat_ || coordinate_length(cross3(origin_-center,axis))==0.);
     }
 
 private:
@@ -103,6 +119,18 @@ private:
 // Все слои одной постановки стремятся к одному и тому же стационарному решению.
 struct Settings {
     std::vector<Profile> profiles; // Пустой список отключает подготовку и применение слоя.
+#ifdef AERO_HAS_ROTATION
+    std::string block;            // Имя выбранной шайбы. Пустое имя включает все блоки.
+
+    // Проверяет, участвует ли блок name в подготовке общего слоя.
+    bool includes(const std::string& name) const {return block.empty() || block==name;}
+
+    // Возвращает путь к глобальному снимку конкретной сетки, заменяя
+    // маркер {block} именем шайбы. Обычный путь остаётся без изменений.
+    std::string block_path(const std::string& name) const {
+        return block_field_path(path,name);
+    }
+#endif
     std::string path;             // Путь к снимку. Пустая строка означает исходное поле решателя.
     std::string field;            // Имя составного поля. При пропуске читаем скаляры rho, ux, …, p.
 

@@ -10,8 +10,8 @@ from mpi_fields import binary_snapshot
 from run import reconstruction_variables
 
 
-def annulus(path, angles, layers, planes=1, hexahedra=False):
-    """Кольцо из четырёхугольников в 2D или призматические слои от цилиндра в 3D."""
+def annulus(path, angles, layers, planes=1, hexahedra=False, scale=1., bend_from=None):
+    """Масштабирует радиусы кольца на scale и при необходимости изгибает ряды от слоя bend_from."""
     dimension = 2 if planes == 1 else 3
     stride = angles * planes
     coordinates = [[], [], []]
@@ -19,16 +19,18 @@ def annulus(path, angles, layers, planes=1, hexahedra=False):
     face_offsets, cell_offsets = [0], [0]
     ids = {}
     for layer in range(layers + 1):
-        radius = 1 + .2 * layer / layers
+        radius = scale * (1 + .2 * layer / layers)
+        bend = (layer - bend_from)**2 if bend_from is not None else 0
         for plane in range(planes):
             for i in range(angles):
-                theta = 2 * math.pi * i / angles
+                theta = 2 * math.pi * i / angles + .004 * bend
                 z = .06 * plane
                 if 0 < plane < planes - 1:
                     z += .007 * math.sin(2 * theta)
                 for axis, value in zip(coordinates, (radius * math.cos(theta), radius * math.sin(theta), z)):
                     axis.append(value)
 
+    # Перечисляет вершины ячейки слоя shell в порядке записи сетки.
     def cell(shell):
         for face in shell:
             key = tuple(sorted(face))
@@ -70,6 +72,7 @@ def annulus(path, angles, layers, planes=1, hexahedra=False):
                         cell(((l,n,m), (l+stride,m+stride,n+stride), (l,m,m+stride,l+stride),
                               (m,n,n+stride,m+stride), (n,l,l+stride,n+stride)))
 
+    # Записывает именованный ряд значений для проверки шаблона.
     def row(name, values):
         return name + " " + " ".join(map(str, values)) + "\n"
     labels = ['"inner"', '"outer"'] + (['"ends"'] if planes > 1 else [])
@@ -83,10 +86,11 @@ def annulus(path, angles, layers, planes=1, hexahedra=False):
                     + row("BOUNDARY_PATCH",patches) + row("PATCH_NAMES",labels) + "END\n")
 
 
+# Готовит расчёт на секторе с заданным числом слоёв и плоскостей.
 def setup(case, angles, layers, end, planes=1, hexahedra=False):
     annulus(case/"grid.mesh", angles, layers, planes, hexahedra)
     (case/"main.txt").write_text(f"mesh=grid.mesh\nreconstruction=weno5\nreconstruction_variables=characteristic\n"
-                                 f"time_scheme=ssprk3\neuler_solver=roe\ncfl=.45\nbackend=cpu\nomp_threads=2\n"
+                                 f"time_scheme=ssprk3\nriemann_solver=roe\ncfl=.45\nbackend=cpu\nomp_threads=2\n"
                                  f"mpi_timing=1\nfinal_time={end}\nexact_solution=formula\n")
     # Точное стационарное вращение: u_theta = 0.7 r, dp/dr = rho * 0.49 r.
     fields = ("rho=5*sqrt(x*x+y*y)-4\nux=-.7*y\nuy=.7*x\n"
@@ -98,11 +102,12 @@ def setup(case, angles, layers, end, planes=1, hexahedra=False):
     (case/"gas.txt").write_text("gamma=1.4\n")
     walls = "inner, outer, ends" if planes > 1 else "inner, outer"
     (case/"bc.txt").write_text(f"[{walls}]\nbc_type novisc_wall\n")
-    (case/"cuda.txt").write_text("devices=0\n")
+    (case/"gpu.txt").write_text("devices=0\n")
     (case/"output.txt").write_text("[final]\nfile=final.fields\nformat=binary\nlayout=global\n"
                                    "every_steps=1000000\nvariables=rho,ux,uy,p\n")
 
 
+# Сопоставляет рассчитанные поля с эталоном на той же сетке.
 def compare(ref, actual):
     a, fields = binary_snapshot(ref/"final.fields")
     b, result = binary_snapshot(actual/"final.fields")
@@ -128,7 +133,7 @@ def packed_edges(case, aero):
                 reference = case/f"{scheme}-{variables}-{hybrid}-cpu"
                 device = case/f"{scheme}-{variables}-{hybrid}-gpu"
                 run([*solver, f"--output={reference}", *options])
-                run([*solver, f"--output={device}", *options, "main:backend=cuda"])
+                run([*solver, f"--output={device}", *options, "main:backend=gpu"])
                 compare(reference, device)
             print(f"PASS packed {scheme} {variables}", flush=True)
 
@@ -158,7 +163,7 @@ def main():
                 compare(reference, distributed)
                 if args.gpu:
                     device = case/(mode+"-gpu")
-                    run([*solver,f"--output={device}","main:backend=cuda"])
+                    run([*solver,f"--output={device}","main:backend=gpu"])
                     compare(reference, device)
                 print(f"PASS annulus {mode}, grid={label}", flush=True)
 

@@ -1,7 +1,7 @@
 #include "roe_edge_jacobian.h"
 #include "lf_edge_jacobian.h"
-#include "../eulersolver/roe.h"
-#include "../eulersolver/lax_friedrichs.h"
+#include "../riemannsolver/roe.h"
+#include "../riemannsolver/lax_friedrichs.h"
 #include "../../tests/device_cases.h"
 #include "../../tests/test_checks.h"
 #ifdef AERO_WITH_KOKKOS_GPU

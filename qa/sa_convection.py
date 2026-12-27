@@ -5,7 +5,7 @@ import struct
 import zlib
 from pathlib import Path
 
-from mpi_common import backend_parser, mpi_workspace
+from mpi_common import backend_modes, backend_parser, mpi_workspace
 from mpi_fields import binary_snapshot
 from mpi_geometry import run, sparse_line
 from run import nodes
@@ -13,11 +13,13 @@ from turbulence import configure
 from viscosity import max_difference, solve
 
 
+# Возвращает значение гладкого профиля в точке x.
 def smooth(x):
     a = 2*math.pi*x
     return .008*(1 + .22*math.sin(a) + .07*math.cos(2*a))
 
 
+# Возвращает точную производную гладкого профиля в точке x.
 def derivative(x):
     a = 2*math.pi*x
     return .008*2*math.pi*(.22*math.cos(a) - .14*math.sin(2*a))
@@ -56,6 +58,7 @@ def transport_error(case,args,x,speed):
     return math.sqrt(sum((w[i]/scale-smooth(x[i]-speed*end))**2 for i in unique)/len(unique))
 
 
+# Собирает ошибки пространственной аппроксимации на сетке с заданным числом ячеек.
 def spatial_errors(case, args, cells, mpweno_only=False):
     case.mkdir()
     mesh = case/"grid.mesh"
@@ -63,7 +66,7 @@ def spatial_errors(case, args, cells, mpweno_only=False):
     x = [p[0] for p in nodes(mesh,1)]
     (case/"bc.txt").write_text("[xmin]\nbc_type periodic\npair xmax\ntranslation 1 0 0\n")
     (case/"main.txt").write_text("mesh=grid.mesh\nbackend=cpu\nviscosity=normal\nTurbulence=On\n"
-        "reconstruction=weno5\nreconstruction_variables=characteristic\neuler_solver=roe\n"
+        "reconstruction=weno5\nreconstruction_variables=characteristic\nriemann_solver=roe\n"
         "upw_coeff=1\ntime_scheme=euler\nfinal_time=.00001\ncfl=.4\n")
     (case/"gas.txt").write_text("gamma=1.4\nmach=.5\nreynolds=1000\nprandtl=.72\nt_amb=300\n")
     (case/"turbulence.txt").write_text("model=RANS\nrans_eq=SA\nnut_nu_amb=.21\n")
@@ -94,7 +97,7 @@ def spatial_errors(case, args, cells, mpweno_only=False):
         options = ["main:reconstruction=mpweno5","scheme:mp6_hybrid=.6","turbulence:sa_high_order=on"]
         reference = solve(case,args,"hybrid",options=options)
         if args.gpu:
-            (case/"cuda.txt").write_text("devices=0\n")
+            (case/"gpu.txt").write_text("devices=0\n")
             gpu = solve(case,args,"hybrid-gpu",gpu=True,options=options)
             print(f"Scalar MPWENO5-MP6, GPU: {max_difference(reference,gpu):.3g}",flush=True)
             assert measurements.error_below(max_difference(reference,gpu), 1e-13)
@@ -110,6 +113,7 @@ def spatial_errors(case, args, cells, mpweno_only=False):
     return errors
 
 
+# Проверяет наблюдаемый порядок сходимости при измельчении сетки.
 def spatial_order(work,args):
     sizes = (31,63,127)
     rows = [spatial_errors(work/f"grid-{n}",args,n) for n in sizes]
@@ -149,7 +153,7 @@ def implicit_schemes(case, args):
     """Сверяет семь реконструкций SA на одних полях для steady LTS, BDF1 и BDF2."""
     (case/"turbulence.txt").write_text("model=RANS\nrans_eq=SA\nnut_nu_amb=.21\nsa_high_order=on\n")
     common = ["implicit:solver_damp_correction=on", "main:upw_coeff=1",
-              "main:euler_solver=roe", "main:reconstruction_variables=characteristic",
+              "main:riemann_solver=roe", "main:reconstruction_variables=characteristic",
               "scheme:stencil_geometry=ijk"]
     for mode in ("steady", "bdf1", "bdf2"):
         steady = mode == "steady"
@@ -163,9 +167,7 @@ def implicit_schemes(case, args):
         for scheme in ("first_order", "ebr3", "ebr5", "weno3", "weno5", "mp5", "mpweno5"):
             options = [*common,*controls,f"main:time_scheme={mode}",f"main:reconstruction={scheme}"]
             reference = None
-            for gpu,mpi in ((False,False),(True,False),(False,True),(True,True)):
-                if (gpu and not args.gpu) or (mpi and not args.mpi): continue
-                if gpu and mpi and len(args.devices.split(",")) < 2: continue
+            for gpu, mpi in backend_modes(args, reference=True):
                 name = f"{mode}-{scheme}-{'gpu' if gpu else 'cpu'}-{'mpi' if mpi else 'serial'}"
                 folder = case/name
                 folder.mkdir()
@@ -204,16 +206,14 @@ def coupled(case,args):
         if model=="DDES": settings += "subgridscale=vol\n"
         (case/"turbulence.txt").write_text(settings)
         options = [f"main:time_scheme={integrator}",f"main:reconstruction={scheme}","main:final_time=.01",
-                   "main:upw_coeff=1","main:reconstruction_variables=characteristic","main:euler_solver=roe",
+                   "main:upw_coeff=1","main:reconstruction_variables=characteristic","main:riemann_solver=roe",
                    "scheme:stencil_geometry=ijk",f"scheme:mp6_hybrid={hybrid}"]
         low = solve(case,args,name+"-low",options=options)
         (case/"turbulence.txt").write_text(settings+"sa_high_order=on\n")
         high = solve(case,args,name,options=options)
         delta = max(abs(a-b) for a,b in zip(low["nu_tilde"],high["nu_tilde"]))
         assert measurements.compare(delta, ">", 1e-10), (name,delta)
-        for gpu,mpi in ((True,False),(False,True),(True,True)):
-            if (gpu and not args.gpu) or (mpi and not args.mpi): continue
-            if gpu and mpi and len(args.devices.split(",")) < 2: continue
+        for gpu, mpi in backend_modes(args):
             label = name + ("-gpu" if gpu else "-cpu") + ("-mpi" if mpi else "")
             result = solve(case,args,label,gpu=gpu,distributed=mpi,options=options)
             diff = compare_steps(case/name,case/label) if hybrid else max_difference(high,result)

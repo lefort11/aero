@@ -18,6 +18,7 @@ def check_estimates(archive, plan, factor):
     # Читаем каталог листьев малой сетки напрямую, чтобы сверить оценки дерева независимым способом.
     data = archive.read_bytes()
 
+    # Читает машинное слово со смещением offset в двоичных данных.
     def word(offset):
         return struct.unpack_from("<Q", data, offset)[0]
 

@@ -4,6 +4,26 @@
 #include <set>
 
 namespace aero {
+namespace detail { struct EdgeRays; }
+// Возвращает истину, когда при выборе опор может понадобиться номер пристенного слоя.
+inline bool uses_prism_layers(const ReconstructionSettings& options) {
+    return options.geometry==StencilGeometry::Pl || options.geometry==StencilGeometry::Auto;
+}
+
+// Подготавливает параметры реконструкции одной исходной сетки part. Функция
+// patch(p) возвращает условие физической метки p или nullptr для стыка.
+// К общим настройкам запуска добавляются только локальные имена стенок этой сетки.
+template<class Lookup>
+ReconstructionOptions stencil_options(const ReconstructionSettings& options,const MeshPartition& part,Lookup patch) {
+    ReconstructionOptions result(options);
+    if (uses_prism_layers(options)) {
+        for (MeshIndex p=0;p<part.physical_patches;++p) {
+            const auto* bc=patch(p);
+            if (bc && solid_wall(bc->type())) result.wall_labels.push_back(part.mesh.data().patch_names[p]);
+        }
+    }
+    return result;
+}
 // Связь локальной поверхности с двумя расчётными узлами и исходным ребром до периодической склейки.
 struct StencilEdge {
     // Локальные номера площадки и концов ребра.
@@ -13,6 +33,7 @@ struct StencilEdge {
 };
 // Запросы рёбер шаблона и узлов, где нужен след первого порядка.
 struct StencilRequests {
+    const SectorMap* sector=nullptr; // Поворотная пара только на время построения шаблона.
     // Рёбра, для которых требуются удалённые данные шаблона.
     std::vector<StencilEdge> edges;
     // На этих исходных узлах нужен узловой след вместо высокопорядкового.
@@ -41,6 +62,7 @@ struct PartitionStencil {
     std::vector<unsigned char> nodal_traces;
     // Дополнительные состояния, которые надо получать от владельца для удалённых узлов шаблона.
     std::vector<std::pair<MeshIndex, int>> extra_nodes;
+    std::vector<SectorImage> images; // Использованные повёрнутые опоры после обычного ореола MPI.
     // Счётчик неполных шаблонов при сборке.
     MeshIndex incomplete = 0;
     // Возвращает невладеющее представление локальных строк распределённого шаблона.
@@ -50,6 +72,6 @@ struct PartitionStencil {
 PartitionStencil prepare_partition_stencil(const MeshPartition&, const PeriodicPartition*,
                                            const std::vector<PeriodicPair>&, PartitionInput*,
                                            const StencilRequests&, MeshIndex surfaces,
-                                           const ReconstructionOptions&, const Processes&);
+                                           const ReconstructionOptions&, const Processes&, detail::EdgeRays* rays=nullptr);
 }
 #endif

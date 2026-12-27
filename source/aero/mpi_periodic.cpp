@@ -57,8 +57,7 @@ EdgeData read_edge(Reader& r) {
 std::vector<Ref> node_representatives(const MeshPartition& part, const Labels& labels, const Processes& w) {
     std::vector<Ref> result;
     Messages replies;
-    exchange(
-        w,
+    exchange(w,
         [&](Messages& out) {
             result.resize(part.nodes.size());
             replies.resize(w.size);
@@ -87,13 +86,13 @@ std::vector<Ref> node_representatives(const MeshPartition& part, const Labels& l
 
 // Собирает рёбра подобласти в нумерации периодических представителей.
 std::vector<EdgeData> collect_edges(const MeshPartition& part, CvView cv, const Labels& labels,
-                                    const std::vector<Ref>& nodes, const Processes& w) {
+                                    const std::vector<Ref>& nodes, const Processes& w, const FaceChecks& checks) {
     const auto m = part.mesh.view();
     std::map<Key, std::vector<Member>> groups;
     std::vector<EdgeData> incident;
-    exchange(
-        w,
+    checks.exchange_geometry(w,cv,nullptr,
         [&](Messages& out) {
+            if (w.size==1) incident.reserve(m.edge_count);
             for (Id e = 0; e < m.edge_count; ++e) {
                 const Id a = m.edge_begin[e], b = m.edge_end[e];
                 if (part.node_owners[a] != w.rank)
@@ -150,15 +149,17 @@ std::vector<EdgeData> collect_edges(const MeshPartition& part, CvView cv, const 
         [&](Reader& r, int) { incident.push_back(read_edge(r)); });
     return incident;
 }
-// Каждый исходный узел имеет одного владельца. Только он посылает вклад в объём представителя.
-std::vector<Volume> collect_volumes(const MeshPartition& part, CvView cv, const std::vector<Ref>& nodes,
+// Отдельный буфер нужен только для копий шва на нескольких рангах.
+// Сами представители и все внутренние узлы уже имеют объёмы в cv.
+std::vector<Volume> collect_copies(const MeshPartition& part, CvView cv, const std::vector<Ref>& nodes,
                                     const Processes& w) {
     std::vector<Volume> volumes;
+    if (w.size==1) return volumes;
     exchange(
         w,
         [&](Messages& out) {
             for (Id i = 0; i < nodes.size(); ++i)
-                if (part.node_owners[i] == w.rank) {
+                if (part.node_owners[i] == w.rank && part.nodes[i]!=nodes[i].key.first) {
                     const Volume v = {nodes[i], part.nodes[i], cv.volumes[i], cv.min_heights[i]};
                     if (v.node.rank == w.rank)
                         volumes.push_back(v);
@@ -218,30 +219,54 @@ std::vector<Piece> collect_physical_boundary(const MeshPartition& part, CvView c
         [&](Reader& r, int) { boundary.push_back({r.key(), r.ref(), r.id(), r.point(), r.point()}); });
     return boundary;
 }
+
+// Заполняет номера и владельцев узлов grid. Без разбиения все представители
+// уже идут в порядке исходных номеров. В MPI добавляем также удалённые концы
+// рёбер, полученных от других процессов после объединения шва.
+void number_nodes(const MeshPartition& part,const std::vector<Ref>& nodes,
+                  const std::vector<EdgeData>& edges,int ranks,PeriodicPartition& grid) {
+    if (ranks==1) {
+        grid.ids.reserve(nodes.size());
+        for (Id i=0; i<nodes.size(); ++i)
+            if (part.nodes[i]==nodes[i].key.first) grid.ids.push_back(part.nodes[i]);
+        grid.owners.assign(grid.ids.size(),0);
+        return;
+    }
+    std::map<Id,int> needed;
+    for (Ref n:nodes) needed.emplace(n.key.first,n.rank);
+    for (const auto& e:edges) {
+        needed.emplace(e.a.key.first,e.a.rank);
+        needed.emplace(e.b.key.first,e.b.rank);
+    }
+    grid.ids.reserve(needed.size());
+    grid.owners.reserve(needed.size());
+    for (const auto& n:needed) {
+        grid.ids.push_back(n.first);
+        grid.owners.push_back(n.second);
+    }
+}
 }
 
-// Строит компактные данные для тех же узловых сумм, что и в обычной периодической области.
-PeriodicPartition partition_periodic(const MeshPartition& part, CvView cv,
-                                     const std::vector<PeriodicPair>& pairs, const Processes& w) {
-    const auto labels = match_periodic(part, cv, pairs, w);
-    const auto nodes = node_representatives(part, labels, w);
-    auto edges = collect_edges(part, cv, labels, nodes, w);
-    auto volumes = collect_volumes(part, cv, nodes, w);
+// Сопоставляет сетку part по парам pairs и получает от владельцев номера
+// представителей ореола. checks понадобится только при проверке площадок.
+PeriodicLinks periodic_mpi::prepare_periodic(const MeshPartition& part,const std::vector<PeriodicPair>& pairs,
+                                             const Processes& world,FaceChecks& checks) {
+    PeriodicLinks links;
+    links.labels=match_periodic(part,pairs,world,checks);
+    links.nodes=node_representatives(part,links.labels,world);
+    return links;
+}
+
+// Применяет подготовленные связи к площадкам и объёмам единственного обхода ячеек.
+PeriodicPartition periodic_mpi::partition_periodic(const MeshPartition& part, CvView cv,
+        const std::vector<PeriodicPair>& pairs, const Processes& w, const PeriodicLinks& links, const FaceChecks& checks) {
+    const auto& nodes=links.nodes;
+    auto edges = collect_edges(part, cv, links.labels, nodes, w, checks);
+    auto copies = collect_copies(part, cv, nodes, w);
     auto boundary = collect_physical_boundary(part, cv, nodes, pairs, w);
     PeriodicPartition grid;
     w.local([&] {
-        // Уплотняем номера представителей, нужных этому процессу для собственных узлов и концов рёбер.
-        std::map<Id, int> needed;
-        for (Ref n : nodes)
-            needed.emplace(n.key.first, n.rank);
-        for (const auto& e : edges) {
-            needed.emplace(e.a.key.first, e.a.rank);
-            needed.emplace(e.b.key.first, e.b.rank);
-        }
-        for (const auto& n : needed) {
-            grid.ids.push_back(n.first);
-            grid.owners.push_back(n.second);
-        }
+        number_nodes(part,nodes,edges,w.size,grid);
         // Переводит глобальную периодическую сущность в локальную нумерацию.
         const auto local = [&](Ref n) -> Id {
             const auto it = std::lower_bound(grid.ids.begin(), grid.ids.end(), n.key.first);
@@ -249,24 +274,36 @@ PeriodicPartition partition_periodic(const MeshPartition& part, CvView cv,
                 throw MeshError("periodic: missing local node");
             return static_cast<Id>(it - grid.ids.begin());
         };
-        for (Ref n : nodes)
-            grid.node_dof.push_back(local(n));
+        grid.node_dof.resize(nodes.size());
         grid.volumes.resize(grid.ids.size());
         grid.min_heights.assign(grid.ids.size(), std::numeric_limits<double>::max());
-        // Складываем вклады в порядке обычного расчёта независимо от очередности прихода сообщений.
-        std::sort(volumes.begin(), volumes.end(),
-                  [](const Volume& a, const Volume& b) { return a.original < b.original; });
-        for (const auto& v : volumes) {
-            const Id node = local(v.node);
-            grid.volumes[node] += v.value;
-            grid.min_heights[node] = std::min(grid.min_heights[node], v.height);
+        // При нумерации сразу записываем объёмы, не создавая копию массива всей сетки.
+        // Представитель всегда имеет наименьший исходный номер. На одном процессе
+        // все остальные вклады уже следуют за ним в порядке исходных узлов.
+        const auto add = [&](Id node, double volume, double height) {
+            grid.volumes[node] += volume;
+            grid.min_heights[node] = std::min(grid.min_heights[node], height);
+        };
+        for (Id i=0; i<nodes.size(); ++i) {
+            const Id slot = local(nodes[i]);
+            grid.node_dof[i] = slot;
+            if (w.size==1 || (part.node_owners[i]==w.rank && part.nodes[i]==nodes[i].key.first))
+                add(slot,cv.volumes[i],cv.min_heights[i]);
         }
+        // Углы нескольких швов могут получать вклады с разных рангов.
+        // Сохраняем тот же порядок сложения, что и на одном процессе.
+        std::sort(copies.begin(), copies.end(),
+                  [](const Volume& a, const Volume& b) { return a.original < b.original; });
+        for (const auto& v : copies)
+            add(local(v.node),v.value,v.height);
         std::sort(edges.begin(), edges.end(),
                   [](const EdgeData& a, const EdgeData& b) { return a.key < b.key; });
+        grid.edges.reserve(edges.size());
         for (const auto& e : edges)
             grid.edges.push_back({local(e.a), local(e.b), vector(e.area), e.key});
         std::sort(boundary.begin(), boundary.end(),
                   [](const Piece& a, const Piece& b) { return a.order < b.order; });
+        grid.boundary.reserve(boundary.size());
         for (const auto& p : boundary)
             grid.boundary.push_back({local(p.node), p.order.first, p.patch, vector(p.area), p.position});
     });

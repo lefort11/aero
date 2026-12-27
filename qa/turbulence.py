@@ -13,6 +13,7 @@ from viscosity import setup, solve, compare_backends, max_difference
 from run import nodes
 
 
+# Готовит входные данные указанной размерности и при необходимости делит сетку.
 def configure(case, args, dimension=2, decompose=True):
     coords = setup(case, args.meshdec.resolve() if args.mpi and decompose else None, dim=dimension)
     with (case / "main.txt").open("a") as main:
@@ -105,6 +106,7 @@ def check_gas_only_step(case, args):
             raise AssertionError((method, steps))
 
 
+# Проверяет модель турбулентности в сдвиговом течении.
 def shear(case, args):
     coords = configure(case, args)
     amplitude, reynolds, ratio = .1, 100., .21

@@ -15,7 +15,7 @@ PairMetric make_metric(const PairProducts& products, unsigned pair_id, unsigned 
     double trace = 0.;
     for (unsigned m = 0; m < dim; ++m) trace += products(pair_id,m,m);
     const double thermal = trace * gamma / prandtl;
-    pair.heat = thermal / (gamma - 1.);
+    pair.heat = PairMetric::heat_entry(thermal,gamma);
     diffusion[0] = diffusion[1] = std::abs(thermal);
     for (unsigned m = 0; m < dim; ++m)
         for (unsigned n = 0; n < dim; ++n)

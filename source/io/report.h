@@ -1,7 +1,7 @@
 #ifndef AERO_IO_REPORT_H
 #define AERO_IO_REPORT_H
 
-#include "../eulersolver/linear_euler.h"
+#include "../riemannsolver/linear_euler.h"
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
@@ -29,6 +29,10 @@ struct FlowSummary {
     long double rate_scale = 0, scaled_squares = 0, volume = 0;
     // Накапливает взвешенные квадраты приращений в масштабе наибольшего из них, чтобы избежать переполнения.
     void add_squares(long double scale, long double weight);
+    // Учитывает состояние q узла i размерности dim с весом volume_i и начальной энергией
+    // previous. gamma и background задают газ. Общий объём передаётся отдельно для всего поля.
+    void add_node(unsigned dim, const double* q, double gamma, std::size_t i, const LinearBackground& background,
+                  double volume_i, double previous);
     // Объединяет диапазоны и масштабированные нормы локальных отчётных данных.
     void merge(const FlowSummary& other, unsigned fields);
 };

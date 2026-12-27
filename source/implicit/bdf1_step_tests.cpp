@@ -1,14 +1,34 @@
 #include "bdf1_step.h"
+#include "newton_vectors.h"
 #include "local_gas_prediction.h"
 #include "time_prediction.h"
+#include "../parallel/index_scratch.h"
+#include "../turbulence/scalar_solver.h"
 #include "../residual/residual_detail.h"
-#include "../eulersolver/lax_friedrichs.h"
+#include "../riemannsolver/lax_friedrichs.h"
 #include "../../tests/test_field.h"
 #include <cmath>
 #include <iostream>
 #ifdef AERO_WITH_KOKKOS_GPU
 #include "../parallel/device_arrays.h"
 #endif
+
+// На двух разных шагах проверяет только критерий. Вектор для BiCGSTAB
+// должен содержать и компоненты ниже предела разрешения арифметики.
+static void check_roundoff() {
+    using namespace aero::implicit;
+    const double volume[]={2.,2.},previous[]={1.,2.,3.,1.,2.,3.};
+    double state[]={1.,2.,3.,1.,2.,3.},start[6]={},rhs[6]={},steps[]={.125,1.};
+    NewtonUpdate row{};
+    row.state=state; row.start=start; row.previous=previous; row.rhs=rhs;
+    row.grid.dim=1; row.volumes=volume; row.local_steps={steps}; row.dt=1.;
+    row.operation=NewtonUpdate::SavedInitialRhs;
+    rhs[0]=rhs[3]=64.*DBL_EPSILON;
+    aero_test::require(row.residual_norm(0)==0. && rhs[0]==64.*DBL_EPSILON,"roundoff keeps RHS");
+    rhs[3]*=2.;
+    aero_test::require(row.residual_norm(1)==rhs[3],"resolved residual above roundoff");
+    aero_test::require(!std::isfinite(NewtonUpdate::resolved(HUGE_VAL,1.)),"nonfinite residual");
+}
 
 // Узловой полином должен воспроизводить квадратичное поле на неравных шагах,
 // в том числе после перехода через конец кольца компактных строк.
@@ -62,6 +82,15 @@ static void check_time_prediction() {
     local(0);
     aero_test::require(std::abs(local_field[3]-.5*12.25/2.)<1.e-14 &&
                        local_intervals[0]==.5 && local_intervals[1]==1.,"quadratic rate with nodal time intervals");
+    // Экстраполяция затрагивает только второй узел. Восстановление температуры
+    // использует уже обновлённую плотность и скорость стенки этого узла.
+    const unsigned char wall[]={0,2};
+    const double speed[]={0.,.5},internal[]={1.875};
+    local.wall=wall;
+    local.motion={speed,internal};
+    local(0);
+    aero_test::require(local_field[4]==.5*local_field[3] && local_field[5]==2.*local_field[3],
+                       "isothermal time predictor");
 }
 
 // Только энергия второго узла превышает порог. Номер этой компоненты и шаг
@@ -101,6 +130,48 @@ static void check_local_prediction() {
         start[2 * width - 1] -= .5;
         aero_test::require(state == start && cache[1].density == 1. && !cache[0].density && !cache[2].density,
                            "local predictor updates only the selected node at the active energy index");
+        // При повторной пробе источник считаем по пробному полю. Массовое
+        // уравнение имеет только источник, энергетическое также содержит поток.
+        const MeshIndex selected=1;
+        const double rate=2.;
+        std::vector<double> target(width,0.);
+        target[0]=.75;
+        target[width-1]=3.;
+        gas.absorption.rows={{nullptr,{&rate,target.data(),true}},&selected,1,0};
+        implicit::LocalGasPrediction{gas,1.,&ok}(1);
+        aero_test::require(state[width]==.75 && state[2*width-1]==2.5,"local predictor includes sponge");
+    }
+}
+
+// Сверяет вклад в баланс и производную при сборке целого блока на CPU
+// и по одной строке на GPU. Разреженный слой содержит разнесённые узлы.
+static void check_steady_sponge() {
+    using namespace aero;
+    const MeshIndex slots[]={3,37};
+    const double rates[]={.4,2.};
+    for (unsigned dim=1;dim<=3;++dim) {
+        const unsigned width=dim+2;
+        std::vector<double> ref(2*width,0.);
+        for (unsigned k=0;k<width;++k) ref[width+k]=.1*(k+1);
+        sponge::SteadySource source={{{nullptr,{rates,ref.data(),true}},slots,2,0}};
+        const double u[]={1.3,-.4,.15,4.,5.};
+        double matrix[25]={},full[25]={},balance[5]={},scale[5]={};
+        for (auto node:{0,4,36,38}) {
+            source.add_balance(node,.7,width,u,balance,nullptr);
+            source.add_diagonal(node,.7,width,0,width,full);
+        }
+        source.add_balance(37,.7,width,u,balance,scale);
+        source.add_diagonal(37,.7,width,0,width,full);
+        for (unsigned k=0;k<width;++k) {
+            source.add_diagonal(37,.7,width,k,1,matrix+k*width);
+            aero_test::require_close(balance[k],1.4*(u[k]-ref[width+k]),1.e-14,true);
+            aero_test::require(scale[k]>=std::abs(balance[k]),"sponge scale");
+            for (unsigned j=0;j<width;++j) {
+                const auto p=k*width+j;
+                aero_test::require_close(matrix[p],j==k?1.4:0.,1.e-14,true);
+                aero_test::require(matrix[p]==full[p],"same sponge diagonal by rows");
+            }
+        }
     }
 }
 
@@ -112,8 +183,10 @@ void test_bdf1_step(int device) {
     using namespace residual_detail;
     using aero_test::require;
     check_time_prediction();
+    check_roundoff();
     check_local_prediction();
-    const Surface edges[] = {{0,1,0,{1.,0.,0.},1.,true,0}, {1,0,0,{1.,0.,0.},1.,true,0}};
+    check_steady_sponge();
+    const Surface edges[] = {{0,1,0,{1.,0.,0.},1.,true,0,0}, {1,0,0,{1.,0.,0.},1.,true,0,0}};
     const Index offsets[] = {0,2,4};
     const OrientedFace incidence[] = {OrientedFace::outward(0),OrientedFace::inward(1),
                                       OrientedFace::inward(0),OrientedFace::outward(1)};
@@ -158,7 +231,118 @@ void test_bdf1_step(int device) {
         if (device >= 0) gpu::checked(gpu::copy(active_flux, flux, sizeof(flux), gpu::Copy::ToDevice));
 #endif
     };
-    // Выполняет один контрольный неявный шаг с выбранными параметрами.
+    // Смена графа обнуляет возраст матрицы при любом интервале её обновления.
+    // Эталон второго шага создаётся как при перезапуске из контрольной точки.
+    for (bool colored : {false,true}) {
+        IndexScratch scratch{};
+        Partition part;
+        part.dynamic_columns=&scratch;
+        part.shared_csgs=colored && device>=0;
+        BdfStep live(host,active,device,part);
+        auto settings=controls;
+        settings.csgs=colored;
+        settings.without_predictor=true;
+        settings.jacobian_update_every=3;
+        const auto advance=[&](BdfStep& integrator,double h) {
+            refresh();
+            return integrator.advance(state.data(),nullptr,volumes.data(),active_flux,h,settings,refresh);
+        };
+        state.set(initial);
+        require(advance(live,.012).jacobian_assemblies==1,"first dynamic BDF matrix");
+        const auto first=state.read();
+        BdfHistory history;
+        live.export_history(history);
+        auto* rhs=live.report_workspace();
+        const auto* start=live.start_field();
+        live.rebind_graph(host,active,part);
+        require(rhs==live.report_workspace() && start==live.start_field(),"BDF vectors moved with graph");
+        BdfHistory retained;
+        live.export_history(retained);
+        require(retained.dt==history.dt && retained.previous==history.previous && retained.previous==initial,
+                "BDF2 history changed with graph");
+        require(advance(live,.009).jacobian_assemblies==1,"reused stale BDF graph");
+        const auto second=state.read();
+        BdfStep fresh(host,active,device,part);
+        fresh.import_history(history);
+        state.set(first);
+        advance(fresh,.009);
+        require(state.read()==second,"BDF graph change differs from restart");
+        auto incompatible=host;
+        ++incompatible.nodes;
+        bool rejected=false;
+        try { live.rebind_graph(incompatible,incompatible,part); }
+        catch (const std::invalid_argument&) { rejected=true; }
+        require(rejected,"changing owned rows requires a new BDF integrator");
+        // На стенке временная проба обнуляет рабочую вязкость. Фиксируем
+        // отсутствие сборки до пробы и доступность той же матрицы после неё.
+        live.rebind_graph(host,active,part);
+        turbulence::ScalarSolver scalar(live,part,device,2,2,3,false,{});
+        aero_test::TestField w(device,2),old(device,2),rate(device,2),distance(device,2),saved(device,2);
+        w.set({1.,1.}); old.set({0.,0.}); rate.set({0.,0.}); distance.set({-1.,-1.});
+        turbulence::Step step{};
+        step.dt=.01; step.leading=1.;
+        step.transport.volume=volumes.data();
+        auto& sa=step.transport.sa;
+        sa.w=w.data(); sa.old=old.data(); sa.rate=rate.data(); sa.inverse_distance=distance.data();
+        sa.plain_update=saved.data();
+        settings.without_predictor=false;
+        settings.jacobian_update_every=0;
+        scalar.prepare_stage(step,{},settings);
+        require(!scalar.ready,"temporal SA predictor assembled a matrix");
+        const double norm=scalar.initial_guess(1.,1.,settings,false,false,false,[&]{return w.read()[0];});
+        require(norm==0. && w.read()[1]==0. && !scalar.ready,"matrix-free SA trial");
+        settings.without_predictor=true;
+        scalar.prepare_stage(step,{},settings);
+        require(!scalar.ready,"duplicate SA assembly before unpredicted Newton correction");
+        scalar.prepare(step,{},settings,true);
+        require(scalar.ready,"missing first SA correction matrix");
+        scalar.begin_step(0);
+        scalar.prepare_stage(step,{},settings);
+        require(!scalar.ready,"stale full Newton matrix at next SA stage");
+        settings.without_predictor=false;
+        settings.jacobian_update_every=1;
+        scalar.prepare_stage(step,{},settings);
+        require(scalar.ready,"simplified SA must linearize before prediction");
+        scalar.predict(volumes.data(),saved.data());
+        require(saved.read()==volumes.read(),"deferred SA preconditioner");
+    }
+    state.set(initial);
+    // В однородном поле потоки сокращаются. Для обоих объёмов сравниваем
+    // неявное обновление с точным решением линейного уравнения на псевдошаге.
+    // Смена dt при повторной сборке меняет только временную часть диагонали.
+    {
+        const sponge::Block mask={0,3u};
+        const auto* active_mask=&mask;
+#ifdef AERO_WITH_KOKKOS_GPU
+        if (device>=0) active_mask=arrays.allocate(1,&mask);
+#endif
+        aero_test::TestField rates(device,2),target(device,6);
+        rates.set({2.,2.});
+        target.set({.75,0.,2.5,.75,0.,2.5});
+        SteadyNodeSteps steps{};
+        Partition partition;
+        partition.steady_steps=&steps;
+        partition.absorption.rows={{active_mask,{rates.data(),target.data(),true}},nullptr,2,0};
+        BdfStep damped(host,active,device,partition);
+        auto settings=controls;
+        settings.second_order=false;
+        settings.roe=false;
+        settings.without_predictor=true;
+        settings.jacobian_update_every=3;
+        state.set({1.,0.,2.5,1.,0.,2.5});
+        double expected=1.;
+        for (double h:{.25,.125}) {
+            refresh();
+            const auto norm=damped.spatial_rate_norm(volumes.data(),active_flux,true,true,state.data());
+            aero_test::require_close(norm,2.*std::abs(expected-.75),1.e-11,true);
+            const auto result=damped.advance(state.data(),nullptr,volumes.data(),active_flux,h,settings,refresh);
+            require(result.jacobian_assemblies==(h==.25?1u:0u),"sponge with cached steady Jacobian");
+            expected=.75+(expected-.75)/(1.+2.*h);
+            const auto& solution=state.read();
+            for (unsigned i:{0u,3u}) aero_test::require_close(solution[i],expected,1.e-11,true);
+        }
+        state.set(initial);
+    }
     const auto advance = [&] {
         refresh();
         return solver.advance(state.data(), nullptr, volumes.data(), active_flux, dt, controls, refresh);

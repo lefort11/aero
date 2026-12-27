@@ -1,5 +1,5 @@
 #include "weno.h" // Заголовок должен компилироваться и при первом включении.
-#include "../../tests/test_checks.h"
+#include "../../tests/test_suite.h"
 #include "reconstruction.h"
 #include "mp6_hybrid.h"
 #include "curved_stencil.h"
@@ -18,7 +18,8 @@
 namespace {
 using namespace aero;
 typedef std::vector<MeshIndex> Polygon;
-std::vector<std::pair<std::string, std::function<void()>>> tests;
+// Именованные проверки текущего модуля в порядке регистрации.
+aero_test::TestSuite tests;
 using aero_test::require;
 // Проверяет совпадение чисел в пределах заданного допуска.
 void near(double actual, double expected, double tolerance = 2.e-11) {
@@ -35,7 +36,7 @@ template <class F> void rejects(F operation) {
 }
 // Добавляет именованную проверку в список тестов модуля.
 void add(const std::string& name, std::function<void()> operation) {
-    tests.push_back({name, operation});
+    aero_test::add_test(tests,name,std::move(operation));
 }
 
 // Проверяет ограничение слабой поперечной компоненты гибрида MP6.
@@ -559,23 +560,30 @@ struct RowReader {
     }
 };
 
+// Для каждой схемы готовит одинаковую неравномерную сетку, шаблон и
+// явное значение владельца. Проверка check выбирает способ чтения соседей.
+template<class Check>
+void check_single_side_schemes(const Check& check) {
+    const Mesh m=line({0,0.3,1,2,4,7});
+    const std::vector<double> own={4,-1,2};
+    for (auto scheme:{ReconstructionScheme::FirstOrder,ReconstructionScheme::Ebr3,
+                      ReconstructionScheme::Ebr5,ReconstructionScheme::Weno3,ReconstructionScheme::Weno5}) {
+        ReconstructionOptions options;
+        options.scheme=scheme;
+        check(m,prepare_reconstruction(m,options),own);
+    }
+}
+
 #ifdef AERO_WITH_KOKKOS_GPU
 using aero::gpu::checked;
 // Сравнивает CPU и GPU при вычислении одной стороны шаблона.
 void single_side_device_test(int device) {
     checked(aero::gpu::select(device));
-    const Mesh m = line({0, 0.3, 1, 2, 4, 7});
-    for (ReconstructionScheme scheme : std::vector<ReconstructionScheme>{
-             ReconstructionScheme::FirstOrder, ReconstructionScheme::Ebr3, ReconstructionScheme::Ebr5,
-             ReconstructionScheme::Weno3, ReconstructionScheme::Weno5}) {
-        ReconstructionOptions o;
-        o.scheme = scheme;
-        const ReconstructionStencil s = prepare_reconstruction(m, o);
+    check_single_side_schemes([&](const Mesh& m,const ReconstructionStencil& s,const std::vector<double>& own) {
         ReconstructionContext context(s, ReconstructionBackend::Cuda, device);
         require(context.device() == device, "Wrong context device");
         for (unsigned side = 0; side < 2; ++side) {
             const ReconstructionIndex edge = 2, owner = s.data().row_owner[2 * edge + side];
-            const std::vector<double> own = {4, -1, 2};
             auto neighbours = values(m, 3, false);
             // Значение узла-владельца в источнике нарочно непригодно: ядро должно взять переданный отдельно вектор этого узла.
             for (ReconstructionIndex c = 0; c < 3; ++c)
@@ -603,7 +611,7 @@ void single_side_device_test(int device) {
             for (std::size_t c = 0; c < 3; ++c)
                 near(guarded[c + 1], expected[c]);
         }
-    }
+    });
 }
 // Проверяет пакетную реконструкцию на доступных GPU.
 void device_test(int device, ReconstructionScheme scheme = ReconstructionScheme::Ebr3, bool correction = true) {
@@ -650,17 +658,11 @@ namespace {
 // Проверки доступа к одной стороне ребра и размещения данных реконструкции.
 void register_side_access() {
     add("single side uses explicit owner vector and only local neighbours", [] {
-        const Mesh m = line({0, 0.3, 1, 2, 4, 7});
-        for (ReconstructionScheme scheme : std::vector<ReconstructionScheme>{
-                 ReconstructionScheme::FirstOrder, ReconstructionScheme::Ebr3, ReconstructionScheme::Ebr5,
-                 ReconstructionScheme::Weno3, ReconstructionScheme::Weno5}) {
-            ReconstructionOptions o;
-            o.scheme = scheme;
-            const ReconstructionStencil s = prepare_reconstruction(m, o);
+        check_single_side_schemes([](const Mesh& m,const ReconstructionStencil& s,const std::vector<double>& own) {
+            const auto scheme=s.data().scheme;
             for (ReconstructionIndex edge : std::vector<ReconstructionIndex>{0, 2, 4})
                 for (unsigned side = 0; side < 2; ++side) {
                     const ReconstructionIndex row = 2 * edge + side, owner = s.data().row_owner[row];
-                    const std::vector<double> own = {4, -1, 2};
                     auto field = values(m, 3, false);
                     LocalNeighbours reader;
                     reader.expected_row = row;
@@ -706,7 +708,7 @@ void register_side_access() {
                         near(direct[c], guarded[c + 1]);
                     }
                 }
-        }
+        });
     });
     add("single-side invalid arguments leave output untouched", [] {
         const ReconstructionStencil s = prepare_reconstruction(line({0, 1, 2}));
@@ -1719,6 +1721,7 @@ static void compare_gpu_fields(const Mesh& mesh, const ReconstructionStencil& st
     }
 }
 
+// Запускает выбранные проверки реконструкции и возвращает код завершения для CTest.
 int main(int argc, char** argv) {
     using namespace aero;
     const bool require_cuda = argc == 2 && aero_test::require_gpu_argument(argv[1]);
@@ -2287,18 +2290,7 @@ int main(int argc, char** argv) {
                 [device] { device_test(device, ReconstructionScheme::Ebr5); });
 #endif
         }
-        unsigned passed = 0;
-        for (const auto& test : tests) {
-            try {
-                test.second();
-                ++passed;
-                std::cout << "PASS " << test.first << '\n';
-            } catch (const std::exception& error) {
-                std::cerr << "FAIL " << test.first << ": " << error.what() << '\n';
-                return 1;
-            }
-        }
-        std::cout << passed << " reconstruction tests passed; GPU devices tested: " << devices << '\n';
+        if (aero_test::run_device_tests(tests,"reconstruction",devices)) return 1;
         if (!devices)
             std::cout << "CUDA runtime tests skipped (CPU checks completed).\n";
     } catch (const std::exception& error) {

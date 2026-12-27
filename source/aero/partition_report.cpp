@@ -7,44 +7,20 @@
 #include <ostream>
 #include <sstream>
 #include <utility>
+#include "../parallel/host_memory.h"
 #ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
 #include <psapi.h>
 #endif
 
 namespace aero {
 namespace {
 using Count = std::uint64_t;
-const Count missing = (std::numeric_limits<Count>::max)();
+using host_memory::missing;
 // Текущая и пиковая резидентная память процесса.
 struct ResidentMemory {
     // Пиковый и текущий резидентный объём процесса.
     Count peak = missing, current = missing;
 };
-// Полная и доступная оперативная память вычислительного узла.
-struct HostMemory {
-    // Общая и доступная физическая память узла.
-    Count total = missing, available = missing;
-};
-
-#ifdef __linux__
-// В procfs величины в КиБ подписаны «kB». В старых ядрах поле MemAvailable может отсутствовать.
-void read_kib(const char* path, const char* key1, Count& value1, const char* key2, Count& value2) {
-    std::ifstream in(path);
-    std::string key, unit;
-    while (in >> key) {
-        if (key == key1 || key == key2) {
-            Count value;
-            if (in >> value >> unit && unit == "kB")
-                (key == key1 ? value1 : value2) = value;
-        }
-        in.ignore((std::numeric_limits<std::streamsize>::max)(), '\n');
-    }
-}
-#endif
 // Запрашивает у ОС текущую и пиковую память процесса.
 ResidentMemory resident_memory() {
     ResidentMemory memory;
@@ -55,22 +31,14 @@ ResidentMemory resident_memory() {
         memory.current = counts.WorkingSetSize / 1024;
     }
 #elif defined(__linux__)
-    read_kib("/proc/self/status", "VmHWM:", memory.peak, "VmRSS:", memory.current);
-#endif
-    return memory;
-}
-// Запрашивает у ОС полную и доступную физическую память.
-HostMemory host_memory() {
-    HostMemory memory;
-#ifdef _WIN32
-    MEMORYSTATUSEX status{};
-    status.dwLength = sizeof(status);
-    if (GlobalMemoryStatusEx(&status)) {
-        memory.total = status.ullTotalPhys / 1024;
-        memory.available = status.ullAvailPhys / 1024;
+    host_memory::read_kib("/proc/self/status", "VmHWM:", memory.peak, "VmRSS:", memory.current);
+#elif defined(__APPLE__)
+    mach_task_basic_info_data_t info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS) {
+        memory.peak = info.resident_size_max / 1024;
+        memory.current = info.resident_size / 1024;
     }
-#elif defined(__linux__)
-    read_kib("/proc/meminfo", "MemTotal:", memory.total, "MemAvailable:", memory.available);
 #endif
     return memory;
 }
@@ -90,6 +58,7 @@ struct NodeMemory {
     // Имя вычислительного узла MPI.
     char host[MPI_MAX_PROCESSOR_NAME + 1]{};
 #else
+    // Локальное имя узла в сборке без MPI.
     char host[10] = "localhost";
 #endif
 };
@@ -154,7 +123,7 @@ NodeResources partition_node_resources(const Processes& world) {
     NodeResources result{node.leader, node.local_rank, node.sums[2], missing};
     world.local([&] {
         if (world.rank == node.leader)
-            result.available_kib = host_memory().available;
+            result.available_kib = host_memory::kib(host_memory::query().available);
     });
     return result;
 }
@@ -175,12 +144,12 @@ void write_partition_report(const Processes& world, const PartitionWork& work, C
         rank_line = rank.str();
         if (world.rank != node.leader)
             return;
-        const auto ram = host_memory();
+        const auto ram = host_memory::query();
         std::ostringstream host;
         host << node.leader << '\t' << node.host << '\t' << node.size;
         for (Count sum : node.sums)
             host << '\t' << kib(sum);
-        host << '\t' << kib(ram.total) << '\t' << kib(ram.available);
+        host << '\t' << kib(host_memory::kib(ram.total)) << '\t' << kib(host_memory::kib(ram.available));
         node_line = host.str();
     });
     const auto ranks = world.gather_text(std::move(rank_line));

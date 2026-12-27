@@ -1,4 +1,7 @@
 #include "recovery.h"
+#ifdef AERO_HAS_ROTATION
+#include "../rotation/revolutions.h"
+#endif
 #include "../io/sha256.h"
 #include <iomanip>
 #include <sstream>
@@ -297,12 +300,26 @@ Recovery::Recovery(const RunSettings& run, const Processes& world, Id count, uns
             require(!exists(path(0)) && !exists(path(1)),
                     "output already contains recovery data; use --recover or a new output directory");
     });
-#ifdef AERO_HAS_TURBULENCE
     if(run.turbulence.uses_sa()) scalar.reset(new ScalarHistory);
-#endif
     if (hash_.empty())
         hash_ = archive_hash(run.mesh_path, world);
     require(hash_.size() == 64, "invalid mesh fingerprint");
+#ifdef AERO_HAS_ROTATION
+    // В файле сохранены компоненты в осях блока на момент t. При другой кинематике
+    // они означали бы другую абсолютную скорость. Угол восстанавливается по времени.
+    if (!run.rotation_blocks.empty()) {
+        io_detail::Sha256Buffer buffer;
+        std::ostream key(&buffer);
+        key.imbue(std::locale::classic());
+        key << hash_ << " ALE " << std::setprecision(17);
+        for (const auto& block:run.rotation_blocks) {
+            key << ' ' << block.omega;
+            for (double x:block.axis) key << ' ' << x;
+            for (double x:block.center) key << ' ' << x;
+        }
+        hash_=buffer.hex_digest();
+    }
+#endif
     if (run.background.active()) {
         // Контрольная точка хранит пульсации и привязана к их фону. Обычные
         // контрольные точки Эйлера сохраняют исходный идентификатор сетки.
@@ -324,8 +341,9 @@ bool Recovery::due(Id accepted) const {
 }
 // При --recover продолжает расчёт из выходного каталога. При заданном initial_file
 // читает текущие газ и SA в качестве начальных полей нового расчёта, со своим отсчётом времени.
-void Recovery::restore(std::vector<double>& state, std::vector<double>& initial, const std::string& initial_file) {
+bool Recovery::restore(std::vector<double>& state, std::vector<double>& initial, const std::string& initial_file) {
     const bool new_run = !initial_file.empty();
+    if (!run_.directories.recover && !new_run) return false;
     const int requested = new_run ? 0 : run_.directories.recovery_slot;
     // Для начального поля читаем ровно указанный файл. Для продолжения сохраняем выбор
     // новейшего исправного слота и возможность отката к предыдущей контрольной точке.
@@ -388,10 +406,13 @@ void Recovery::restore(std::vector<double>& state, std::vector<double>& initial,
                                  decode);
             averages.clear();
             if ((valid[s]-1) & 8) {
-                world_.broadcast(adaptive[s], 0);
-                const auto end = adaptive[s].find('\n');
-                require(end != std::string::npos, "missing averaging table");
-                std::istringstream table(adaptive[s].substr(0,end));
+                // Другим процессам понадобится только описание распределённых полей.
+                // История нагрузок по оборотам принадлежит ведущему процессу.
+                std::string index;
+                if (!world_.rank) index=adaptive[s].substr(0,adaptive[s].find('\n')+1);
+                world_.broadcast(index,0);
+                require(!index.empty(), "missing averaging table");
+                std::istringstream table(index);
                 std::string marker, key;
                 require((table >> marker) && marker == "averages", "invalid averaging table");
                 Id cursor = static_cast<Id>(offset(count_,width_,saved_history,scalar!=nullptr,saved_samples));
@@ -429,6 +450,12 @@ void Recovery::restore(std::vector<double>& state, std::vector<double>& initial,
                 require(confirmed_dt == saved_dt[s] && int(h[7]-'1') + 1 == valid[s] &&
                         read_word(&h[header_step]) == steps[s] && read_real(&h[header_time]) == times[s],
                         "checkpoint changed during read");
+                if (!new_run) {
+                    if ((valid[s]-1)&8) adaptive[s].erase(0,adaptive[s].find('\n')+1);
+#ifdef AERO_HAS_ROTATION
+                    rotation::Revolutions::resume(run_,adaptive[s],times[s]);
+#endif
+                }
             });
         } catch (const std::exception& e) {
             if (!world_.rank)
@@ -439,12 +466,10 @@ void Recovery::restore(std::vector<double>& state, std::vector<double>& initial,
             if (!world_.rank)
                 std::cout << "Initialized from checkpoint step " << steps[s] << " at time " << times[s]
                           << ". Starting a new run at step 0, time 0." << std::endl;
-            return;
+            return true;
         }
         stabilization_state.swap(adaptive[s]);
         world_.broadcast(stabilization_state, 0);
-        if ((valid[s]-1) & 8)
-            stabilization_state.erase(0,stabilization_state.find('\n')+1);
         // Новые снимки хранят начальную норму в проверяемом контрольной суммой разделе.
         if (stabilization_state.compare(0, 6, "steady") == 0) {
             const auto end = stabilization_state.find('\n');
@@ -477,7 +502,7 @@ void Recovery::restore(std::vector<double>& state, std::vector<double>& initial,
             world_.broadcast(&number, 1, 0);
             fields_ = prefix + std::to_string(number);
         }
-        return;
+        return true;
     }
     throw std::runtime_error("recovery: no valid checkpoint in " +
                              (requested >= 0 ? files[requested] : run_.directories.output));
@@ -542,6 +567,9 @@ void Recovery::save(Id accepted, double t, const std::vector<double>& state,
             line << "steady " << std::setprecision(17) << steady_reference << '\n';
             metadata.insert(0, line.str());
         }
+#ifdef AERO_HAS_ROTATION
+        rotation::Revolutions::store(run_,metadata);
+#endif
         if (saved_averages) metadata.insert(0,average_table.str()+"\n");
         const auto bytes = header(count_, width_, run_.gamma, hash_, accepted, t, has_history, !metadata.empty(), scalar!=nullptr,has_samples,saved_averages);
         out.write(bytes.data(), header_size);

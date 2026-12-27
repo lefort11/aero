@@ -46,6 +46,12 @@ void refresh_sa_diffusion(const Space& exec, const Step& step) {
 // Выполняет операцию шага SA. При наличии кэша вкладов вершин заполняет его до обхода строк.
 template<class Space>
 void apply_step(const Space& exec, const Step& step, Operation op) {
+    if (op==Operation::JoinSector || op==Operation::JoinFrozenSector) {
+        for_indices(exec,"Aero: SA sector",step.transport.seam_count,KOKKOS_LAMBDA(Index i) {
+            step.transport.finish_sector(i,op==Operation::JoinFrozenSector,step.keep_gas);
+        });
+        return;
+    }
     if (op == Operation::FrozenRows) {
         // Между проходами поле уже обменено. Поток высокого порядка фиксирован,
         // а диффузия и диагональ соответствуют промежуточному полю этой итерации.

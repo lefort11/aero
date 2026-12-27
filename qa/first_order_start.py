@@ -71,8 +71,8 @@ def check(args, work, name, equation, time_scheme, parallel):
         mesh = archive
         solver = [args.mpiexec, "-n", "2", args.aero]
         if args.devices:
-            (case / "cuda.txt").write_text(f"devices={args.devices}\n")
-            options.append("main:backend=cuda")
+            (case / "gpu.txt").write_text(f"devices={args.devices}\n")
+            options.append("main:backend=gpu")
     (case / "output.txt").write_text("[all]\nfile=state.fields\nevery_steps=1\n"
                                      f"layout=global\nformat=binary\nvariables={variables}\n")
     # Порог специально не совпадает ни с шагом CFL, ни со сроком записи по времени.

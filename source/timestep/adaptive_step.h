@@ -1,10 +1,7 @@
 #pragma once
 #include "local_step_mode.h"
-#include "../parallel/modules.h"
-#include "../eulersolver/linear_euler.h"
-#ifdef AERO_HAS_TURBULENCE
+#include "../riemannsolver/linear_euler.h"
 #include "../turbulence/sa.h"
-#endif
 
 namespace aero {
 // Выбирает множитель следующего шага по реально принятому изменению в этом узле.
@@ -24,11 +21,9 @@ struct AdaptiveStepChange {
     // Размерность сравниваемых полей.
     unsigned dim;
     double gamma, fraction, ceiling; // Доля фактического шага и разрешённый множитель роста.
-#ifdef AERO_HAS_TURBULENCE
     const double *old_sa, *sa; // Рабочая вязкость до и после того же шага.
     // Узловые коэффициенты турбулентной вязкости для оценки изменения.
     const turbulence::View::Material* material;
-#endif
     // Возвращает предложение для следующей попытки. Старый dt мог быть ограничен сроком вывода.
     AERO_HOST_DEVICE double next(size_t row, size_t node, double previous_dt) const {
         // Старый газ хранится в компактных строках Ньютона, новый — в нумерации узлов сетки.
@@ -51,10 +46,8 @@ struct AdaptiveStepChange {
         }
         const double velocity_change = ::sqrt(euler_detail::dot(dim,du,du))/sound;
         double sa_change = 0.;
-#ifdef AERO_HAS_TURBULENCE
         // На стенке nu_tilde равно нулю. Масштаб там задаёт молекулярная вязкость.
         if (sa) sa_change = ::fabs(sa[node]-old_sa[node])/(material[node].nu+::fabs(old_sa[node]));
-#endif
         return previous_dt*fraction*growth(rho_change,pressure_change,velocity_change,sa_change);
     }
 };

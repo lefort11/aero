@@ -20,12 +20,16 @@ const char zstd_magic[] = "AEROFH04";
 const Word commit = 0x31444e454d524641ULL;
 constexpr Word source_mode_mask=7; // Вид источника и признак пульсаций занимают младшие три бита.
 constexpr Word float32_flag=8;     // Следующий бит задаёт ширину физических столбцов.
+constexpr Word rotation_flag=16;   // Перед размерностью записаны девять double закона движения.
+constexpr Word wall_flag=32;       // Одно избыточное давление на непроницаемой стенке.
+constexpr Word wall_force_flag=wall_flag|2; // Три составляющие силы стенки на газ, с учётом площади.
 // Один блок принадлежит одному полю. FW-H может прочитать свой диапазон панелей независимо от соседей.
 constexpr size_t block_rows = 32768;
 
 // Считает блоки одного столбца без округления потенциально большого размера вверх.
 Word blocks_per_column(Word entries) { return entries / block_rows + (entries % block_rows != 0); }
 
+// Распознаёт сигнатуру многокадрового файла и возвращает его формат через format.
 bool history_format(const char* tag, FieldFormat& format) {
     if (!std::memcmp(tag, magic, 8)) format = FieldFormat::Binary;
     else if (!std::memcmp(tag, packed_magic, 8)) format = FieldFormat::Lzma;
@@ -39,7 +43,9 @@ std::ios::openmode append_mode(bool compressed) {
     return std::ios::binary | (compressed ? std::ios::in | std::ios::ate : std::ios::app);
 }
 
+// Записывает служебное целое слово заголовка в двоичном формате.
 void put(std::ostream& out, Word value) { number_codec::write_word(out,value,false); }
+// Читает служебное слово, диагностируя обрыв потока.
 Word get(std::istream& in) {
     char bytes[8];
     if (!in.read(bytes,8)) throw FieldError("Truncated field history");
@@ -54,9 +60,18 @@ std::string header(const FieldSnapshot& s, const HistoryReference& reference, Fi
     put(out,number_codec::real_bits(reference.rho));
     put(out,number_codec::real_bits(reference.p));
     const auto precision=s.fields.front().precision;
-    put(out,2*static_cast<Word>(reference.kind)+reference.perturbations+(precision==FieldPrecision::Float32 ? float32_flag : 0));
+    const Word kind=reference.kind==fwh::HistoryKind::WallForce ? wall_force_flag :
+                    reference.kind==fwh::HistoryKind::Wall ? wall_flag : 2*static_cast<Word>(reference.kind);
+    const auto& motion=reference.motion;
+    put(out,kind+reference.perturbations+(precision==FieldPrecision::Float32 ? float32_flag : 0)
+            +(motion.attached() ? rotation_flag : 0));
     if (fwh::fixed_wind(reference.kind))
         for (double v:reference.wind) put(out,number_codec::real_bits(v));
+    if (motion.attached()) {
+        for (double v:motion.center) put(out,number_codec::real_bits(v));
+        for (double v:motion.axis) put(out,number_codec::real_bits(v));
+        for (double v:{motion.omega,motion.phase,motion.origin}) put(out,number_codec::real_bits(v));
+    }
     put(out,s.dimension);
     out.write(s.mesh_sha256.data(),64);
     for (auto count:s.counts) put(out,count);
@@ -85,12 +100,14 @@ void write_columns(std::ostream& out,const FieldSnapshot& s,FieldHistoryBuffer* 
 // Контекст закреплён за потоком, каждый блок получает самостоятельный кадр Zstd с контрольной суммой.
 class ZstdEncoder {
 public:
+    // Создаёт контекст Zstandard с контрольной суммой для каждого независимого блока.
     ZstdEncoder() : context_(ZSTD_createCCtx(), ZSTD_freeCCtx) {
         if (!context_) throw FieldError("Cannot create Zstd encoder");
         check(ZSTD_CCtx_setParameter(context_.get(), ZSTD_c_compressionLevel, 1));
         check(ZSTD_CCtx_setParameter(context_.get(), ZSTD_c_checksumFlag, 1));
     }
 
+    // Сжимает подготовленные байтовые плоскости кадра и возвращает содержимое блока.
     std::string encode(const std::string& planes) {
         std::string bytes(ZSTD_compressBound(planes.size()), '\0');
         const auto size = ZSTD_compress2(context_.get(), &bytes[0], bytes.size(), planes.data(), planes.size());
@@ -99,12 +116,15 @@ public:
         return bytes;
     }
 private:
+    // Контекст сжатия текущего потока с освобождением средствами Zstandard.
     std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> context_;
+    // Преобразует код ошибки Zstandard в исключение с текстом библиотеки.
     static void check(size_t status) {
         if (ZSTD_isError(status)) throw FieldError(ZSTD_getErrorName(status));
     }
 };
 
+// Сжимает набор плоскостей с указанными настройками блока.
 std::string compress_planes(const std::string& planes, FieldFormat format) {
     if (format == FieldFormat::Zstd) {
         static thread_local ZstdEncoder encoder;
@@ -194,6 +214,7 @@ std::string decode_zstd(const std::string& bytes, size_t expected) {
     return result;
 }
 
+// Распаковывает LZMA-блок и проверяет ожидаемый размер результата.
 std::string decode_lzma(std::string bytes, size_t expected) {
     std::istringstream input(std::move(bytes), std::ios::binary);
     char tag[8];
@@ -272,7 +293,15 @@ void FieldHistoryBuffer::write(std::ostream& out, const FieldSnapshot& s) {
     }
 }
 
+// Проверяет согласованность метаданных, сетки и списка полей истории.
 void HistoryReference::validate() const {
+    if (motion.attached()) {
+        if (perturbations || std::abs(coordinate_length(motion.axis)-1.)>1.e-12 ||
+            !std::isfinite(motion.omega) || !std::isfinite(motion.phase) || !std::isfinite(motion.origin))
+            throw FieldError("Invalid rotating field history");
+        for (double x:motion.center) if (!std::isfinite(x)) throw FieldError("Invalid rotation center");
+    }
+    if (fwh::wall_history(kind) && perturbations) throw FieldError("FW-H wall requires Euler");
     if ((kind==fwh::HistoryKind::Flux && perturbations) || (kind==fwh::HistoryKind::FixedAll && !perturbations))
         throw FieldError("Incompatible FW-H source mode and equation set");
     if (fwh::fixed_wind(kind)) for (double v:wind)
@@ -281,6 +310,7 @@ void HistoryReference::validate() const {
         throw FieldError("Surface history requires positive finite rho_inf and p_inf");
 }
 
+// Добавляет кадр к истории, при первой записи создавая её заголовок.
 void FieldHistoryWriter::append(const std::string& path,const FieldSnapshot& s,const HistoryReference& reference,
                                 FieldHistoryBuffer* buffer, FieldFormat format) {
     if (buffer) { s.validate_layout(); buffer->check_shape(s); }
@@ -315,6 +345,7 @@ void FieldHistoryWriter::append(const std::string& path,const FieldSnapshot& s,c
     last_time_=s.time;
 }
 
+// Проверяет соответствие параметров файла запрошенному описанию истории.
 bool FieldHistoryReader::matches(const std::string& path) {
     std::ifstream in(path,std::ios::binary);
     char tag[8];
@@ -322,6 +353,7 @@ bool FieldHistoryReader::matches(const std::string& path) {
     return in.read(tag,8) && history_format(tag,format);
 }
 
+// Готовит историю к продолжению с контрольной точки и сообщает, удалось ли её использовать.
 bool FieldHistoryWriter::resume(const std::string& path,const FieldSnapshot& next,const HistoryReference& reference,
                                 Word step,double time,FieldFormat format) {
     if (!FieldHistoryReader::matches(path)) return false;
@@ -342,9 +374,11 @@ bool FieldHistoryWriter::resume(const std::string& path,const FieldSnapshot& nex
     return true;
 }
 
+// Открывает файл с заданными лимитами и строит индекс без уведомлений о ходе чтения.
 FieldHistoryReader::FieldHistoryReader(const std::string& path,const FieldReadLimits& limits)
     : FieldHistoryReader(path,limits,IndexProgress{}) {}
 
+// Проверяет заголовок и строит индекс кадров, передавая ход чтения обработчику progress.
 FieldHistoryReader::FieldHistoryReader(const std::string& path,const FieldReadLimits& limits,const IndexProgress& progress)
     : in_(path,std::ios::binary) {
     char tag[8],hash[64];
@@ -352,12 +386,25 @@ FieldHistoryReader::FieldHistoryReader(const std::string& path,const FieldReadLi
     reference_.rho=number_codec::real_from_bits(get(in_));
     reference_.p=number_codec::real_from_bits(get(in_));
     const auto mode=get(in_);
-    if (mode>(source_mode_mask|float32_flag)) throw FieldError("Invalid field history state mode: "+path);
+    const Word source=mode&(wall_flag|source_mode_mask);
+    if (mode>(source_mode_mask|float32_flag|rotation_flag|wall_flag) ||
+        ((mode&wall_flag) && source!=wall_flag && source!=wall_force_flag))
+        throw FieldError("Invalid field history state mode: "+path);
     const auto precision=(mode&float32_flag) ? FieldPrecision::Float32 : FieldPrecision::Float64;
-    reference_.kind=static_cast<fwh::HistoryKind>((mode&source_mode_mask)/2);
+    reference_.kind=source==wall_force_flag ? fwh::HistoryKind::WallForce :
+                    source==wall_flag ? fwh::HistoryKind::Wall : static_cast<fwh::HistoryKind>(source/2);
     reference_.perturbations=(mode%2)!=0;
     if (fwh::fixed_wind(reference_.kind))
         for (double& v:reference_.wind) v=number_codec::real_from_bits(get(in_));
+    if (mode&rotation_flag) {
+        auto& motion=reference_.motion;
+        for (double& v:motion.center) v=number_codec::real_from_bits(get(in_));
+        for (double& v:motion.axis) v=number_codec::real_from_bits(get(in_));
+        motion.omega=number_codec::real_from_bits(get(in_));
+        motion.phase=number_codec::real_from_bits(get(in_));
+        motion.origin=number_codec::real_from_bits(get(in_));
+        if (!motion.attached()) throw FieldError("Invalid rotation axis: "+path);
+    }
     reference_.validate();
     const auto dim=get(in_);
     if (dim<1 || dim>3 || !in_.read(hash,64)) throw FieldError("Invalid history mesh metadata");
@@ -438,11 +485,13 @@ void FieldHistoryReader::index_compressed(Word file_end,const IndexProgress& pro
     frames_ = frame_starts_.size() - 1;
 }
 
+// Определяет байтовую позицию кадра по его индексу.
 Word FieldHistoryReader::frame_offset(Word index) const {
     if (index>=frames_) throw FieldError("Field history frame outside complete range");
     return compressed() ? frame_starts_[index] : offset_+index*stride_;
 }
 
+// Читает номер шага и физическое время без загрузки значений кадра.
 std::pair<Word,double> FieldHistoryReader::stamp(Word index) {
     const auto start=frame_offset(index);
     in_.clear();
@@ -456,6 +505,7 @@ std::pair<Word,double> FieldHistoryReader::stamp(Word index) {
     return {step,time};
 }
 
+// Записывает запрошенный диапазон строк кадра в буфер вызывающей стороны.
 void FieldHistoryReader::read_range(Word frame,size_t column,Word begin,size_t count,double* output) {
     const auto& field=metadata_.fields.at(column);
     const auto entries=metadata_.entity_count(field.location);
@@ -493,6 +543,7 @@ void FieldHistoryReader::read_range(Word frame,size_t column,Word begin,size_t c
     },output,count,field.precision);
 }
 
+// Загружает один снимок по индексу кадра с проверкой размеров.
 FieldSnapshot FieldHistoryReader::read(Word index) {
     auto s=metadata_;
     const auto mark=stamp(index);

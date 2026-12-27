@@ -1,0 +1,30 @@
+# Изолируем пробные файлы от журналов реальной сборки и проверяем логику без CUDA.
+cmake_minimum_required(VERSION 3.20)
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/NvccHost.cmake")
+set(PROJECT_BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/build/test-nvcc-faces")
+
+# Имитирует код завершения компилятора host с флагами ARGN.
+# Возвращает ошибку через result только при передаче неподдерживаемого параметра.
+function(aero_probe_nvcc host)
+    if(reject_split AND "--split-compile=0" IN_LIST ARGN)
+        set(result 1 PARENT_SCOPE)
+    else()
+        set(result 0 PARENT_SCOPE)
+    endif()
+endfunction()
+
+set(AERO_NVCC_FACES_FLAGS --split-compile=0 -DKEEP)
+aero_nvcc_faces_flags(actual)
+if(NOT actual STREQUAL AERO_NVCC_FACES_FLAGS)
+    message(FATAL_ERROR "Supported flags changed: ${actual}")
+endif()
+set(reject_split ON)
+aero_nvcc_faces_flags(actual)
+if(NOT actual STREQUAL "-DKEEP")
+    message(FATAL_ERROR "Expected only -DKEEP after fallback, got: ${actual}")
+endif()
+set(AERO_NVCC_FACES_FLAGS --split-compile=0)
+aero_nvcc_faces_flags(actual)
+if(NOT "${actual}" STREQUAL "")
+    message(FATAL_ERROR "Unexpected flags after fallback: ${actual}")
+endif()

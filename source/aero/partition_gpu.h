@@ -10,17 +10,13 @@
 #include "../parallel/pinned_buffer.h"
 #include "../parallel/processes.h"
 #include <limits>
-#ifdef AERO_HAS_SPONGE
-#include "../sponge/step.h"
-#endif
+#include "../sponge/storage.h"
 
-#ifdef AERO_HAS_VISCOSITY
 #include "../viscosity/aes.h"
-#endif
 
 namespace aero {
+class PartitionTransfers;
 namespace sem { class Inlets; }
-#ifdef AERO_HAS_VISCOSITY
 // Потоки, свойства газа и вязкие строки живут одновременно при сборке невязки.
 // На время решения СЛАУ все три массива свободны. Непрерывное размещение
 // позволяет отдать BiCGSTAB также остатки между целыми векторами.
@@ -43,7 +39,6 @@ struct FluxWorkspace {
                 reinterpret_cast<viscosity::Row*>(base+gas_end)};
     }
 };
-#endif
 // Назначает процессу физическую карту с учётом рангов на одном узле.
 void select_partition_gpu(const Processes& world, const std::vector<int>& devices);
 // Измеряет доступную память GPU и применяет ограничения пользователя.
@@ -92,22 +87,25 @@ class PartitionGpu {
         }
     // Владеет выделениями текущего GPU-раздела.
     } storage_;
-    gpu::DeviceArrays late_arrays_; // История при включении auto через control.txt.
+    gpu::DeviceArrays late_arrays_; // Буферы датчиков, поверхностей и позднего включения auto.
+    std::size_t late_bytes_ = 0; // Объём дополнительных массивов раздела в байтах.
+    // Узлы раздела в порядке выборочного чтения, начиная с датчиков.
     std::vector<MeshIndex> surface_slots_;
+    // Копия индексов на GPU. Нулевой адрес означает чтение всего поля.
     const MeshIndex* surface_indices_ = nullptr;
+    // Буфер сборки значений на GPU, следующий за индексами в одном выделении.
     double* surface_buffer_ = nullptr;
+    // Промежуточный буфер значений на CPU перед раскладкой по узлам.
     std::vector<double> surface_host_;
     CompactSlopes compact_slopes_; // Живёт на CPU между подсчётом памяти и однократной загрузкой.
     MeshIndex reconstruction_bytes_=0, cache_bytes_=0; // Части той же раскладки для отчёта о памяти.
     std::vector<MeshIndex> boundary_nodes_; // По площадке находим исходное значение для граничного условия.
     // Переносит на GPU начальные значения для граничных условий.
     void upload_boundary_initial(const std::vector<double>& initial);
-#ifdef AERO_HAS_VISCOSITY
     // Исходная геометрия вязкого оператора.
     const viscosity::Aes* aes_ = nullptr;
     // Представление вязкого оператора с адресами GPU.
     viscosity::Operator viscous_grid_{};
-#endif
     // Адреса сетки и полей, передаваемые ядрам.
     partition_detail::Grid grid_{};
     double* accepted_state_ = nullptr; // Резервная копия слоя остаётся на карте.
@@ -121,34 +119,29 @@ class PartitionGpu {
     void reset_failed_count(); // Счётчик доступен на CPU после синхронизации стадии.
     // Проверяет ошибку ядра и сообщает фазу и отказавший узел.
     void check_kernel(const char* phase, bool checking_flux = false);
-    // Замеряем рабочее ядро потока на одинаковых гранях с узловыми состояниями на всех GPU.
-    // Геометрия и данные уже на устройстве, поэтому время обменов в замер не входит.
-    static double measure_flux_rate(ResidualOptions options, std::size_t faces, MeshIndex budget);
-
 public:
     // При планировании отделяем узловой газ от необязательной таблицы нормалей всех рёбер.
     void cache_compact_gas(bool enable) { compact_gas_cache_=enable; }
     // Инициализирует объект стандартными значениями его полей.
     PartitionGpu() = default;
+    // Перед освобождением буферов выводит итог дополнительных выделений при включённой трассировке.
+    ~PartitionGpu();
     // Начальное поле неявного шага может использовать готовую копию для отката.
     double* step_start_buffer() const { return accepted_state_; }
     // Возвращает готовый кэш явной стадии, чтобы при релаксации обновить только затронутые строки.
     EulerState* current_gas() const { return gas_current_ ? grid_.geometry.packed.gas : nullptr; }
-#ifdef AERO_HAS_VISCOSITY
-#ifdef AERO_HAS_TURBULENCE
     // Проверяет наличие материальных коэффициентов стадии.
     bool has_stage_material() const { return grid_.filtered_gas!=nullptr; }
     // Помечает материальные коэффициенты стадии как актуальные.
     bool stage_material_current() const { return gas_current_ && has_stage_material(); }
-#endif
     // Возвращает представление вязкого оператора для ядер GPU.
     viscosity::Operator viscosity_view() const { return viscous_grid_; }
     // Подключает вязкий оператор к геометрии GPU.
     void set_viscosity(const viscosity::Aes* aes) { aes_ = aes; }
-#endif
-    // Измеряет скорость вычисления потоков для балансировки работы GPU.
-    static std::vector<double> measure_weights(const Processes& world, ResidualOptions options,
-                                               MeshIndex budget);
+    // Замеряем рабочее ядро потока на одинаковых гранях с узловыми состояниями на всех GPU.
+    // Геометрия и данные уже на устройстве, поэтому время обменов в замер не входит.
+    static double measure_flux_rate(ResidualOptions options, std::size_t faces, MeshIndex budget);
+
     // Размечает массивы геометрии, полей и рабочих данных в едином буфере GPU.
     void layout(residual_detail::Geometry geometry,
                 const std::vector<MeshIndex>& computed, const std::vector<MeshIndex>& owned,
@@ -160,6 +153,17 @@ public:
     void upload_state(const std::vector<double>& state, const std::vector<double>& initial);
     // Поля в памяти карты. Потоки вычисляются обычным оператором на этих же адресах.
     const partition_detail::Grid& active_grid() const { return grid_; }
+#ifdef AERO_HAS_PETROVGALERKIN
+    // Убирает только сильные связи уравнений газа на карте. Физические
+    // метки площадок, условия SA и маска AES в viscous_grid_ сохраняются.
+    void weak_pg_wall() {grid_.geometry.options.wall=nullptr;}
+#endif
+#ifdef AERO_HAS_ROTATION
+    // Устанавливает кинематику пакета до запуска обновления стадий на устройстве.
+    void set_spin(rotation::Spin spin) { grid_.spin=spin; }
+    // Связывает поле скоростей стенки с общей геометрией устройства после загрузки.
+    void set_wall_velocity(const double* w) {grid_.geometry.options.motion.velocity=w;}
+#endif
     // Ожидает завершения операций GPU перед чтением результатов на CPU.
     static void synchronize();
     // Запрещает копирование, чтобы ресурсы объекта сохраняли единственного владельца.
@@ -176,54 +180,51 @@ public:
     void set_alpha(double alpha);
     // Обновляет геометрию площадок в памяти GPU.
     void update_surfaces(const std::vector<residual_detail::Surface>& surfaces);
+    // Возвращает представление граней и рабочих массивов для вычисления потоков.
     residual_detail::FaceBatch face_batch() const;
+    // Вычисляет потоки для переданного пакета граней на GPU.
     void fluxes(const residual_detail::FaceBatch& batch);
-#ifdef AERO_HAS_VISCOSITY
+    // Выполняет выбранную фазу вычисления вязких потоков на устройстве.
     void viscous_fluxes(viscosity::Evaluation phase,bool collect_cfl=true);
-#endif
+    // Проверяет статус ядра потоков и сообщает о сбое вызывающему коду.
     void check_fluxes() { check_kernel("flux", true); }
-    // Выполняет явную стадию собственных узлов и проверяет допустимость результата.
-    void update(explicit_detail::Stage stage, double dt, bool save_original, bool backup_ready);
+    // Выполняет стадию stage с шагом dt. При save_original сохраняет начало шага,
+    // если его ещё нет в backup_ready. На последней стадии last проверяет всю очередь.
+    void update(explicit_detail::Stage stage, double dt, bool save_original, bool backup_ready, bool last);
     // Собирает только собственные узлы раздела для отчёта или многостадийного шага.
     void download_owned(std::vector<double>& compact) const;
     // Копирует текущее поле с GPU в CPU-вектор.
     void download(std::vector<double>& state) const;
+    // Размещает на карте единый список доноров датчиков и срезов.
     void prepare_surface_readback(std::vector<MeshIndex> slots);
-    void download_surface(std::vector<double>& state);
-    // Выделяет участок скалярных узловых величин в общей памяти GPU.
-    double* allocate_rate_history(MeshIndex count) {
-        gpu::checked(gpu::current(&late_arrays_.device));
-        return late_arrays_.allocate<double>(count);
+    // Переносит первые limit доноров в исходные позиции поля state.
+    void download_surface(std::vector<double>& state, std::size_t limit);
+    // Учитывает только успешные выделения вне первоначальной раскладки, включая выбранные датчики.
+    void record_late_allocation(std::size_t bytes) { late_bytes_ += bytes; }
+    // Выделяет count значений истории невязки при переходе к адаптивному локальному шагу.
+    double* allocate_rate_history(MeshIndex count);
+    // Загружает статическую таблицу шва или учитывает её размер при пробной раскладке.
+    template<class T> const T* layout_sector(const std::vector<T>& records) {
+        return storage_.upload(records);
     }
+    // Учитывает индексы и рабочий буфер плана MPI при пробе и загрузке подобласти.
+    void layout_transfers(PartitionTransfers& plan);
+    // Размещает count узловых скаляров и возвращает адрес массива на устройстве.
     double* layout_node_scalars(MeshIndex count, const double* initial = nullptr) {
         return storage_.allocate<double>(count, initial);
     }
-#ifdef AERO_HAS_SPONGE
     // Для явной стадии достаточно блоков. В остальных режимах передаём список узлов.
-    template<class T> const T* layout_sponge(const std::vector<T>& records) {
-        return storage_.upload(records);
+    void layout_sponge(sponge::Storage& layer,unsigned width) {
+        layer.layout(storage_,width);
     }
     // Выбор выполняется перед запуском. На промежуточных стадиях таблица пуста.
     void set_stage_sponge(const sponge::Stage& stage) { grid_.absorption=stage; }
-#endif
     // Выделяет участок временных моментов узлов в общей памяти GPU.
     diagnostic::Moments* layout_moments(MeshIndex count) { return storage_.allocate<diagnostic::Moments>(count); }
     // Выделяет полноразмерный входной вектор линейного решателя на GPU.
     void layout_linear_input(MeshIndex count) { krylov_input_ = storage_.allocate<double>(count); }
-    // Раскладывает компактный вектор собственных узлов в полную нумерацию подобласти.
-    double* expand_owned(const double* compact) const;
-
-    // Индексы и рабочие буферы обмена с соседним процессом.
-    struct Peer {
-        // Индексы упаковки отправляемых и размещения полученных записей.
-        MeshIndex *out = nullptr, *in = nullptr;
-        // Промежуточное поле обмена с этим соседом.
-        double* buffer = nullptr;
-    };
-    // Загружает индексы отправки и приёма и готовит буферы одного соседа.
-    Peer prepare(const std::vector<MeshIndex>& out, const std::vector<MeshIndex>& in, unsigned stride);
-    // Упаковывает или распаковывает записи поля для обмена с соседом.
-    void exchange(const Peer& peer, DoubleExchange::Buffer records, double* mapped, partition_detail::RecordField field, bool pack);
+    // Возвращает выделенную под расширенный вектор Крылова память карты.
+    double* linear_input() const { return krylov_input_; }
 };
 }
 #endif

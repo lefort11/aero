@@ -40,6 +40,10 @@ void check_matrix_budget() {
         if (csgs || mixed_linear) expected+=4*4; // Адрес каждого блока.
         if (csgs) expected+=2*4+2*16+2*4+6*8;  // Порядок, два прохода, соседи и прямое решение.
         require(gpu_matrix_bytes(*plan)==expected,"wrong exact GPU matrix budget");
+        // BJ хранит полный адресный диапазон CSR. CSGS использует позиции
+        // только двух внедиагональных элементов общей раскраски.
+        require(gpu_matrix_bytes(*plan,true)==expected+(csgs?2u:4u)*sizeof(LinearCoefficient),
+                "wrong shared GPU scalar matrix budget");
     }
 }
 

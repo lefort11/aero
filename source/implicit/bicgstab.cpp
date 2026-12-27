@@ -51,12 +51,15 @@ struct BdfLinearSystem::Storage : KrylovOperations<BdfLinearSystem::Storage> {
     // Правое предобусловливание: сначала решаем локальные системы M*z=v,
     // затем умножаем z на полную матрицу. Сама поправка x остаётся физической.
     void apply_preconditioned(const double* v, double* image, bool use_sweep_image) {
+        // Совмещённое произведение использует поправку до согласования шва.
+        if (partition().sector) use_sweep_image=false;
         if (csgs) {
             matrix.apply_csgs(jacobi, v, work.z, use_sweep_image ? image : nullptr);
             if (use_sweep_image) return;
         } else {
             matrix.partition().local([&] { jacobi.apply(v, work.z); });
         }
+        partition().project(work.z);
         matrix.apply(work.z, image);
     }
 };
@@ -81,18 +84,29 @@ KrylovScratch BdfLinearSystem::prediction_storage() const {
 // Освобождает принадлежащие объекту ресурсы при завершении его времени жизни.
 BdfLinearSystem::~BdfLinearSystem() = default;
 
+// Меняются столбцы, но длина векторов Крылова и число диагональных блоков
+// остаются прежними. До следующей сборки старое разложение использовать нельзя.
+void BdfLinearSystem::rebind_graph(const residual_detail::Geometry& host, const residual_detail::Geometry& active,
+                                   const Partition& partition) {
+    auto& s=*storage_;
+    s.ready=false;
+    s.matrix.rebind_graph(host,active,partition);
+}
+
 // Собирает матрицу текущего шага и подготавливает выбранный предобусловливатель.
 void BdfLinearSystem::assemble(const double* state, const double* initial, const double* volumes, double dt,
-                               const MatrixSettings& settings, bool cache_diagonal, const PhaseTiming& timing) {
+                               const MatrixSettings& settings, bool cache_diagonal, const PhaseTiming& timing,
+                               TimeOrigin time_start) {
     auto& s = *storage_;
     s.ready = false;
     s.matrix.partition().local([&] {
+        s.matrix.ensure_blocks();
         if (cache_diagonal) s.matrix.reserve_diagonal();
         if ((!volumes && s.count) || !(dt > 0.) || !std::isfinite(dt))
             throw std::invalid_argument("BDF: volumes and a finite positive time step are required");
     });
     timing.measure(PhaseTiming::Matrix,[&] {
-        s.matrix.assemble_matrix(state,initial,volumes,dt,settings.simplified_jacobian,settings.roe,timing);
+        s.matrix.assemble_matrix(state,initial,volumes,dt,settings.simplified_jacobian,settings.roe,timing,time_start);
     });
     s.csgs = settings.csgs;
     timing.measure(PhaseTiming::PreconditionerSetup,[&] {
@@ -125,6 +139,7 @@ void BdfLinearSystem::predict(const double* rhs,double* correction) const {
     const auto& s=*storage_;
     if (s.csgs) s.matrix.apply_csgs(s.jacobi,rhs,correction,nullptr);
     else s.matrix.partition().local([&]{s.jacobi.apply(rhs,correction);});
+    s.partition().project(correction);
 }
 
 // Векторы Крылова свободны до следующего линейного решения. После подстановки

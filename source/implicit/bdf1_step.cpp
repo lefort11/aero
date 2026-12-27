@@ -6,9 +6,7 @@
 #include "newton_predictor.h"
 #include "time_prediction.h"
 #include "workspace.h"
-#ifdef AERO_HAS_MULTIGRID
 #include "../multigrid/coarse_step.h"
-#endif
 #include "../timestep/bdf_weights.h"
 #include "row_execution.h"
 #include "prediction_execution.h"
@@ -47,20 +45,16 @@ struct BdfStep::Storage {
     double* rhs;         // Полная невязка с обратным знаком для решения системы.
     bool saved_balance = false; // В rhs лежит подписанный пространственный баланс принятого слоя steady.
     double* correction;  // Последняя поправка BiCGSTAB к состоянию узлов.
-#ifdef AERO_HAS_MULTIGRID
     residual_detail::Geometry host_grid; // Адреса связности на CPU для однократного построения агрегатов.
     // Владелец грубой коррекции в режиме steady.
     std::unique_ptr<multigrid::CoarseStep> coarse;
     bool matrix_on_step = false; // Предиктор мог закончить шаг без единой сборки матрицы.
-#endif
 
     // Создаёт матрицу и размечает рабочие поля Ньютона для собственной части подобласти.
     Storage(const residual_detail::Geometry& topology, const residual_detail::Geometry& active, int id, const Partition& part)
         : linear(topology, active, id, part), predictions(linear.prediction_storage()), grid(active), partition(part),
           rows(part.extend_vector ? part.rows : grid.nodes), device(id) {
-#ifdef AERO_HAS_MULTIGRID
         host_grid = topology;
-#endif
         if (rows > host.max_size() / (NewtonFieldCount * grid.components()))
             throw std::length_error("BDF: field too large");
         const auto size = rows * grid.components();
@@ -69,6 +63,28 @@ struct BdfStep::Storage {
         start = part.step_start ? part.step_start : fields;
         rhs = part.step_start ? fields : fields+size;
         correction = rhs + size;
+    }
+
+    // Готовит историю BDF и проверяет входные поля, шаг и ограничения на каждом ранге до первой итерации.
+    void prepare_step(const double* state, const double* volumes, const EulerFluxResult* flux,
+                      double dt, const NewtonSettings& settings) {
+        matrix_on_step = false;
+        partition.local([&] {
+            if (settings.second_order) ensure_history();
+            if ((rows && (!state || !volumes || (!flux && grid.faces))) || !(dt > 0.) || !std::isfinite(dt))
+                throw std::invalid_argument("BDF: fields and a finite positive time step are required");
+            if (!(settings.linear_relative > 0. && settings.linear_relative < 1. &&
+                  settings.newton_relative > 0. && settings.newton_relative < 1.) || !settings.max_iterations)
+                throw std::invalid_argument("BDF: invalid solver tolerance or Newton iteration limit");
+        });
+    }
+
+    // Сохраняет историю принятого шага и обновляет счётчик повторного использования матрицы.
+    void accept_step(const NewtonSettings& settings, bool use_history, double dt) {
+        if (use_history) partition.local([&] { remember(dt); });
+        if (settings.second_order) std::swap(previous, start);
+        previous_dt = settings.second_order ? dt : 0.;
+        if (cached && !grid.options.background.active()) ++accepted_since_build;
     }
 
     // Новая последовательность сборок начинается после изменения настроек или
@@ -85,9 +101,7 @@ struct BdfStep::Storage {
     unsigned prepare_matrix(const double* state, const double* initial, const double* volumes,
                             double effective_dt, const NewtonSettings& settings, unsigned iteration,
                             const PhaseTiming& timing) {
-#ifdef AERO_HAS_MULTIGRID
         matrix_on_step = true;
-#endif
         if (!cached) {
             // Для линейных уравнений пространственные производные постоянны.
             // В упрощённом Ньютоне сохраняем их вместе с готовым предобусловливателем.
@@ -95,7 +109,7 @@ struct BdfStep::Storage {
             // При интервале 1 время и локальные шаги внутри Ньютона неизменны,
             // а следующий принятый шаг соберёт новую матрицу. Копия A_kk не нужна.
             cached_diagonal=grid.options.background.active() || settings.jacobian_update_every>1;
-            linear.assemble(state, initial, volumes, effective_dt, settings, cached_diagonal, timing);
+            linear.assemble(state, initial, volumes, effective_dt, settings, cached_diagonal, timing,{start,nullptr});
             cached = reuse;
             cached_settings = settings;
             accepted_since_build = 0;
@@ -124,18 +138,29 @@ struct BdfStep::Storage {
     // Вычисляет глобальную норму полной невязки неявного шага.
     double residual_norm(const NewtonUpdate& operation) const {
         // Для CPU тип исполнителя фиксирован, поэтому вызов исходного ядра встраивается.
-        return measure_rows(partition, device, rows, operation,
+        const double norm=measure_rows(partition, device, rows, operation,
                             [](const host_parallel::Execution& exec, MeshIndex length, const NewtonUpdate& row) {
                                 return form_residual_and_norm(exec, length, row);
                             });
+        // Различие двух сумм в последних разрядах не должно попадать в
+        // ортогональное дополнение пространства, на котором решается СЛАУ.
+        if (operation.rhs && operation.operation!=NewtonUpdate::MassNorm)
+            partition.project(operation.rhs);
+        return norm;
     }
 
     // Одним обходом вычисляем норму и, по запросу, сохраняем узловые нормы
     // для LTS либо подписанную интегральную невязку для грубой системы.
     double measure_spatial_balance(const double* volumes, const EulerFluxResult* flux,
-                                   double* rates, double* negative_balance) const {
-        const double norm = residual_norm({grid,flux,volumes,nullptr,nullptr,negative_balance,rates,nullptr,
-                                           0.,0.,0.,NewtonUpdate::SpatialRate,partition.owned,1.,{}});
+                                   double* rates, double* negative_balance, double* state) const {
+        if (!state && partition.absorption.rows.count)
+            throw std::invalid_argument("Steady sponge requires the current gas field");
+        const double norm = residual_norm({grid,flux,volumes,state,nullptr,negative_balance,rates,nullptr,
+                                           0.,0.,0.,NewtonUpdate::SpatialRate,partition.owned,1.,{},
+#ifdef AERO_HAS_ROTATION
+                                           partition.motion.frame,0.,
+#endif
+                                           partition.absorption});
         if (!std::isfinite(norm)) throw std::domain_error("Steady: nonfinite spatial residual");
         return norm;
     }
@@ -213,6 +238,30 @@ BdfStep::BdfStep(const residual_detail::Geometry& host, const residual_detail::G
 // Освобождает принадлежащие объекту ресурсы при завершении его времени жизни.
 BdfStep::~BdfStep() = default;
 
+// Перестройка разрешена только между шагами BDF с собственными рабочими
+// полями. При переразбиении или смене режима нужен новый интегратор.
+void BdfStep::rebind_graph(const residual_detail::Geometry& host, const residual_detail::Geometry& active,
+                           const Partition& part) {
+    auto& s=*storage_;
+    const auto& old=s.partition;
+    if (!old.dynamic_columns || !part.dynamic_columns || old.steady_steps || part.steady_steps ||
+        old.step_start || part.step_start || old.krylov_scratch.count || part.krylov_scratch.count ||
+        old.host_owned!=part.host_owned || old.owned!=part.owned ||
+        bool(old.extend_vector)!=bool(part.extend_vector) ||
+        (part.extend_vector ? part.rows : host.nodes)!=s.rows ||
+        host.dim!=s.grid.dim || active.dim!=host.dim || active.nodes!=host.nodes)
+        throw std::invalid_argument("BDF: graph change requires the same owned rows and workspace");
+    s.linear.rebind_graph(host,active,part);
+    s.grid=active;
+    s.partition=part;
+    s.host_grid=host;
+    // История экстраполяции, в отличие от предыдущего физического слоя,
+    // сбрасывалась при смене графа и до переиспользования рабочих массивов.
+    clear_prediction_history();
+    s.cached=s.cached_diagonal=false;
+    s.accepted_since_build=0;
+}
+
 // Возвращает сохранённое поле начала текущего шага.
 const double* BdfStep::start_field() const { return storage_->start; }
 // Возвращает компактные строки для промежуточного результата отчёта на GPU.
@@ -285,16 +334,15 @@ void BdfStep::invalidate_spatial_balance() { storage_->saved_balance = false; }
 const double* BdfStep::spatial_rates() const { return storage_->correction; }
 
 // Максимум |R_i|/V_i по собственным узлам всех процессов и всем уравнениям.
-double BdfStep::spatial_rate_norm(const double* volumes, const EulerFluxResult* flux, bool save_rows, bool save_balance) {
+double BdfStep::spatial_rate_norm(const double* volumes, const EulerFluxResult* flux, bool save_rows, bool save_balance, double* state) {
     auto& s = *storage_;
     s.saved_balance = false;
     const double norm = s.measure_spatial_balance(volumes,flux,save_rows ? s.correction : nullptr,
-                                                  save_balance ? s.rhs : nullptr);
+                                                  save_balance ? s.rhs : nullptr,state);
     s.saved_balance = save_balance;
     return norm;
 }
 
-#ifdef AERO_HAS_MULTIGRID
 // Пробуем уменьшить невязку стационарного уравнения после обычного шага.
 SteadyCorrection BdfStep::correct_steady(double* state,const double* initial,const double* volumes,
                                         const EulerFluxResult* flux,double dt,const NewtonSettings& settings,
@@ -304,7 +352,7 @@ SteadyCorrection BdfStep::correct_steady(double* state,const double* initial,con
     // До сборки якобиана потоки соответствуют принятому полю. Сохраняем полную
     // газовую правую часть и получаем критерий принятия за тот же проход.
     invalidate_spatial_balance();
-    const double accepted_norm = std::max(s.measure_spatial_balance(volumes,flux,nullptr,s.rhs),other_rate);
+    const double accepted_norm = std::max(s.measure_spatial_balance(volumes,flux,nullptr,s.rhs,state),other_rate);
     if (accepted_norm == 0.) return {0.,0.,false};
     s.partition.local([&] {
         if (!s.coarse) s.coarse.reset(new multigrid::CoarseStep(s.host_grid,s.grid,s.rows,s.device,s.partition));
@@ -321,7 +369,19 @@ SteadyCorrection BdfStep::correct_steady(double* state,const double* initial,con
     if (pending_refresh && fraction == 0.) refresh();
     return {accepted_norm,fraction,s.coarse->used_history()};
 }
-#endif
+
+// Собирает диагностику неудачной линейной итерации. Исключение запускает штатный откат полей.
+[[noreturn]] static void report_linear_failure(const LinearResult& result, unsigned iteration, double norm,
+                                              const std::vector<unsigned>& correction_iterations,
+                                              const LinearTolerance& tolerance) {
+    std::ostringstream message;
+    message << "BiCGSTAB " << (result.status == LinearStatus::Breakdown ? "breakdown" : "iteration limit")
+            << " at Newton iteration " << iteration + 1 << ", linear relative residual = "
+            << result.residual_norm / norm;
+    message << ", BiCGSTAB iterations: ";
+    write_linear_iterations(message, correction_iterations, tolerance.max_iterations);
+    throw LinearSolveFailure(message.str());
+}
 
 // На входе потоки уже вычислены при выборе dt. После каждой поправки refresh_fluxes
 // пересчитывает их тем же пространственным оператором. При ошибке восстанавливаем U_n.
@@ -332,17 +392,7 @@ NewtonResult BdfStep::advance(double* state, const double* initial, const double
                               bool allow_extrapolation, double auto_pseudo_dt, const std::function<void(CoupledStart)>& coupled_start,
                               const std::function<TransportResult()>& advance_transport) {
     auto& s = *storage_;
-#ifdef AERO_HAS_MULTIGRID
-    s.matrix_on_step = false;
-#endif
-    s.partition.local([&] {
-        if (settings.second_order) s.ensure_history();
-        if ((s.rows && (!state || !volumes || (!flux && s.grid.faces))) || !(dt > 0.) || !std::isfinite(dt))
-            throw std::invalid_argument("BDF: fields and a finite positive time step are required");
-        if (!(settings.linear_relative > 0. && settings.linear_relative < 1. &&
-              settings.newton_relative > 0. && settings.newton_relative < 1.) || !settings.max_iterations)
-            throw std::invalid_argument("BDF: invalid solver tolerance or Newton iteration limit");
-    });
+    s.prepare_step(state, volumes, flux, dt, settings);
     // Интерполяция по трём последним моментам времени. При равных шагах a=3/2, b=1/2.
     const auto weights = BdfWeights::for_step(settings.second_order, dt, s.previous_dt);
     if (!std::isfinite(weights.history)) throw std::domain_error("BDF: invalid time step ratio");
@@ -350,7 +400,11 @@ NewtonResult BdfStep::advance(double* state, const double* initial, const double
     // Формирует параметры выбранного обновления полей неявного шага.
     const auto operation = [&](NewtonUpdate::Operation op, double relaxation) {
         return NewtonUpdate{s.grid, flux, volumes, state, s.start, s.rhs, s.correction, s.previous, dt,
-                            weights.leading, weights.history, op, s.partition.owned, relaxation, node_steps};
+                            weights.leading, weights.history, op, s.partition.owned, relaxation, node_steps,
+#ifdef AERO_HAS_ROTATION
+                            s.partition.motion.frame,s.previous_dt,
+#endif
+                            s.partition.absorption};
     };
     // Формирует пробное поле по заданной доле нелинейной поправки.
     const auto update_trial = [&](NewtonUpdate::Operation op, double relaxation) {
@@ -362,7 +416,12 @@ NewtonResult BdfStep::advance(double* state, const double* initial, const double
     // Все последующие пробы могут использовать эту копию для отката.
     const bool reuse_balance = s.saved_balance && coupled_start && !settings.second_order;
     s.saved_balance = false;
-    double initial_norm = s.residual_norm(operation(reuse_balance ? NewtonUpdate::SavedInitialRhs : NewtonUpdate::InitialRhs, 1.));
+    bool moving=false;
+#ifdef AERO_HAS_ROTATION
+    const auto& frame=s.partition.motion.frame;
+    moving=!frame.frozen && (frame.rates || frame.spin.omega!=0.);
+#endif
+    double initial_norm=0.;
     LinearTolerance tolerance;
     tolerance.relative = settings.linear_relative;
     tolerance.max_iterations = settings.linear_max_iterations;
@@ -372,9 +431,18 @@ NewtonResult BdfStep::advance(double* state, const double* initial, const double
     };
     // Обновляет соседние копии поля перед вычислением полной невязки.
     const auto share_state = [&] {
+        s.partition.project(state,false,false);
         if (s.partition.share_state) s.partition.share_state(state);
     };
     try {
+        // Граничный режим определяется в осях нового слоя. Иначе при смене
+        // знака относительной скорости уже начальная проба может быть недопустима.
+        if (moving) {
+            update(NewtonUpdate::StartInFrame);
+            share_state();
+            refresh_fluxes();
+            initial_norm=residual_norm();
+        } else initial_norm=s.residual_norm(operation(reuse_balance ? NewtonUpdate::SavedInitialRhs : NewtonUpdate::InitialRhs,1.));
         // Критерий сходимости всегда отсчитывается от принятого U_n, в том
         // числе если предиктор сразу дал хорошее начальное приближение.
         s.begin_matrix_step(settings);
@@ -416,11 +484,8 @@ NewtonResult BdfStep::advance(double* state, const double* initial, const double
             // Для общего шага все узлы делят одну шкалу времени. Связанный перенос SA
             // и индивидуальные псевдошаги используют свой штатный предиктор.
             const bool local_time = s.partition.steady_steps && s.partition.steady_steps->local;
-            bool local_rans = false;
-#ifdef AERO_HAS_TURBULENCE
-            local_rans = auto_pseudo_dt > 0. && local_time && coupled_start && confirm_prediction &&
-                         !s.partition.host_aes.c_des;
-#endif
+            const bool local_rans = auto_pseudo_dt > 0. && local_time && coupled_start && confirm_prediction &&
+                                    !s.partition.host_aes.c_des;
             use_history = settings.prediction_order && allow_extrapolation &&
                           !confirm_prediction && !local_time;
             // У LTS параметр dt содержит долю узлового шага. Для интерполяции
@@ -434,12 +499,17 @@ NewtonResult BdfStep::advance(double* state, const double* initial, const double
             else s.configure_prediction_capacity();
             if (history_order && initial_norm > 0.) {
                 TimePrediction trial(s.partition.owned,s.grid.components(),state,volumes,node_steps,dt);
+                trial.wall=s.grid.options.wall;
+                trial.motion=s.grid.options.motion;
+                if (moving) trial.origin_field=s.start;
                 trial.intervals = s.predictions.local_intervals(local_rans);
                 s.predictions.prepare(history_dt, history_order, trial);
                 if (local_rans) {
                     // В BDF1 U_{n+1}=U_n+dt_i*L(U_{n+1}). Переносим во времени
                     // пространственный баланс; свой текущий dt_i узел применяет один раз.
                     trial.rate=s.rhs;
+                    trial.turkel_min_mach=s.grid.options.turkel_min_mach;
+                    trial.gamma=s.grid.options.gamma;
                     trial.save_rate=s.predictions.append(history_dt);
                 }
                 if (trial.count || local_rans) {
@@ -449,27 +519,22 @@ NewtonResult BdfStep::advance(double* state, const double* initial, const double
                     share_state();
                     norm = try_prediction_fluxes() ? residual_norm() : HUGE_VAL;
                     if (!(norm < .8 * initial_norm)) {
-                        update(NewtonUpdate::RestoreStart);
+                        update(moving?NewtonUpdate::RestoreInFrame:NewtonUpdate::RestoreStart);
                         share_state();
                         refresh_fluxes();
                         norm = residual_norm();
                     }
                 }
             }
-            bool viscous = false;
-#ifdef AERO_HAS_VISCOSITY
-            viscous = s.partition.host_aes.dim != 0; // Один выбор для всех рангов, включая пустые.
-#endif
+            const bool viscous = s.partition.host_aes.dim != 0; // Один выбор для всех рангов, включая пустые.
             // В стационарном RANS пристенная диффузия может быть жёстче временной
             // диагонали. В упрощённом Ньютоне одна сборка обслуживает и пробные
             // подстановки, и последующее решение BiCGSTAB, если оно потребуется.
-#ifdef AERO_HAS_TURBULENCE
             // При локальном псевдошаге dt_i уже учитывает пристенную диффузию и SA.
             // Сначала пробуем решить газовый баланс временной диагональю. Матрица
             // понадобится только если подтверждённое связанное поле не прошло допуск.
             spatial_predictor = initial_norm > 0. && s.partition.steady_steps && (confirm_prediction || advance_transport) &&
                                 !local_rans && !s.partition.host_aes.c_des && settings.simplified_newton();
-#endif
             if (spatial_predictor) assemblies += s.prepare_matrix(state,initial,volumes,dt/weights.leading,settings,0,timing);
             // Применяет пробное обновление предиктора перед проверкой нелинейного баланса.
             const auto predictor_update = [&](NewtonUpdate::Operation op, double relaxation) {
@@ -543,10 +608,7 @@ NewtonResult BdfStep::advance(double* state, const double* initial, const double
                 // Для следующего шага BDF2 сохраняем историю и при остановке по лимиту.
                 // Экстраполяция самого поля использует общий шаг. Локальные
                 // интервалы и балансы RANS записаны при построении его пробы.
-                if (use_history) s.partition.local([&] { s.remember(dt); });
-                if (settings.second_order) std::swap(s.previous, s.start);
-                s.previous_dt = settings.second_order ? dt : 0.;
-                if (s.cached && !s.grid.options.background.active()) ++s.accepted_since_build;
+                s.accept_step(settings, use_history, dt);
                 return {iteration, relative, linear_iterations, std::move(correction_iterations), assemblies};
             }
             // Если газ уже сошёлся при текущей вязкости, следующая итерация
@@ -569,15 +631,8 @@ NewtonResult BdfStep::advance(double* state, const double* initial, const double
             });
             correction_iterations.push_back(result.iterations);
             linear_iterations += result.iterations;
-            if (result.status != LinearStatus::Converged) {
-                std::ostringstream message;
-                message << "BiCGSTAB " << (result.status == LinearStatus::Breakdown ? "breakdown" : "iteration limit")
-                        << " at Newton iteration " << iteration + 1 << ", linear relative residual = "
-                        << result.residual_norm / norm;
-                message << ", BiCGSTAB iterations: ";
-                write_linear_iterations(message, correction_iterations, tolerance.max_iterations);
-                throw LinearSolveFailure(message.str());
-            }
+            if (result.status != LinearStatus::Converged)
+                report_linear_failure(result, iteration, norm, correction_iterations, tolerance);
             update(filter_newton ? NewtonUpdate::ApplyFilteredNewton : NewtonUpdate::AddCorrection);
             previous_filtered=filter_newton;
             // Для нового поля снова вычисляем физические потоки. Только по ним

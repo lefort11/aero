@@ -1,4 +1,6 @@
 #include "aes.h"
+#include "jacobian.h"
+#include "jacobian_pattern.h"
 #include "../implicit/spatial_jacobian.h"
 #include "../residual/residual_detail.h"
 #include "../../tests/test_field.h"
@@ -12,11 +14,59 @@
 #include <iostream>
 #include <numeric>
 #include <memory>
+#include <type_traits>
 
 namespace {
 using namespace aero;
+// Временные столбцы заполняются перед обходом без предварительного обнуления.
+static_assert(std::is_trivially_default_constructible<viscosity::GasDerivative>::value,
+              "GasDerivative must retain trivial default construction");
 using Vertex = std::array<double,3>;
 using Face = std::vector<MeshIndex>;
+
+// Два треугольника, последний узел — ореол. Меняем только соседей между
+// блоками и сверяем каждый адрес с независимой полной разметкой нового CSR.
+void check_sliding_columns() {
+    using namespace viscosity;
+    const std::vector<MeshIndex> blocks{0,3,6};
+    Cell cells[2]{};
+    for (unsigned e=0;e<2;++e) {
+        cells[e].count=3;
+        for (unsigned j=0;j<3;++j) cells[e].node[j]=3*e+j;
+    }
+    Operator aes{};
+    aes.cells=cells; aes.node_count=6; aes.cell_count=2;
+    for (bool compact : {false,true}) {
+        JacobianPattern saved;
+        for (unsigned phase=0;phase<4;++phase) {
+            std::vector<MeshIndex> rows{0},columns;
+            for (MeshIndex node=0;node<5;++node) {
+                columns.push_back(node);
+                for (MeshIndex other=0;other<7;++other) {
+                    if (node==other) continue;
+                    const bool fixed=node/3==other/3;
+                    if (fixed ? (!compact || (node+other)%3) : (node+other+phase)%4==0)
+                        columns.push_back(other);
+                }
+                rows.push_back(columns.size());
+            }
+            const auto first=JacobianPattern::local_starts(blocks,rows,columns);
+            if (!phase) saved.build(aes,rows,columns,compact,first.data());
+            JacobianPattern fresh;
+            fresh.build(aes,rows,columns,compact);
+            aero_test::require(saved.offsets==fresh.offsets,"AES incidence changed with interface");
+            for (MeshIndex k=0;k<saved.elements.size();++k) {
+                const auto& entry=saved.elements[k];
+                for (unsigned i=0;i<3;++i) {
+                    auto slot=entry.block[i];
+                    if (slot!=omitted_pair && slot!=missing_block)
+                        slot=i==entry.code%8 ? rows[slot] : first[cells[entry.code/8].node[i]]+slot;
+                    aero_test::require(slot==fresh.elements[k].block[i],"stale AES column after graph change");
+                }
+            }
+        }
+    }
+}
 
 #ifdef AERO_WITH_KOKKOS_GPU
 // Запускает проверку на каждом доступном устройстве и восстанавливает предыдущее
@@ -38,6 +88,44 @@ void check_each_device(const Check& check) {
 // Проверяет совпадение чисел в пределах заданного допуска.
 void near(double value, double expected, const char* reason) {
     aero_test::require(std::abs(value-expected) <= 2.e-12*(1.+std::abs(expected)),reason);
+}
+
+// Последовательно нумерует верхний треугольник и проверяет адреса
+// обеих ориентаций, включая диагональ и последнюю ячейку упаковки.
+void check_affine_slots() {
+    using viscosity::AffineHex;
+    for (unsigned n=1;n<=12;++n) {
+        unsigned slot=0;
+        for (unsigned i=0;i<n;++i) for (unsigned j=i;j<n;++j,++slot)
+            aero_test::require(AffineHex::upper_index(i,j,n)==slot &&
+                               AffineHex::upper_index(j,i,n)==slot,"packed AES stress address");
+    }
+}
+
+// Проверяет обе ориентации несимметричной пары при смене размерности.
+// Ненулевые числа вне активной части выявляют лишние чтения и записи
+// при разворачивании циклов. Все эталонные результаты точно представимы.
+void check_pair_components() {
+    using namespace viscosity;
+    const PairMetric pair{{{1.,2.,3.,4.,5.,6.,7.,8.,9.}},4.};
+    const Gas from{{2.,4.,6.},1.,1.,1.}, to{{3.,6.,5.},3.,1.,1.};
+    const double forward[3][3]={{1.,0.,0.},{5.,14.,0.},{2.,8.,14.}};
+    const double backward[3][3]={{1.,0.,0.},{9.,12.,0.},{2.,4.,6.}};
+    for (unsigned dim : {1u,2u,3u}) {
+        auto delta=difference(dim,from,to);
+        for (unsigned k=dim;k<3;++k) {
+            aero_test::require(delta.velocity[k]==0.,"unused AES velocity difference");
+            delta.velocity[k]=71.;
+        }
+        for (bool reverse : {false,true}) {
+            Gradient sum{{11.,12.,13.},7.};
+            add_gradient(dim,pair,reverse,delta,sum);
+            const auto& expected=reverse ? backward[dim-1] : forward[dim-1];
+            for (unsigned k=0;k<3;++k)
+                aero_test::require(sum.stress[k]==11.+k+expected[k],"active AES stress components");
+            aero_test::require(sum.heat==15.,"AES pair heat accumulation");
+        }
+    }
 }
 
 // Смена размерности переносит энергию в другую позицию строки. Проверяем
@@ -69,7 +157,6 @@ void check_row_components() {
     }
 }
 
-#ifdef AERO_HAS_TURBULENCE
 // Проверяет на смешанном наборе элементов все выходы осреднения. Между
 // проходами меняем поле и затираем строки так же, как при новой стадии.
 void check_material_in_rows() {
@@ -120,7 +207,6 @@ void check_material_in_rows() {
         }
     }
 }
-#endif
 
 // Создаёт локальное представление подобласти для проверки вязкого оператора.
 MeshPartition local_partition(Mesh mesh) {
@@ -271,12 +357,10 @@ void check_mixed_coordinates(const Processes& world,bool implicit,bool renumbere
     settings.reynolds=9.;
     viscosity::Aes aes;
     aes.prepare_device_geometry();
-#ifdef AERO_HAS_TURBULENCE
     turbulence::Settings ddes;
     ddes.enabled=ddes.ddes=true;
     ddes.les.scale=turbulence::Scale::Sla;
     aes.configure_les(ddes,settings.prandtl,true);
-#endif
     aes.prepare(part,nullptr,{},world,settings,1.4,.75,nodes,[&](MeshIndex n,int){return renumbered ? nodes-1-n : n;});
     aes.allocate_host(nodes);
     // Нелинейное поле даёт различные напряжения на соседних тетраэдрах одной ячейки.
@@ -288,13 +372,11 @@ void check_mixed_coordinates(const Processes& world,bool implicit,bool renumbere
         for (unsigned m=1;m<=3;++m) u[m]=.3*std::sin(t*m);
         u[4]=3.+.13*std::cos(t);
     }
-#ifdef AERO_HAS_TURBULENCE
     // SLA использует направление завихренности. Сверим отдельно его длину и
     // норму градиента, которая входит в защитную функцию DDES.
     aes.evaluate(field.data(),nullptr,false,viscosity::Evaluation::DdesGasOnly);
     aes.evaluate(field.data(),nullptr,true,viscosity::Evaluation::FilterOnly);
     for (MeshIndex n=0;n<nodes;++n) aes.view().nodal_filter().gather<true>(n);
-#endif
     aes.evaluate(field.data());
     const auto* reference=aes.view().rows;
     for (unsigned m=0;m<5;++m) {
@@ -328,7 +410,6 @@ void check_mixed_coordinates(const Processes& world,bool implicit,bool renumbere
             if (const auto* error=device_work::aero_device_viscosity(op,state,nullptr,phase))
                 throw std::runtime_error(error);
         };
-#ifdef AERO_HAS_TURBULENCE
         aero_test::require((op.tetra.cached_cells>0)==!implicit,"DDES tetrahedron volume cache");
         if (const auto* error=device_work::aero_device_prepare_tetra_volumes(op)) throw std::runtime_error(error);
         evaluate(viscosity::Evaluation::DdesGasOnly);
@@ -341,9 +422,7 @@ void check_mixed_coordinates(const Processes& world,bool implicit,bool renumbere
             near(model[n].grid_length,exact.grid_length,"mixed DDES filter width");
             near(model[n].gradient_norm,exact.gradient_norm,"mixed DDES velocity gradient");
         }
-#endif
         evaluate(viscosity::Evaluation::Full);
-#ifdef AERO_HAS_TURBULENCE
         if (implicit) {
             aero_test::require(static_cast<const void*>(op.samples)==op.material,"DDES reuses cell material memory");
             // Пробуем другое поле. После расчёта его газовой невязки Ньютон
@@ -367,7 +446,6 @@ void check_mixed_coordinates(const Processes& world,bool implicit,bool renumbere
             evaluate(viscosity::Evaluation::BeforeSaIterations);
             evaluate(viscosity::Evaluation::RowsOnly);
         }
-#endif
         std::vector<viscosity::Row> rows(nodes);
         gpu::checked(gpu::copy(rows.data(),op.rows,rows.size()*sizeof(rows.front()),gpu::Copy::ToHost));
         double max_error=0.;
@@ -387,9 +465,7 @@ void check_mixed_coordinates(const Processes& world,bool implicit,bool renumbere
                                  << " one-cell tiles, " << field.size() << " Jacobian columns passed.\n";
             // Центральные разности изменили рабочие массивы CPU. Восстановим эталон
             // перед сверкой со следующей картой, если в машине несколько устройств.
-#ifdef AERO_HAS_TURBULENCE
             aes.evaluate(field.data(),nullptr,false,viscosity::Evaluation::DdesGasOnly);
-#endif
             aes.evaluate(field.data());
         }
     });
@@ -589,10 +665,8 @@ void check_jacobian(viscosity::Aes& aes, const Mesh& mesh, const std::vector<dou
     std::vector<EulerFluxResult> flux(faces.size());
     // Вычисляет эталонную невязку для проверки производных или коррекции.
     const auto residual = [&](const std::vector<double>& u) {
-#ifdef AERO_HAS_TURBULENCE
         // При DDES декодирование газа вынесено в отдельную фазу до вязкой невязки.
         if (viscous.c_des>0.) aes.evaluate(u.data(),nullptr,false,viscosity::Evaluation::DdesGasOnly);
-#endif
         aes.evaluate(u.data());
         cpu_face_fluxes({host,nullptr,faces.size(),u.data(),nullptr,flux.data(),nullptr,nullptr,false});
         std::vector<double> r(u.size());
@@ -738,7 +812,6 @@ void check_element(const Processes& world, const MeshPartition& part, double vol
         }
     };
     check_device(-1);
-#ifdef AERO_HAS_TURBULENCE
     // Производная турбулентной вязкости входит в газовый блок Якобиана при фиксированном
     // поле SA. Сверяем тот же набор столбцов с конечной разностью при Pr_t, отличном от Pr.
     aes.turbulence_field.distance.assign(mesh.node_count,0.);
@@ -747,10 +820,46 @@ void check_element(const Processes& world, const MeshPartition& part, double vol
     sa.prandtl=1.2;
     aes.prepare_turbulence(sa,true);
     check_device(-1);
-#endif
 #ifdef AERO_WITH_KOKKOS_GPU
     check_each_device(check_device);
 #endif
+    // Две метки одной температуры обходятся одной записью. Общий узел
+    // с противоречивыми температурами должен отклоняться до первого шага.
+    aes.set_temperature(0,1.1);
+    aes.set_temperature(1,1.1);
+    aero_test::require(aes.thermal.size()==1 && aes.has_walls(),"wall dictionary");
+    bool conflict=false;
+    try { aes.set_temperature(1,1.2); } catch (const MeshError&) { conflict=true; }
+    aero_test::require(conflict,"two wall temperatures at one node");
+    const double velocity[]={.4,-.3,.2};
+    for (bool moving:{false,true}) {
+        ResidualOptions options;
+        options.motion={moving?velocity:nullptr,aes.thermal_data()};
+        options.wall=aes.wall.data();
+        double u[5]={2.,1.,1.,1.,1.};
+        aes.initialize_wall(0,u,options);
+        double specific=1.1/(gamma*(gamma-1.)*mach*mach);
+        for (unsigned j=0;j<d;++j) {
+            const double w=moving?velocity[j]:0.;
+            near(u[1+j],2.*w,"wall momentum");
+            specific+=.5*w*w;
+        }
+        near(u[d+1],2.*specific,"wall total energy");
+        const auto constraint=options.wall_state(0,d);
+        double block[25]={};
+        for (unsigned k=0;k<width*width;++k) block[k]=.25-k;
+        constraint.matrix(d,viscosity::WallState::Diagonal{block});
+        for (unsigned c=0;c<width;++c) for (unsigned k=0;k<width;++k)
+            near(block[k*width+c],(.25-c)*u[k]/2.,"wall Jacobian column");
+    }
+    // Проверяем переход за диапазон байтовой маски отдельно от работы AES.
+    // Два узла с резервным кодом должны читать каждый своё значение.
+    aes.wall.assign(255,0);
+    aes.thermal.clear();
+    for (unsigned j=0;j<aes.wall.size();++j) aes.set_temperature(j,1.+j);
+    const viscosity::WallData dictionary{nullptr,aes.thermal_data()};
+    for (unsigned j=0;j<aes.wall.size();++j)
+        near(dictionary.at(aes.wall.data(),j,d).internal,(1.+j)/(gamma*(gamma-1.)*mach*mach),"wall index overflow");
 }
 }
 
@@ -763,10 +872,11 @@ int main(int argc, char** argv) {
         near(normal.dynamic_viscosity(1.),.02,"normal law");
         check_affine_hex(1.);
         check_affine_hex(.001);
+        check_sliding_columns();
+        check_affine_slots();
+        check_pair_components();
         check_row_components();
-#ifdef AERO_HAS_TURBULENCE
         check_material_in_rows();
-#endif
         check_parallel_metrics(world);
         check_mixed_coordinates(world,false);
         check_mixed_coordinates(world,false,true);

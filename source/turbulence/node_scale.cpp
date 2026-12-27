@@ -1,3 +1,4 @@
+#include "../parallel/mpi_records.h"
 #include "subgrid/storage.h"
 #include <algorithm>
 #include <cstring>
@@ -84,7 +85,8 @@ struct Sample {
 // Общая нумерация на целой сетке позволяет всем узлам читать один экземпляр центра.
 // Через MPI пересылаем только требуемую геометрию владельцу соответствующего узла.
 void NodeScaleStorage::prepare(NodeScale& g,const MeshPartition& part,const PeriodicPartition* seam,
-                             const ResidualFrame& frame,const Processes& world,Scale scale,MeshIndex rows,bool ddes) {
+                               const ResidualFrame& frame,const Processes& world,Scale scale,MeshIndex rows,bool ddes,
+                               bool compact) {
     g.active=true;
     if (scale==Scale::Vol) return;
     const auto topology=part.mesh.view();
@@ -145,7 +147,7 @@ void NodeScaleStorage::prepare(NodeScale& g,const MeshPartition& part,const Peri
         world.local([&]{
             // Добавляет одну геометрическую величину в сообщение владельцу узла.
             const auto send=[&](int owner,const Sample& entry) {
-                outgoing[owner].append(reinterpret_cast<const char*>(&entry),sizeof(entry));
+                mpi_records::pack(outgoing[owner],entry);
             };
             visit_geometry(part,frame,world,directed,tetra_max,[&](MeshIndex n,MeshIndex,Coordinate,Coordinate offset,double length){
                 const auto slot=seam ? seam->node_dof[n] : n;
@@ -168,16 +170,12 @@ void NodeScaleStorage::prepare(NodeScale& g,const MeshPartition& part,const Peri
         const auto incoming=world.exchange(outgoing);
         world.local([&]{
             std::vector<std::vector<Coordinate>> points(directed ? rows : 0);
-            for(const auto& data:incoming) {
-                if (data.size()%sizeof(Sample)) throw MeshError("SGS: incomplete node geometry");
-                for(size_t pos=0;pos<data.size();pos+=sizeof(Sample)) {
-                    Sample item;
-                    std::memcpy(&item,data.data()+pos,sizeof(item));
+            for (const auto& data:incoming)
+                mpi_records::each<Sample,MeshError>(data,"SGS: incomplete node geometry",[&](const Sample& item) {
                     const auto n=slots.at(item.node);
                     if (directed) points[n].push_back(item.delta);
                     else edge(n,item.edge);
-                }
-            }
+                });
             if (directed) {
                 offsets_.push_back(0);
                 for(const auto& row:points) {
@@ -213,7 +211,52 @@ void NodeScaleStorage::prepare(NodeScale& g,const MeshPartition& part,const Peri
         directions_.resize(rows);
         g.directions=directions_.data();
     }
-    compact_centers(g,stored_cells);
+    if (compact) compact_centers(g,stored_cells);
+}
+
+// Присоединяет уже вычисленные геометрические данные блока. При смене сетки
+// не повторяем обмен meshdec и не переносим в общий граф локальные номера ячеек.
+void NodeScaleStorage::append(NodeScale& g,const NodeScale& source,MeshIndex base,MeshIndex rows) {
+    g.active=true;
+    if (source.zone || !zone_.empty()) {
+        zone_.resize(base+rows,NodeScale::Zone::Inside);
+        if (source.zone) std::copy_n(source.zone,rows,zone_.data()+base);
+        g.zone=zone_.data();
+    }
+    if (source.edge_length) {
+        length_.resize(base+rows);
+        std::copy_n(source.edge_length,rows,length_.data()+base);
+        g.edge_length=length_.data();
+    }
+    if (source.offsets) {
+        // На целой сетке общий центр записываем один раз. В распределённой
+        // раскладке уже получены координаты относительно узла, индексы не нужны.
+        const auto first=centers_.size();
+        const auto start=source.indices ? indices_.size() : first;
+        offsets_.resize(base+1,start);
+        for (MeshIndex i=0;i<rows;++i) offsets_.push_back(start+source.offsets[i+1]);
+        const auto size=source.offsets[rows];
+        MeshIndex count=size;
+        if (source.indices) {
+            count=0;
+            for (MeshIndex k=0;k<size;++k) {
+                const auto id=source.indices[k];
+                count=std::max(count,id+1);
+                indices_.push_back(first+id);
+            }
+        }
+        if (count) centers_.insert(centers_.end(),source.centers,source.centers+count);
+        g.centers=centers_.data();
+        g.indices=indices_.empty()?nullptr:indices_.data();
+        g.offsets=offsets_.data();
+    }
+    if (source.bounds) {
+        bounds_.resize(base+rows);
+        directions_.resize(base+rows);
+        std::copy_n(source.bounds,rows,bounds_.data()+base);
+        g.bounds=bounds_.data();
+        g.directions=directions_.data();
+    }
 }
 
 // На обычной сетке центр принадлежит многим узлам. Храним повторяющееся

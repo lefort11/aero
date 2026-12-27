@@ -3,8 +3,11 @@
 
 #include "fields.h"
 #include <limits>
+#include <memory>
 
 namespace aero {
+namespace history { struct Settings; }
+namespace fwh { struct Motion; }
 // Способ хранения результатов одной зоны. Значения совпадают с параметром multi в output.txt.
 enum class OutputFileMode {
     Replace = 0,  // Последний снимок заменяет предыдущий файл.
@@ -16,8 +19,14 @@ enum class OutputFileMode {
 struct OutputZone {
     // Имя секции и путь к выходному файлу относительно каталога результатов.
     std::string name, file;
+    std::shared_ptr<const fwh::Motion> motion; // Закон перехода к неподвижным осям для снимков.
+    std::string block; // Выбор сетки для многоблочного снимка, пустое имя означает все блоки.
+    // Для таблицы из history.txt расписание общее со снимками, получатель отдельный.
+    std::shared_ptr<history::Settings> monitor;
     // Порядок полей в снимке этой зоны.
     std::vector<std::string> variables;
+    // У непроницаемой стенки сохраняем только избыточное давление на узлах её сетки.
+    bool fwh_wall() const { return !variables.empty() && variables.front()=="fwh_wall"; }
     // Компактная зона содержит только одну или обе группы источников.
     bool compact_sources() const {
         return !variables.empty() && (variables.front()=="fwh_1r" || variables.front()=="fwh_1r2");
@@ -26,12 +35,15 @@ struct OutputZone {
     bool source_mass() const {
         return compact_sources() && (variables.front()=="fwh_1r" || variables.size()==2);
     }
-    std::string wall_label; // Одна физическая метка для отдельного поверхностного файла Cp.
+    std::string wall_label; // Метка твёрдой границы для отдельного файла Cp или истории fwh_wall.
     std::string submesh; // Путь к геометрии среза и таблице интерполяции.
     FieldLocation location = FieldLocation::Node; // Узлы поверхности или центры её ячеек.
-    std::string average_key; // Checkpoint identity for the expanded list of fields and sampling schedule.
+    std::string average_key; // Идентификатор состава полей и расписания для восстановления окна.
+    // Включает усреднение отсчётов по окнам.
     bool average = false;
+    // Длина окна в единицах физического времени.
     double interval = 0.;
+    // Начало и конец периода записи в единицах физического времени.
     double tmin = 0., tmax = std::numeric_limits<double>::infinity();
     // Интервал в принятых шагах. Для расписания по физическому времени используется every_time.
     std::uint64_t every_steps = 0;
@@ -56,13 +68,15 @@ struct OutputZone {
     bool zip = false; // Потоковое сжатие основного .fields этой зоны без потерь.
     // Явный формат сжатия работает и при синхронной записи.
     bool compressed() const { return zip || format == FieldFormat::Lzma || format == FieldFormat::Zstd; }
+    // Возвращает формат сохранения кадров этой зоны в общем файле.
     FieldFormat history_format() const {
         return format == FieldFormat::Binary && zip ? FieldFormat::Lzma : format;
     }
 };
 
-// Отсутствие output.txt отключает запись по расписанию и позволяет читать старые постановки.
-std::vector<OutputZone> read_output_zones(const std::string& path, std::vector<std::string>* warnings = nullptr);
+// Читает секции output.txt или при tables=true таблицы history.txt. Отсутствующий файл
+// даёт пустой список, неизвестные ключи history.txt всегда считаются ошибкой.
+std::vector<OutputZone> read_output_zones(const std::string& path, std::vector<std::string>* warnings = nullptr, bool tables = false);
 // Проверяет расписание, допустимые имена полей и пересечения выходных путей.
 void validate_output_zones(const std::vector<OutputZone>& zones);
 // Формирует имя файла снимка по настройкам зоны и номеру шага.

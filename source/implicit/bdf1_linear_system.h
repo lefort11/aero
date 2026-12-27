@@ -38,10 +38,11 @@ public:
     // Освобождает принадлежащие объекту ресурсы при завершении его времени жизни.
     ~BdfLinearSystem();
     // volumes содержит по одному положительному объёму на узел. initial —
-    // фиксированное поле для граничных условий. Поля читаются во время сборки.
+    // фиксированное поле для граничных условий. time_start задаёт собственные
+    // строки начала псевдошага Turkel. Поля читаются во время сборки.
     void assemble(const double* state, const double* initial, const double* volumes, double dt,
                   const MatrixSettings& settings = MatrixSettings(), bool cache_diagonal = false,
-                  const PhaseTiming& timing = {});
+                  const PhaseTiming& timing = {}, TimeOrigin time_start = {});
     // Для нового шага BDF обновляет временную диагональ и её LU-разложение в BJ/CSGS.
     void update_time_diagonal(const double* volumes, double dt);
     // Сокращённая форма для существующих вызовов с якобианом LF и блочным Якоби.
@@ -64,6 +65,9 @@ public:
 private:
     // Интегратор имеет доступ к внутренней сборке системы шага.
     friend class BdfStep;
+    // Заменяет только зависящую от соседей часть системы при прежних собственных строках.
+    void rebind_graph(const residual_detail::Geometry& host, const residual_detail::Geometry& active,
+                      const Partition& partition);
     // Отдаёт для межшаговой истории только векторы без совмещения с пространственным оператором.
     KrylovScratch prediction_storage() const;
     // Пространственный предиктор пишет в рабочий z BiCGSTAB. Вектор отката

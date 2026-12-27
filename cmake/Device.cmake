@@ -111,7 +111,7 @@ if(AERO_BACKEND STREQUAL "CUDA")
         set(gpu_stamp "${PROJECT_BINARY_DIR}/CMakeFiles/AeroNvccToolchain.txt")
         file(CONFIGURE OUTPUT "${gpu_stamp}" CONTENT "@nvcc_id@\n@compile_flags@\n" @ONLY)
         if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 12.4 AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
-            set(faces_flags ${AERO_NVCC_FACES_FLAGS})
+            aero_nvcc_faces_flags(faces_flags)
         endif()
         set(faces_stamp "${PROJECT_BINARY_DIR}/CMakeFiles/AeroNvccFaces.txt")
         file(CONFIGURE OUTPUT "${faces_stamp}" CONTENT "@faces_flags@\n" @ONLY)
@@ -140,12 +140,12 @@ endif()
 set(devdir "${PROJECT_BINARY_DIR}/device")
 file(MAKE_DIRECTORY "${devdir}/objects")
 if(WIN32)
+    include("${CMAKE_CURRENT_LIST_DIR}/CudaMinGW.cmake")
+    set(cuda_header "${cuda_dir}/include/crt/math_functions.hpp")
     set(overlay "${devdir}/objects/cuda-headers.json")
-    set(setup "${PROJECT_SOURCE_DIR}/source/parallel/kokkos_mingw.ps1")
-    add_custom_command(OUTPUT "${overlay}" "${devdir}/libvcruntime.a" "${devdir}/libLIBCMT.a" "${devdir}/libOLDNAMES.a"
-        COMMAND powershell.exe -NoProfile -File "${setup}" -Cuda "${cuda_dir}" -Directory "${devdir}/objects" -Static
-        DEPENDS "${setup}" "${cuda_dir}/include/crt/math_functions.hpp" VERBATIM)
-    add_custom_target(aero_cuda_headers DEPENDS "${overlay}")
+    aero_cuda_mingw_overlay("${cuda_header}" "${overlay}")
+    aero_cuda_mingw_libraries("${devdir}" cuda_libraries)
+    add_custom_target(aero_cuda_headers DEPENDS "${overlay}" ${cuda_libraries})
     list(APPEND compile_flags -ivfsoverlay "${overlay}")
 endif()
 
@@ -165,6 +165,11 @@ else()
     file(GLOB gpu_units "${core}/impl/*.cpp" "${core}/${gpu_folder}/*.cpp" "${PROJECT_SOURCE_DIR}/source/parallel/device_work*.cpp")
     list(APPEND gpu_units "${PROJECT_SOURCE_DIR}/source/parallel/device_runtime.cpp"
         "${PROJECT_SOURCE_DIR}/source/parallel/device_memory.cpp")
+    # Отдельная единица трансляции позволяет CUDA загружать ядро ALE только при первом запуске.
+    if(aero_rotation)
+        list(APPEND gpu_units "${PROJECT_SOURCE_DIR}/source/rotation/device_rotation.cpp"
+                              "${PROJECT_SOURCE_DIR}/source/rotation/device_sliding.cpp")
+    endif()
     if(BUILD_TESTING)
         list(APPEND gpu_units "${PROJECT_SOURCE_DIR}/tests/device_cases.cpp")
     endif()
@@ -177,6 +182,13 @@ else()
     endif()
     set(common -std=c++11 ${device_flags} "-I${gpu_build}" "-I${core}" "-I${kokkos_src}/containers/src"
         "-DAERO_MIXED_LINEAR=$<BOOL:${AERO_MIXED_LINEAR}>" "$<$<CONFIG:Release>:-DNDEBUG>")
+    if(aero_rotation)
+        list(APPEND common -DAERO_HAS_ROTATION=1)
+    endif()
+    if(aero_pg)
+        list(APPEND gpu_units "${PROJECT_SOURCE_DIR}/source/petrovgalerkin/device_rows.cpp")
+        list(APPEND common -DAERO_HAS_PETROVGALERKIN=1)
+    endif()
     if(AERO_STATIC)
         list(APPEND common -DKokkos=AeroDeviceKokkos -DAERO_STATIC_DEVICE_WORK)
     endif()
@@ -198,7 +210,7 @@ else()
         endif()
         add_custom_command(OUTPUT "${obj}"
             COMMAND ${gpu_launcher} "${driver}" ${common} ${flags} -MMD -MF "${obj}.d" -MT "${obj}" -c "${unit}" -o "${obj}"
-            DEPENDS "${unit}" "${gpu_build}/KokkosCore_config.h" ${overlay} ${gpu_stamp} ${extra_dependencies}
+            DEPENDS "${unit}" "${gpu_build}/KokkosCore_config.h" ${overlay} ${cuda_header} ${gpu_stamp} ${extra_dependencies}
             DEPFILE "${obj}.d" VERBATIM COMMAND_EXPAND_LISTS)
         # В статической сборке тестовые ядра можно линковать только с тестами.
         # В общей библиотеке они используют внутренние символы Kokkos этого же модуля.
@@ -226,6 +238,7 @@ endif()
 
 if(WIN32)
     add_dependencies(aero_device aero_cuda_headers)
+    set_property(TARGET aero_device APPEND PROPERTY INTERFACE_LINK_DEPENDS ${cuda_libraries})
     execute_process(COMMAND "${CMAKE_CXX_COMPILER}" -print-file-name=libstdc++.a OUTPUT_VARIABLE runtime)
     if(runtime MATCHES "ucrt")
         set(crt ucrtbase)

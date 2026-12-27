@@ -1,8 +1,9 @@
-"""Сравнивает результаты распределённого расчёта на CUDA, включая выбор GPU и переразбиение по памяти."""
+"""Сравнивает результаты распределённого расчёта на GPU, включая выбор GPU и переразбиение по памяти."""
 
 import measurements
-from mpi_common import ROOT, mpi_parser, mpi_workspace
+from mpi_common import check_backend, ROOT, mpi_parser, mpi_workspace
 import math
+import os
 from pathlib import Path
 import re
 import shutil
@@ -65,13 +66,13 @@ def check_gpu_weights(log, archive, devices):
 
 
 def verify(case, aero, meshdec, launcher, devices, fixture, scheme, recon, empty=False):
-    """Сравнивает результаты распределённого расчёта на CUDA, включая выбор GPU и переразбиение по памяти."""
+    """Сравнивает результаты распределённого расчёта на GPU, включая выбор GPU и переразбиение по памяти."""
     shutil.copytree(ROOT / "qa/cases" / fixture, case)
     dim = 2 if fixture == "shear_jump_2d" else 1
     names = ["rho", "ux"] + (["uy"] if dim == 2 else []) + ["p", "E"]
     count = len(nodes(case / "grid.mesh", dim))
     run([meshdec, case / "grid.mesh", case / "grid.mdec", *([] if empty else ["--target-ranks=4"])])
-    (case / "cuda.txt").write_text(f"devices = {devices}\n")
+    (case / "gpu.txt").write_text(f"devices = {devices}\n")
     options = settings(case / "main.txt")
     options.update(
         reconstruction=recon,
@@ -106,19 +107,42 @@ def verify(case, aero, meshdec, launcher, devices, fixture, scheme, recon, empty
     # Зона пишется по расписанию и ещё раз на последнем принятом шаге.
     if measurements.compare(deadlines, "!=", [0.0017, 0.0034, options["final_time"]]):
         raise AssertionError(f"Unexpected output times: {deadlines}")
-    configure(mesh="grid.mdec", backend="cuda", recovery_every_steps=3)
+    configure(mesh="grid.mdec", backend="gpu", recovery_every_steps=3)
     if recon == "weno5":
         configure(mpi_rank_weights="auto")
     out = case / "distributed"
     log = launch(aero, case, out, launcher, 2)
+    check_backend(log, True, ranks=2)
     check_gpu_weights(log, case / "grid.mdec", devices)
+    # Для автоопределения проверяем заявленный транспорт. Запрещаем передачу
+    # указателей карты библиотеке, которая не подтвердила поддержку CUDA.
+    transport = re.search(r"MPI GPU fields = (pinned|direct)\b", log)
+    if not transport:
+        raise AssertionError(log)
+    if scheme == "euler":
+        command = [launcher, "-n", 2, aero, f"--input={case}"]
+        pinned = case / "pinned"
+        result = run([*command, f"--output={pinned}"], env=dict(os.environ, AERO_MPI_GPU="host"))
+        if "MPI GPU fields = pinned" not in result:
+            raise AssertionError(result)
+        check_output(reference, pinned, 2, count, dim, names, empty)
+        if os.environ.get("AERO_MPI_GPU", "auto") == "auto":
+            available = transport.group(1) == "direct"
+            target = case / "direct"
+            result = run([*command, f"--output={target}"], success=available,
+                         env=dict(os.environ, AERO_MPI_GPU="direct"))
+            if available:
+                if "MPI GPU fields = direct" not in result:
+                    raise AssertionError(result)
+                check_output(reference, target, 2, count, dim, names, empty)
+            elif "requires confirmed CUDA-aware MPI" not in result:
+                raise AssertionError(result)
     placement = re.findall(
         r"MPI (?:CUDA|HIP) placement: rank (\d+) local_rank (\d+) device (\d+) node/PCI (\S+)", log
     )
     if (
         measurements.compare([int(row[2]) for row in placement], "!=", list(map(int, devices.split(","))))
         or measurements.compare(len({row[3] for row in placement}), "!=", 2)
-        or not re.search(r"Active backend = (?:CUDA|HIP) \(MPI\)", log)
     ):
         raise AssertionError(log)
     original = memory_rows(log)[-2:]
@@ -177,19 +201,17 @@ def verify(case, aero, meshdec, launcher, devices, fixture, scheme, recon, empty
         serial_gpu = case / "gpu-restart"
         shutil.copytree(baseline, serial_gpu)
         launch(aero, case, baseline, launcher, 1, "--recover")
-        configure(mesh="grid.mdec", backend="cuda")
+        configure(mesh="grid.mdec", backend="gpu")
         launch(aero, case, out, launcher, 2, "--recover")
         sub = f"resumed-{latest}-1"
         error = check_output(baseline / sub, out / sub, 2, count, dim, names)
         print(f"OK two GPUs restart, max field difference {error:.3g}")
         device = devices.split(",")[0]
-        (case / "cuda.txt").write_text(f"devices = {device}\n")
+        (case / "gpu.txt").write_text(f"devices = {device}\n")
         configure(mesh="grid.mesh", recovery_every_steps=2)
         serial_log = launch(aero, case, serial_gpu, launcher, 1, "--recover")
-        if (
-            not re.search(rf"Active backend = (?:CUDA|HIP) device {device}\b", serial_log)
-            or "Recovered step" not in serial_log
-        ):
+        check_backend(serial_log, True, device=device)
+        if "Recovered step" not in serial_log:
             raise AssertionError(serial_log)
         error = check_output(baseline / sub, serial_gpu / sub, 1, count, dim, names)
         print(f"OK two GPUs to one GPU restart, max field difference {error:.3g}")
@@ -213,7 +235,7 @@ def verify(case, aero, meshdec, launcher, devices, fixture, scheme, recon, empty
                 or "MPI GPU memory" not in (out / "aero.log").read_text() or "Starting time integration" in failure):
             raise AssertionError(failure)
         print("OK indivisible leaf exceeds both device budgets before output")
-        (case / "cuda.txt").write_text("devices = 0\n")
+        (case / "gpu.txt").write_text("devices = 0\n")
         failure = run(
             [launcher, "-n", 2, aero, f"--input={case}", f"--output={case/'bad'}"], success=False
         )

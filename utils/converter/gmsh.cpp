@@ -51,13 +51,8 @@ struct Reader {
         std::string t;
         if (!(in >> t) || t.empty() || t.size() > 20)
             throw MeshError("Gmsh: invalid integer");
-        Tag n = 0;
-        for (char c : t) {
-            if (c < '0' || c > '9' ||
-                n > (std::numeric_limits<Tag>::max() - static_cast<unsigned>(c - '0')) / 10)
-                throw MeshError("Gmsh: invalid/overflowing integer");
-            n = n * 10 + static_cast<unsigned>(c - '0');
-        }
+        Tag n;
+        if (!detail::decimal_id(t,n)) throw MeshError("Gmsh: invalid/overflowing integer");
         return n;
     }
     // Читает размер в разрядности, указанной заголовком Gmsh.

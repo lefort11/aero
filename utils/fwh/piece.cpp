@@ -1,25 +1,19 @@
 #include "piece.h"
+#include "../../source/mesh/disjoint_set.h"
 #include "progress.h"
 #include "../../source/io/submesh.h"
 #include "../../source/parallel/parallel_for.h"
 #ifdef AERO_WITH_KOKKOS_GPU
 #include "../../source/parallel/device_arrays.h"
-#ifndef AERO_WITH_HIP
-#include <cuda_runtime_api.h>
 #endif
-#endif
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#elif defined(__linux__)
+#include "../../source/parallel/backend.h"
+#include "../../source/parallel/host_memory.h"
 #include <sstream>
-#endif
 #ifdef _OPENMP
 #include <omp.h>
 #endif
 #include <atomic>
+#include <cstring>
 #include <chrono>
 #include <exception>
 #include <fstream>
@@ -38,23 +32,11 @@ size_t product(size_t a,size_t b) {
 
 // Одновременно с копией на GPU блок остаётся в оперативной памяти процесса.
 size_t available_ram() {
-#ifdef _WIN32
-    MEMORYSTATUSEX info{};
-    info.dwLength=sizeof(info);
-    if (GlobalMemoryStatusEx(&info)) return static_cast<size_t>(info.ullAvailPhys);
-#elif defined(__linux__)
-    std::ifstream mem("/proc/meminfo");
-    std::string line;
-    while (std::getline(mem,line)) {
-        if (line.compare(0,13,"MemAvailable:")!=0) continue;
-        size_t kib=0;
-        if (std::istringstream(line.substr(13))>>kib) return product(kib,1024);
-    }
-#endif
-    return 0;
+    const auto available=host_memory::query().available;
+    return available==host_memory::missing ? 0 : static_cast<size_t>(available);
 }
 
-// Размер выбирается после загрузки на карту таблицы давления и временных сеток.
+// Ограничивает размер рабочего блока с учётом доступной оперативной и видеопамяти.
 size_t block_points(const Settings& s,const Processes& world,int device,size_t width,size_t points,
                     size_t workers,Progress& progress,size_t& cache_budget) {
     const size_t mib=1024*1024;
@@ -65,18 +47,19 @@ size_t block_points(const Settings& s,const Processes& world,int device,size_t w
     if (ram) budget=std::min(budget,host_limit);
     else if (!s.block_mib) budget=std::min(budget,64*mib);
     size_t free_gpu=0;
-#if defined(AERO_WITH_KOKKOS_GPU) && !defined(AERO_WITH_HIP)
+#ifdef AERO_WITH_KOKKOS_GPU
     if (device>=0) {
         size_t total=0;
-        auto error=cudaSetDevice(device);
-        if (error==cudaSuccess) error=cudaMemGetInfo(&free_gpu,&total);
-        if (error!=cudaSuccess)
-            throw FieldError(std::string("Cannot query free CUDA memory: ")+cudaGetErrorString(error));
+        gpu::checked(gpu::select(device),"FW-H select device: ");
+        // Сохраняем исходную разбивку на блоки и порядок суммирования по данным драйвера.
+        gpu::checked(gpu::driver_memory_info(&free_gpu,&total),"Cannot query free GPU memory: ");
         budget=std::min(budget,free_gpu/2);
     }
 #endif
     if (!points) return 1;
-    const size_t block=std::min(points,std::max<size_t>(1,budget/width));
+    size_t block=std::min(points,std::max<size_t>(1,budget/width));
+    // У промежуточного блока не оставляем неполную группу со своим буфером сумм.
+    if (block<points && block>=group_size) block-=block%group_size;
     // В оперативной памяти остаётся не меньше половины доступного объёма.
     // Кэш не меняет размер блока интеграла и порядок суммирования.
     if (host_limit>budget && block<points)
@@ -84,7 +67,7 @@ size_t block_points(const Settings& s,const Processes& world,int device,size_t w
     const size_t blocks=1+(points-1)/block;
     if (!world.rank) {
         std::ostringstream plan;
-        if (device>=0 && blocks>1) plan<<"CUDA pipeline, ";
+        if (device>=0 && blocks>1) plan<<gpu_backend_label<<" pipeline, ";
         plan<<blocks<<(blocks==1 ? " block" : " blocks")<<", "<<block<<" points/block, "
             <<budget/mib<<" MiB, "<<workers<<" readers";
         if (device>=0) plan<<", free GPU "<<free_gpu/mib<<" MiB";
@@ -95,27 +78,13 @@ size_t block_points(const Settings& s,const Processes& world,int device,size_t w
     return block;
 }
 
-// Непересекающиеся компоненты ячеек объединяются по общему ребру.
-class Components {
-    std::vector<MeshIndex> parent_; // Корень компоненты для каждой ячейки.
-public:
-    // Изначально каждая ячейка образует свою компоненту.
-    explicit Components(MeshIndex n):parent_(n) { std::iota(parent_.begin(),parent_.end(),MeshIndex(0)); }
-    // Сжимает цепочку до представителя связной компоненты.
-    MeshIndex root(MeshIndex i) {
-        while (parent_[i]!=i) { parent_[i]=parent_[parent_[i]]; i=parent_[i]; }
-        return i;
-    }
-    // Объединяет инцидентные ребру ячейки.
-    void join(MeshIndex i,MeshIndex j) { parent_[root(i)]=root(j); }
-};
 
 // Для замкнутой компоненты знак даёт ориентированный объём. На открытом куске
 // точка должна однозначно задавать внутреннюю сторону. Разворот всегда целиком по компоненте.
 std::vector<int> orientations(MeshView mesh,const Surface& config) {
     std::vector<int> sign(mesh.cell_count,config.normals=="flip" ? -1 : 1);
     if (config.normals!="inside") return sign;
-    Components connected(mesh.cell_count);
+    DisjointSet<MeshIndex> connected(mesh.cell_count);
     const auto none=mesh.cell_count;
     std::vector<MeshIndex> owner(mesh.face_count,none);
     for (MeshIndex i=0;i<mesh.cell_count;++i) {
@@ -183,6 +152,7 @@ std::vector<SurfaceElement> quadrature(MeshView mesh,const Surface& config,Field
 }
 }
 
+// Открывает многокадровый файл сегмента и проверяет его совместимость с поверхностью.
 static std::unique_ptr<FieldHistoryReader> open_history(const std::string& path,
         const FieldHistoryReader::IndexProgress& progress={}) {
     FieldReadLimits limits;
@@ -191,6 +161,7 @@ static std::unique_ptr<FieldHistoryReader> open_history(const std::string& path,
     return std::unique_ptr<FieldHistoryReader>(new FieldHistoryReader(path,limits,progress));
 }
 
+// Открывает сегмент истории и проверяет его привязку к сетке и составу источников.
 Piece::Segment::Segment(const std::string& filename,const FieldSnapshot& geometry,const Settings& settings,bool report):path(filename) {
     const auto copy=settings.scratch_paths.find(path);
     read_path=copy==settings.scratch_paths.end() ? path : copy->second;
@@ -206,25 +177,30 @@ Piece::Segment::Segment(const std::string& filename,const FieldSnapshot& geometr
     progress.finish();
 }
 
-void Piece::Segment::append_knots(std::vector<Knot>& knots,double cutoff,HistoryProgress& progress) {
+// Дополняет общую временную сетку узлами данного сегмента истории.
+void Piece::Segment::append_times(std::vector<double>& times,const Segment* next,HistoryProgress& progress) {
+    const double cutoff=next?next->first.second:std::numeric_limits<double>::infinity();
     // Первый кадр сохранённого сегмента заведомо раньше cutoff. Его метка уже прочитана.
     auto previous=first;
-    knots.push_back({first.second,0.,0.,0.});
+    times.push_back(first.second);
     for (frames=1;frames<file->frames();++frames) {
         const auto stamp=file->stamp(frames);
         if (stamp.second<=previous.second || stamp.first<=previous.first)
             throw FieldError(path+": frame time and step must increase within a history file");
         if (stamp.second>=cutoff) break;
-        knots.push_back({stamp.second,0.,0.,0.});
+        times.push_back(stamp.second);
         previous=stamp;
         progress.update(frames+1,file->frames());
     }
-    // После сбоя конец старого файла может быть оборван. Его безопасно пропустить,
-    // когда до него уже встретился полный кадр, замещённый следующим файлом.
-    if (frames==file->frames() && file->incomplete_tail())
+    // Допускаем оборванный хвост, если продолжение уже перекрыло кадры
+    // либо содержит непосредственно следующий физический шаг. При пропуске
+    // хотя бы одного шага достоверно восстановить частоту записи нельзя.
+    const bool adjacent=next && next->first.first>previous.first && next->first.first-previous.first==1;
+    if (frames==file->frames() && file->incomplete_tail() && !adjacent)
         throw FieldError(path+": unfinished history tail");
 }
 
+// Подготавливает локальную часть поверхности и согласует последовательность сегментов истории.
 Piece::Piece(const Surface& config,const Processes& world,const Settings& settings) {
     const bool mapped=config.mesh.size()>=8 && config.mesh.substr(config.mesh.size()-8)==".submesh";
     if (!world.rank) std::cout<<"  Reading mesh: "<<config.mesh<<std::endl;
@@ -250,12 +226,17 @@ Piece::Piece(const Surface& config,const Processes& world,const Settings& settin
         segments_.push_back(std::move(segment));
     }
     const auto location=segments_.front().file->metadata().fields.front().location;
+    if (!config.sources.front().empty() && !wall_history(reference().kind))
+        throw FieldError(config.label+": sources requires an fwh_wall history");
     bool compact=false;
     for (size_t i=0;i<segments_.size();++i) {
         auto& segment=segments_[i];
         const auto& path=segment.path;
         const auto& metadata=segment.file->metadata();
         const auto& ref=segment.file->reference();
+        if (!(ref.motion==reference().motion) ||
+            ((wall_history(ref.kind) || wall_history(reference().kind)) && ref.kind!=reference().kind))
+            throw FieldError(path+": incompatible FW-H motion or wall history");
         if (metadata.fields.front().location!=location || ref.rho!=reference().rho ||
             ref.p!=reference().p || ref.perturbations!=reference().perturbations) throw FieldError(path+": incompatible history segments");
         compact=compact || ref.kind!=HistoryKind::Primitive;
@@ -273,24 +254,21 @@ Piece::Piece(const Surface& config,const Processes& world,const Settings& settin
             if (it==metadata.fields.end()) throw FieldError(path+": missing field "+name);
             segment.columns.push_back(static_cast<size_t>(it-metadata.fields.begin()));
         }
-        const double cutoff=i+1<segments_.size() ? segments_[i+1].first.second : std::numeric_limits<double>::infinity();
+        const auto* next=i+1<segments_.size()?&segments_[i+1]:nullptr;
         if (!world.rank) std::cout<<"  Indexing: "<<path<<std::endl;
         HistoryProgress progress(!world.rank,"Indexing",path);
-        segment.append_knots(knots_,cutoff,progress);
+        segment.append_times(times_,next,progress);
         progress.finish();
         if (!world.rank) std::cout<<"    Using "<<segment.frames<<"/"<<segment.file->frames()
-                                 <<" frames, t = ["<<segment.first.second<<", "<<knots_.back().time<<"]"<<std::endl;
+                                 <<" frames, t = ["<<segment.first.second<<", "<<times_.back()<<"]"<<std::endl;
     }
-    if (knots_.size()<3) throw FieldError(config.label+": at least three history samples are required");
-    for (size_t i=0;i+2<knots_.size();++i) {
-        auto& k=knots_[i];
-        k.inv01=1./(knots_[i+1].time-k.time);
-        k.inv12=1./(knots_[i+2].time-knots_[i+1].time);
-        k.inv02=1./(knots_[i+2].time-k.time);
-    }
+    if (times_.size()<4) throw FieldError(config.label+": cubic FW-H requires at least four history samples");
+    const auto& motion=reference().motion;
+    if (!world.rank) std::cout<<"    Motion: "<<(motion.attached() ? "rotation" : "stationary")
+                             <<", omega = "<<motion.omega<<std::endl;
     const size_t count=geometry.entity_count(location), ranks=static_cast<size_t>(world.size);
     if (!world.rank) std::cout<<"  Detected: "<<(location==FieldLocation::Cell ? "CELL" : "NODE")
-                             <<", points = "<<count<<", frames = "<<knots_.size()
+                             <<", points = "<<count<<", frames = "<<times_.size()
                              <<", rho_inf = "<<reference().rho<<", p_inf = "<<reference().p<<std::endl;
     const size_t rank=static_cast<size_t>(world.rank);
     const auto boundary=[&](size_t r){return (count/ranks)*r+std::min(count%ranks,r);};
@@ -298,15 +276,45 @@ Piece::Piece(const Surface& config,const Processes& world,const Settings& settin
     points_=quadrature(mesh.view(),config,location,begin_,boundary(rank+1),compact ? &orientation_ : nullptr);
 }
 
-void Piece::restrict_times(const Settings& settings,double& first,double& last) const {
-    for (const auto& mic:settings.microphones) for (const auto& point:points_) {
-        const double delay=propagation(settings.medium,mic-point.center).delay;
-        first=std::max(first,knots_.front().time+delay);
-        last=std::min(last,knots_.back().time+delay);
+// Ограничивает интервал наблюдений доступным диапазоном времени источников.
+void Piece::restrict_times(const Settings& settings,double& first,double& last) {
+    const auto& law=reference().motion;
+    const Knot initial{times_.front(),spin(law,times_.front()),{}};
+    const Knot final{times_.back(),spin(law,times_.back()),{}};
+    const auto& medium=settings.medium;
+    const double axial=dot3(medium.wind,law.axis);
+    const double transverse=coordinate_length(medium.wind-law.axis*axial);
+    const double min_speed=medium.sound-coordinate_length(medium.wind);
+    for (const auto& mic:settings.microphones) {
+        double low=std::numeric_limits<double>::infinity(),high=0.;
+        for (const auto& point:points_) {
+            double radius=0.;
+            auto start=point.center,finish=point.center;
+            if (law.attached()) {
+                start=position(law,initial,point.center);
+                finish=position(law,final,point.center);
+                radius=coordinate_length(cross3(law.axis,point.center-law.center));
+                // Дозвуковое движение относительно среды гарантирует единственность
+                // времени излучения во всех направлениях в течение полного оборота.
+                if (!(std::hypot(axial,transverse+radius*std::abs(law.omega))<medium.sound))
+                    throw FieldError("FW-H rotation requires subsonic panel motion relative to the medium");
+            }
+            const auto ray=propagation(medium,mic-start);
+            const auto end=law.attached() ? propagation(medium,mic-finish) : ray;
+            if (!std::isfinite(ray.inv_s) || !std::isfinite(end.inv_s) || !std::isfinite(ray.delay+end.delay))
+                throw FieldError("Microphone coincides with source or invalid distance");
+            first=std::max(first,initial.time+ray.delay);
+            last=std::min(last,final.time+end.delay);
+            const double margin=law.omega==0. ? 0. : 2.*radius/min_speed;
+            low=std::min(low,ray.delay-margin);
+            high=std::max(high,ray.delay+margin);
+        }
+        delays_.emplace_back(std::max(0.,low),high);
     }
 }
 
-size_t Piece::prepare_cache(size_t budget,size_t block,size_t workers) {
+// Распределяет бюджет в байтах между кэшами сегментов и возвращает занятый объём.
+size_t Piece::prepare_cache(size_t budget,size_t block,size_t workers,size_t frames) {
     // В AEROFH03/04 один сжатый блок содержит до 32768 строк одного поля.
     // Делители этой длины не пересекают лишних границ при частичном кэшировании.
     const size_t chunk=32768;
@@ -317,8 +325,9 @@ size_t Piece::prepare_cache(size_t budget,size_t block,size_t workers) {
     for (const auto& segment:segments_) if (segment.file->compressed()) {
         const auto precision=segment.file->metadata().fields.front().precision;
         const size_t stride=product(segment.columns.size(),precision==FieldPrecision::Float32 ? sizeof(float) : sizeof(double));
-        if (segment.frames>(budget-bytes)/stride) return 0;
-        bytes+=segment.frames*stride;
+        const size_t rows=std::min(frames,segment.frames);
+        if (stride>(budget-bytes)/rows) return 0;
+        bytes+=rows*stride;
     }
     if (bytes==scratch) return 0;
     size_t width=chunk;
@@ -327,7 +336,7 @@ size_t Piece::prepare_cache(size_t budget,size_t block,size_t workers) {
     width=std::min(width,points_.size());
     try {
         for (auto& segment:segments_) if (segment.file->compressed())
-            segment.cache.allocate(width,segment.frames,segment.columns.size(),
+            segment.cache.allocate(width,std::min(frames,segment.frames),segment.columns.size(),
                                    segment.file->metadata().fields.front().precision==FieldPrecision::Float32);
     } catch (const std::bad_alloc&) {
         for (auto& segment:segments_) segment.cache=HistoryCache{};
@@ -336,8 +345,9 @@ size_t Piece::prepare_cache(size_t budget,size_t block,size_t workers) {
     return width*bytes;
 }
 
+// Читает участок кадра и записывает подготовленные источники в выходной массив.
 void Piece::read_frame(FieldHistoryReader& file,const Segment& segment,size_t frame,const Medium& medium,
-                       size_t offset,size_t count,double* raw,Source* output) const {
+                       size_t offset,size_t count,const Knot& knot,double* raw,Source* output) const {
     const auto& ref=file.reference();
     const auto width=segment.columns.size();
     for (size_t c=0;c<width;++c)
@@ -347,15 +357,33 @@ void Piece::read_frame(FieldHistoryReader& file,const Segment& segment,size_t fr
         for (size_t c=0;c<width;++c) if (!std::isfinite(raw[c*count+i])) throw FieldError("Nonfinite surface field");
         const auto& area=points_[offset+i].area;
         auto& out=output[i];
-        if (ref.kind==HistoryKind::Primitive) {
+        if (ref.kind==HistoryKind::WallForce) {
+            // Сила стенки в исходных осях уже проинтегрирована по узловой площадке.
+            // Здесь меняется только знак при развороте нормалей и затем базис.
+            const double sign=thickness_ ? 0. : orientation_[offset+i];
+            out={0.,{{sign*raw[i],sign*raw[count+i],sign*raw[2*count+i]}}};
+        } else if (ref.kind==HistoryKind::Wall) {
+            // Нормаль уже направлена от тела к газу. Непроницаемость задаёт J=0.
+            out={0.,thickness_ ? Coordinate{} : area*raw[i]};
+        } else if (ref.kind==HistoryKind::Primitive) {
             const Coordinate v={{raw[count+i],raw[2*count+i],raw[3*count+i]}};
-            out=sources(raw[i],v,raw[4*count+i],area,medium.wind,ref.rho,ref.p,ref.perturbations);
+            if (ref.motion.attached())
+                out=moving_flux(raw[i],v,raw[4*count+i],area,dot3(ref.motion.velocity(points_[offset+i].center),area),ref.p);
+            else out=sources(raw[i],v,raw[4*count+i],area,medium.wind,ref.rho,ref.p,ref.perturbations);
         } else {
             const int sign=orientation_[offset+i];
             out.q=width==4 ? sign*raw[i] : 0.;
             for (size_t d=0;d<3;++d) out.b[d]=sign*raw[(width-3+d)*count+i];
-            if (ref.kind==HistoryKind::Flux) out=from_flux(out,area,medium.wind,ref.rho);
         }
+        if (ref.motion.attached()) {
+            const auto axis=ref.motion.axis;
+            out.b=knot.turn.apply(axis,out.b);
+            if (ref.kind!=HistoryKind::FixedNear && !loading_) {
+                const auto velocity=knot.turn.apply(axis,ref.motion.velocity(points_[offset+i].center));
+                out=moving_sources(out,knot.turn.apply(axis,area),velocity,medium.wind,ref.rho);
+            }
+        } else if (ref.kind==HistoryKind::Flux || (wall_history(ref.kind) && !loading_))
+            out=from_flux(out,area,medium.wind,ref.rho);
     }
 }
 
@@ -376,14 +404,18 @@ static void warm_history(const std::string& path,Progress& progress) {
     }
 }
 
-void Piece::read_sources(const Medium& medium,size_t offset,size_t count,Progress& progress,std::vector<Source>& samples) {
-    samples.resize(product(count,knots_.size()));
+// Загружает временной ряд источников для count точек со смещением offset.
+void Piece::read_sources(const Medium& medium,size_t offset,size_t count,Progress& progress,
+                         size_t first,size_t end,const Knot* knots,Source* samples) {
     size_t base=0,number=0;
     for (auto& segment:segments_) {
         ++number;
-        if (!offset && segment.slow_index) warm_history(segment.path,progress);
-        progress.reading(offset,number,segments_.size(),segment.path,0,segment.frames);
-        const int threads=static_cast<int>(segment.readers.size()+1);
+        if (base>=end) break;
+        if (base+segment.frames<=first) { base+=segment.frames; continue; }
+        const size_t from=std::max(first,base)-base;
+        const size_t until=std::min(end-base,segment.frames);
+        if (!from && !offset && segment.slow_index) warm_history(segment.path,progress);
+        const int threads=static_cast<int>(std::min(until-from,segment.readers.size()+1));
         const auto& mesh_hash=segment.file->metadata().mesh_sha256;
         size_t done=0;
         std::mutex reporting;
@@ -404,16 +436,16 @@ void Piece::read_sources(const Medium& medium,size_t offset,size_t count,Progres
                         throw FieldError(segment.path+": history changed after indexing");
                 }
                 std::vector<double> raw(product(segment.columns.size(),count)+segment.cache.width());
-                const size_t first=segment.frames*lane/threads;
-                const size_t end=segment.frames*(lane+1)/threads;
-                for (size_t j=first;j<end && !failed.load(std::memory_order_relaxed);) {
-                    const size_t batch=std::min<size_t>(32,end-j);
+                const size_t start=from+(until-from)*lane/threads;
+                const size_t stop=from+(until-from)*(lane+1)/threads;
+                for (size_t j=start;j<stop && !failed.load(std::memory_order_relaxed);) {
+                    const size_t batch=std::min<size_t>(32,stop-j);
                     for (size_t k=0;k<batch;++k,++j)
-                        read_frame(*reader,segment,j,medium,offset,count,raw.data(),samples.data()+(base+j)*count);
+                        read_frame(*reader,segment,j,medium,offset,count,knots[base+j-first],raw.data(),samples+(base+j-first)*count);
                     // Суммируем завершённые кадры даже после окончания работы первого потока.
                     std::lock_guard<std::mutex> lock(reporting);
                     done+=batch;
-                    progress.reading(offset,number,segments_.size(),segment.path,done,segment.frames);
+                    progress.reading(offset,number,segments_.size(),segment.path,from+done,segment.frames);
                 }
             } catch (...) {
                 if (!failed.exchange(true)) error=std::current_exception();
@@ -424,106 +456,203 @@ void Piece::read_sources(const Medium& medium,size_t offset,size_t count,Progres
     }
 }
 
+// Наблюдаемые индексы для пакета [a,b]. Ограничиваем поиск заведомыми
+// границами задержки, принадлежность конкретной площадке определяет Cursor.
+static Span reception(const std::vector<double>& times,double a,double b,std::pair<double,double> delay) {
+    const auto first=std::lower_bound(times.begin(),times.end(),a+delay.first);
+    const auto end=std::upper_bound(first,times.end(),b+delay.second);
+    return {size_t(first-times.begin()),size_t(end-times.begin())};
+}
+
+// Владелец группы на CPU последовательно суммирует площадки в своей строке.
+// Временами владеет пара (группа, микрофон), поэтому синхронизация внутри прохода не нужна.
+template<bool Moving>
+static void host_integrate(const Integral& in,size_t width,double* partial,double* pressure) {
+    const auto groups=group_count(in.count);
+    parallel_for(groups*in.microphones,[&](size_t task) {
+        const auto m=task/groups;
+        const auto range=in.ranges[m];
+        const size_t start=(task%groups)*group_size,stop=std::min(start+group_size,in.count);
+        auto* sum=partial+task*width;
+        std::fill_n(sum,range.end-range.first,0.);
+        for (size_t i=start;i<stop;++i) {
+            Cursor<Moving> cursor;
+            cursor.start(in,i,m);
+            for (size_t j=range.first;j<range.end;++j)
+                sum[j-range.first]+=cursor.value(in,in.times[j]);
+        }
+    },1);
+    parallel_for(in.microphones,[&](size_t m) {
+        const auto range=in.ranges[m];
+        for (size_t j=range.first;j<range.end;++j)
+            collect_groups(in,width,partial,pressure,m,j);
+    },1);
+}
+
+// Сначала перебираем интервалы эмиссии, затем блоки площадок. Соседние пакеты
+// перекрываются только по опорным кадрам. Каждым интервалом владеет ровно один пакет.
 void Piece::integrate(const Settings& s,const std::vector<double>& observations,int device,std::vector<double>& pressure,
-                      Progress& progress,const Processes& world) {
-    const size_t m=s.microphones.size();
-    // История большого куска читается пространственными блоками. На процесс
-    // одновременно нужен один блок источников и геометрии, независимо от площади поверхности.
+                      Progress& progress,const Processes& world,const std::string& source) {
+    thickness_=source=="thickness";
+    loading_=source=="loading";
+    if (points_.empty()) return;
+    const size_t m=s.microphones.size(),rows=product(m,observations.size());
+    const size_t intervals=times_.size()-1;
+    const size_t step=std::min<size_t>(256,intervals),capacity=std::min(step+3,times_.size());
+    std::vector<Knot> knots(capacity);
+    const size_t packets=1+(intervals-1)/step;
     size_t threads=1;
 #ifdef _OPENMP
     threads=static_cast<size_t>(omp_get_max_threads());
 #endif
     size_t workers=1;
     for (auto& segment:segments_) {
-        const size_t n=std::min(threads,segment.frames);
+        const size_t n=std::min(threads,std::min(segment.frames,capacity));
         segment.slow_index=segment.slow_index && world.size==1 && n>1 &&
                            segment.file->compressed() && segment.frames==segment.file->frames();
         segment.readers.resize(n-1);
         workers=std::max(workers,n);
     }
-    // Временные буферы потоков освобождаются до построения лучей.
-    const size_t width=sizeof(Source)*knots_.size()+std::max(sizeof(Ray)*m+5*sizeof(double),workers*5*sizeof(double));
-    const auto inv_step=static_cast<double>(knots_.size()-1)/(knots_.back().time-knots_.front().time);
-    const double* times=observations.data();
+    // Не резервируем полную историю микрофона для каждой группы. При очень малом dt
+    // делим диапазон прихода ещё раз на полосы и запускаем их в той же очереди.
+    size_t stride=1;
+    for (size_t a=0;a<intervals;a+=step) {
+        const size_t b=std::min(a+step,intervals);
+        for (const auto& delay:delays_) {
+            const auto span=reception(observations,times_[a],times_[b],delay);
+            stride=std::max(stride,std::min<size_t>(1024,span.end-span.first));
+        }
+    }
+    const size_t partial_width=product(m,stride);
+    const size_t per_point=product(capacity,sizeof(Source))+sizeof(Coordinate)+
+        product(workers,5*sizeof(double))+product(partial_width,sizeof(double))/group_size;
+    size_t cache_budget=0;
+    const size_t block=block_points(s,world,device,per_point,points_.size(),workers,progress,cache_budget);
+    const size_t blocks=1+(points_.size()-1)/block;
+    const size_t cached=prepare_cache(cache_budget,block,workers,capacity);
+    if (cached) progress.cache(cached);
+    const size_t scratch=product(group_count(block),partial_width);
+    std::vector<double> partial(device<0 ? scratch : 0);
+    std::vector<Coordinate> centers(block);
+    std::vector<Span> spans(m),ranges(m);
+    std::vector<Source> samples(product(block,capacity));
+    Integral data{};
+    data.motion=reference().motion;
+    data.medium=s.medium;
+    data.microphones=m;
+    data.times=observations.data();
+    data.mics=s.microphones.data();
+    data.points=centers.data();
+    data.ranges=ranges.data();
+    data.source=samples.data();
+    double* result=pressure.data();
+    double* sums=partial.data();
 #ifdef AERO_WITH_KOKKOS_GPU
-    gpu::DeviceArrays permanent;
-    permanent.device=device;
-    double* gpu_pressure=nullptr;
-    const Knot* gpu_knots=nullptr;
-    if (device>=0 && !points_.empty()) {
-        gpu_pressure=permanent.upload(pressure);
-        gpu_knots=permanent.upload(knots_);
-        times=permanent.upload(observations);
+    gpu::DeviceArrays storage;
+    storage.device=device;
+    Source* gpu_sources=nullptr;
+    Coordinate* gpu_centers=nullptr;
+    Span* gpu_ranges=nullptr;
+    Knot* gpu_knots=nullptr;
+    if (device>=0) {
+        result=storage.upload(pressure);
+        sums=storage.allocate<double>(scratch);
+        data.times=storage.upload(observations);
+        data.mics=storage.upload(s.microphones);
+        data.points=gpu_centers=storage.allocate<Coordinate>(block);
+        data.ranges=gpu_ranges=storage.allocate<Span>(m);
+        data.source=gpu_sources=storage.allocate<Source>(samples.size());
+        data.knots=gpu_knots=storage.allocate<Knot>(capacity);
     }
 #endif
-    size_t cache_budget=0;
-    const size_t block=block_points(s,world,device,width,points_.size(),workers,progress,cache_budget);
-    const size_t cached=prepare_cache(cache_budget,block,workers);
-    if (cached) progress.cache(cached);
     using Clock=std::chrono::steady_clock;
-    const bool pipeline=device>=0 && points_.size()>block;
+    const size_t jobs=product(packets,blocks);
+    const bool pipeline=device>=0 && jobs>1;
     double read_seconds=0.,wait_seconds=0.;
-    std::vector<Source> samples;
-    const auto read=[&](size_t offset,size_t count) {
+    // Для последнего короткого пакета сохраняем четыре опоры даже на одном интервале.
+    const auto left=[&](size_t a) { return std::min(a ? a-1 : 0,times_.size()-4); };
+    const auto right=[&](size_t a) { return std::min(a+step+2,times_.size()); };
+    // После выгрузки на GPU хостовый массив свободен для опережающего чтения.
+    // Если все точки помещаются в один блок, три соседних кадра переносим без чтения.
+    const auto read=[&](size_t job) {
         const auto start=Clock::now();
-        read_sources(s.medium,offset,count,progress,samples);
+        const size_t a=(job/blocks)*step,offset=(job%blocks)*block;
+        const size_t count=std::min(block,points_.size()-offset);
+        const size_t lo=left(a);
+        // На следующем пространственном блоке пакет тот же. Пока читатель готовит
+        // следующий пакет, GPU обращается только к своей копии узлов.
+        if (!offset) for (size_t j=lo;j<right(a);++j) {
+            Knot& k=knots[j-lo];
+            k.time=times_[j];
+            if (data.motion.attached()) k.turn=spin(data.motion,k.time);
+            else if (j+3<right(a)) k.inverse=spacing(k.time,times_[j+1],times_[j+2],times_[j+3]);
+        }
+        size_t keep=0;
+        if (blocks==1 && a) {
+            keep=right(a-step)-lo;
+            std::memmove(samples.data(),samples.data()+(lo-left(a-step))*count,keep*count*sizeof(Source));
+        }
+        read_sources(s.medium,offset,count,progress,lo+keep,right(a),knots.data()+keep,samples.data()+keep*count);
         read_seconds+=std::chrono::duration<double>(Clock::now()-start).count();
     };
-    // get() переносит ошибки чтения в основной поток. При исключении на GPU
-    // деструктор future дожидается чтения до уничтожения захваченных объектов.
     std::future<void> pending;
-    for (size_t offset=0;offset<points_.size();offset+=block) {
-        const size_t count=std::min(block,points_.size()-offset);
+    for (size_t job=0;job<jobs;++job) {
+        const size_t a=(job/blocks)*step,b=std::min(a+step,intervals);
+        const size_t offset=(job%blocks)*block;
         const auto start=Clock::now();
         if (pending.valid()) pending.get();
-        else read(offset,count);
+        else read(job);
         wait_seconds+=std::chrono::duration<double>(Clock::now()-start).count();
-        progress.integrating(offset,count);
-        std::vector<Ray> rays(product(count,m));
-        parallel_for(rays.size(),[&](size_t j) {
-            rays[j]=propagation(s.medium,s.microphones[j/count]-points_[offset+j%count].center);
-        });
-        const size_t rows=observations.size()*m;
-        Integral integral{samples.data(),rays.data(),knots_.data(),knots_.size(),count,m,times,inv_step,Term::Total};
+        data.count=std::min(block,points_.size()-offset);
+        data.frames=right(a)-left(a);
+        data.begin=a-left(a);
+        data.end=b-left(a);
+        data.final=b==intervals;
+        progress.integrating(offset,data.count);
+        if (!offset) {
+            for (size_t mi=0;mi<m;++mi)
+                spans[mi]=reception(observations,times_[a],times_[b],delays_[mi]);
+        }
+        if (blocks!=1 || !job) for (size_t i=0;i<data.count;++i) centers[i]=points_[offset+i].center;
 #ifdef AERO_WITH_KOKKOS_GPU
         if (device>=0) {
-            gpu::DeviceArrays tile;
-            tile.device=device;
-            integral.source=tile.upload(samples);
-            integral.rays=tile.upload(rays);
-            integral.knots=gpu_knots;
-#ifndef AERO_WITH_HIP
-            const size_t next=offset+count;
-            if (next<points_.size()) {
-                // После завершения копирования CUDA читает только данные tile.
-                // Освобождаем лучи и повторно используем samples на CPU.
-                const auto error=cudaDeviceSynchronize();
-                if (error!=cudaSuccess)
-                    throw FieldError(std::string("FW-H upload: ")+cudaGetErrorString(error));
-                std::vector<Ray>().swap(rays);
-                pending=std::async(std::launch::async,read,next,std::min(block,points_.size()-next));
+            if (!offset) gpu::checked(gpu::copy(gpu_knots,knots.data(),data.frames*sizeof(Knot),gpu::Copy::ToDevice));
+            if (blocks!=1 || !job) gpu::checked(gpu::copy(gpu_centers,centers.data(),data.count*sizeof(Coordinate),gpu::Copy::ToDevice));
+            gpu::checked(gpu::copy(gpu_sources,samples.data(),data.frames*data.count*sizeof(Source),gpu::Copy::ToDevice));
+            if (job+1<jobs) {
+                gpu::checked(gpu::wait_all(),"FW-H upload: ");
+                pending=std::async(std::launch::async,read,job+1);
             }
+        } else
+#endif
+            data.knots=knots.data();
+        for (size_t shift=0;;shift+=stride) {
+            size_t width=0;
+            for (size_t mi=0;mi<m;++mi) {
+                const auto span=spans[mi];
+                const size_t first=std::min(span.first+shift,span.end);
+                ranges[mi]={first,std::min(span.end,first+stride)};
+                width=std::max(width,ranges[mi].end-first);
+            }
+            if (!width) break;
+#ifdef AERO_WITH_KOKKOS_GPU
+            if (device>=0) gpu::checked(gpu::copy(gpu_ranges,ranges.data(),m*sizeof(Span),gpu::Copy::ToDevice));
 #endif
             for (size_t t=0;t<s.terms.size();++t) {
-                integral.term=s.terms[t];
-                device_work::check(aero_fwh_integrate(device,integral,rows,gpu_pressure+t*rows));
-            }
-            progress.integrated(offset+count);
-            continue;
-        }
+                data.term=s.terms[t];
+                double* table=result+t*rows;
+#ifdef AERO_WITH_KOKKOS_GPU
+                if (device>=0) device_work::check(aero_fwh_integrate(device,data,width,sums,table));
+                else
 #endif
-        parallel_for(pressure.size(),[&](size_t entry) {
-            auto selected=integral;
-            selected.term=s.terms[entry/rows];
-            const auto row=entry%rows;
-            double sum=0.;
-            for (size_t i=0;i<count;++i) sum+=selected.contribution(row,i);
-            pressure[entry]+=sum;
-        },1);
-        progress.integrated(offset+count);
+                if (data.motion.attached()) host_integrate<true>(data,width,sums,table);
+                else host_integrate<false>(data,width,sums,table);
+            }
+        }
+        progress.integrated((job+1)*points_.size()/jobs);
     }
 #ifdef AERO_WITH_KOKKOS_GPU
-    if (gpu_pressure) gpu::checked(gpu::copy(pressure.data(),gpu_pressure,pressure.size()*sizeof(double),gpu::Copy::ToHost));
+    if (device>=0) gpu::checked(gpu::copy(pressure.data(),result,pressure.size()*sizeof(double),gpu::Copy::ToHost));
 #endif
     for (auto& segment:segments_) {
         segment.readers.clear();

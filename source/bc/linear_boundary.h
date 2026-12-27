@@ -1,7 +1,7 @@
 #ifndef AERO_LINEAR_BOUNDARY_H
 #define AERO_LINEAR_BOUNDARY_H
 #include "bc.h"
-#include "../eulersolver/linear_euler.h"
+#include "../riemannsolver/linear_euler.h"
 namespace aero {
 namespace bc_detail {
 // На сверхзвуковом входе правило может назначить каждую компоненту независимо.
@@ -56,7 +56,7 @@ AERO_HOST_DEVICE inline bool linear_boundary_flux(const LinearFace& face, Bounda
         const FreeBoundaryRules* table, const double* inside, const double* initial,
         bool homogeneous, EulerFluxResult& out) {
     const unsigned d = face.dim;
-    if (solid_wall(patch.type())) {
+    if (impermeable(patch.type())) {
         // Неподвижная стенка исключает нормальное движение. Остаётся сила давления.
         for (unsigned k = 0; k < d + 2; ++k) out.flux[k] = 0.;
         for (unsigned j = 0; j < d; ++j) out.flux[j + 1] = inside[d + 1] * face.normal[j] / face.gas.rho;

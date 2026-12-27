@@ -2,7 +2,7 @@
 #include "../implicit/linear_iteration_report.h"
 #include "flow_values.h"
 #include <ctime>
-#include "../eulersolver/euler.h"
+#include "../riemannsolver/euler.h"
 #include "../parallel/parallel_for.h"
 #include <algorithm>
 #include <cmath>
@@ -33,6 +33,19 @@ std::string local_date_time(std::time_t timestamp) {
 void FlowSummary::add_squares(long double scale, long double weight) {
     if (scale != 0)
         diagnostic::add_scaled_square(scale, weight, rate_scale, scaled_squares);
+}
+// Добавляет в отчёт значения узла и изменение энергии за принятый шаг. И штатный
+// решатель, и PG используют те же компоненты, что и при записи узлового поля.
+void FlowSummary::add_node(unsigned dim, const double* q, double gamma, std::size_t i,
+                           const LinearBackground& background, double volume_i, double previous) {
+    const auto sampled = output_values(dim, q, gamma, i, background);
+    for (unsigned k = 0; k < dim + 3; ++k) {
+        const double value = sampled[diagnostic::report_column(dim, k)];
+        FlowRange& s = field[k];
+        diagnostic::accumulate_column(value, volume_i, s.low, s.high, s.integral);
+    }
+    const long double delta = static_cast<long double>(sampled[diagnostic::Energy]) - previous;
+    add_squares(std::abs(delta), volume_i);
 }
 // Объединяет диапазоны и масштабированные нормы локальных отчётных данных.
 void FlowSummary::merge(const FlowSummary& other, unsigned fields) {
@@ -135,16 +148,7 @@ FlowSummary Report::measure_values(std::uint64_t step, const double* u) {
             const auto end = std::min((b + 1) * chunk, volumes_.size());
             for (std::size_t i = b * chunk; i < end; ++i) {
                 const double* q = u + i * width;
-                // Одинаковое представление для таблицы и снимков на диске.
-                const auto sampled = output_values(dimension_, q, gamma_, i, background_);
-                for (unsigned k = 0; k < fields; ++k) {
-                    const double value = sampled[diagnostic::report_column(dimension_, k)];
-                    FlowRange& s = block.field[k];
-                    diagnostic::accumulate_column(value,volumes_[i],s.low,s.high,s.integral);
-                }
-                // Сравниваем энергию с началом того же принятого шага. Вес узла равен его контрольному объёму.
-                const long double delta = static_cast<long double>(sampled[diagnostic::Energy]) - previous_energy_[i];
-                block.add_squares(std::abs(delta), volumes_[i]);
+                block.add_node(dimension_, q, gamma_, i, background_, volumes_[i], previous_energy_[i]);
             }
         },
         2);
@@ -195,10 +199,15 @@ void write_flow_summary(const FlowSummary& total, std::uint64_t step, double tim
     if (details.edge_ratio_limit > 0.)
         table << "LTS edge ratio  " << details.edge_ratio_before << " -> " << details.edge_ratio_after
               << "    limit = " << details.edge_ratio_limit << '\n';
-    if (details.max_iterations)
+    if (details.max_iterations) {
+        // В steady после отдельной коррекции SA общий допуск может быть не выполнен,
+        // хотя газовые поправки завершились до достижения лимита Ньютона.
         table << "Newton         " << details.iterations << '/' << details.max_iterations
-              << " iterations    relative residual = " << details.newton_residual
-              << (details.newton_residual <= details.newton_tol ? "  [OK]\n" : "  [ITERATION LIMIT]\n");
+              << " iterations    relative residual = " << details.newton_residual;
+        if (details.newton_residual <= details.newton_tol) table << "  [OK]\n";
+        else if (details.iterations >= details.max_iterations) table << "  [ITERATION LIMIT]\n";
+        else table << "  [TOLERANCE NOT MET]\n";
+    }
     if (details.solver_max_iter) {
         table << "BiCGSTAB       ";
         implicit::write_linear_iterations(table, details.correction_iterations, details.solver_max_iter);

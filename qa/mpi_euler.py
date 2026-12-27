@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import shutil
 
-from mpi_geometry import run
+from mpi_geometry import run, tilt_mesh
 from run import nodes, read_snapshot, settings
 
 
@@ -175,10 +175,16 @@ def check_mp_alpha(aero, case, launcher, ranks, overrides):
             if time == "steady":
                 options.extend(["implicit:steady_tol=0.9", "implicit:steady_max_steps=25"])
             target = case / f"alpha-{reconstruction}-{time}"
-            log = launch(aero, case, target, launcher, ranks, *overrides, *options)
-            actual = re.search(r"(?m)^MP alpha = (\S+)", log)
-            if not actual or measurements.compare(float(actual[1]), "!=", alpha) or "Completed " not in log:
-                raise AssertionError(f"Wrong MP alpha for {reconstruction}, {time}, CFL={cfl}")
+            launch(aero, case, target, launcher, ranks, *overrides, *options)
+            # В общем stdout mpiexec может вставить диагностику между частями
+            # одной строки. Читаем запись того же запуска с нулевого ранга.
+            log = (target / "aero.log").read_text(encoding="utf-8", errors="replace")
+            settings = log.partition("Run settings\n")[2].partition("Output zones =")[0]
+            actual = re.findall(r"(?m)^mp_alpha = (\S+)$", settings)
+            if (len(actual) != 1 or measurements.compare(float(actual[0]), "!=", alpha)
+                    or log.count("mp_alpha = ") != 1 or re.search(r"(?m)^MP alpha =", log) or "Completed " not in log):
+                raise AssertionError(f"Wrong MP alpha for {reconstruction}, {time}, CFL={cfl}, "
+                                     f"expected {alpha}, got {actual}\n{log[-400:]}")
     print(f"OK MP5 and MPWENO5 alpha for five time schemes on {ranks} ranks")
 
 
@@ -207,6 +213,7 @@ def check_steady(aero, case, launcher, ranks, overrides, coords, names):
         target = case / "steady-absolute"
         abs_log = launch(aero, case, target, launcher, ranks, *overrides, *options, absolute,
                          "implicit:steady_tol=" + repr(initial_rate * .5), "implicit:steady_max_steps=100")
+        # Выбирает из журнала последнее значение указанного критерия.
         def last(log, criterion):
             rows = list(report_rows(log, r"^Steady\s+" + criterion + r" residual = (\S+)"))
             # В таблице семь значащих цифр. Для строгой сверки критериев
@@ -294,13 +301,7 @@ def verify(
         (case / "implicit.txt").write_text(config, encoding="utf-8")
     native = case / "grid.mesh"
     if dim == 2:
-        words = native.read_text().split()
-        xyz = [words.index(axis) + 1 for axis in "XYZ"]
-        count = int(words[words.index("COUNTS") + 1])
-        for i in range(count):
-            x, y = (float(words[j + i]) for j in xyz[:2])
-            words[xyz[2] + i] = repr(0.25 * x + 0.5 * y)
-        native.write_text(" ".join(words))
+        tilt_mesh(native)
     coords = nodes(native, dim)
     names = ["rho", *("u" + c for c in "xyz"[:dim]), "p", "E"]
     options = settings(case / "main.txt")
@@ -308,7 +309,7 @@ def verify(
         mesh="grid.mdec",
         reconstruction=reconstruction,
         reconstruction_variables=variables,
-        euler_solver=flux,
+        riemann_solver=flux,
         time_scheme=scheme,
         final_time=str(final),
         report_every=20 if title == "sod" else 1,
@@ -357,10 +358,10 @@ def verify(
     ranks_to_test = (4,) if empty else (1, 2, 4)
     if devices:
         ranks_to_test = (len(devices),)
-        (case / "cuda.txt").write_text("devices=" + ",".join(map(str, devices)))
+        (case / "gpu.txt").write_text("devices=" + ",".join(map(str, devices)))
     for ranks in ranks_to_test:
         target = case / f"out-{ranks}"
-        overrides = ("main:backend=cuda",) if devices else ()
+        overrides = ("main:backend=gpu",) if devices else ()
         actual = launch(aero, case, target, launcher, ranks, *overrides)
         if scheme in ("bdf1","bdf2"):
             pattern = r"^Newton\s+\d+/\d+ iterations\s+relative residual = (\S+)\s+\[OK\]$"
@@ -456,7 +457,9 @@ def verify(
             raise AssertionError(f"{scheme} did not publish the final field after limited Newton steps:\n{log}")
     if empty:
         command = [launcher, "-n", 4, aero, f"--input={case}", f"--output={case / 'missing-init'}"]
-        (case / "init.txt").write_text("initial_type file\npath missing.fields\n")
+        # Указываем корректное имя поля, чтобы проверить коллективную ошибку
+        # открытия снимка, включая ранги без собственных узлов.
+        (case / "init.txt").write_text("initial_type file\npath missing.fields\nfield U\n")
         rejected = run(command, success=False)
         if "Cannot open fields for reading" not in rejected:
             raise AssertionError(rejected)

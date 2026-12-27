@@ -1,6 +1,7 @@
 #ifndef AERO_IMPLICIT_CSGS_ORDER_H
 #define AERO_IMPLICIT_CSGS_ORDER_H
 #include "csgs_sweep.h"
+#include "../parallel/parallel_for.h"
 #include <algorithm>
 #include <numeric>
 #include <utility>
@@ -8,6 +9,13 @@
 
 namespace aero {
 namespace implicit {
+// Данные предыдущей жадной раскраски. Узлы пронумерованы по блокам,
+// собственные строки каждого блока идут до строк следующего блока.
+struct CsgsColors {
+    const std::vector<MeshIndex>* blocks=nullptr; // Неизменные границы нумерации узлов.
+    std::vector<MeshIndex> colors; // Цвета собственных строк в порядке до упаковки.
+    std::vector<unsigned char> incoming; // Были столбцы из более ранних блоков на прошлом угле.
+};
 // Порядок зависит только от связности. Строим его один раз для всех шагов Ньютона.
 // На GPU offsets ограничивают цвета, на CPU — независимые подобласти потоков.
 struct CsgsOrder {
@@ -18,14 +26,14 @@ struct CsgsOrder {
     std::vector<MeshIndex> domain;      // Номер участка CPU. На GPU весь ранг образует один участок.
     // Строит порядок строк для последовательных или раскрашенных проходов CSGS.
     CsgsOrder(MeshIndex nodes, const std::vector<MeshIndex>& rows, const std::vector<MeshIndex>& columns,
-              bool gpu, MeshIndex workers) {
+              bool gpu, MeshIndex workers,CsgsColors* cache=nullptr) {
         const MeshIndex count = rows.size() - 1;
         row_of_node.assign(nodes, count);
         for (MeshIndex i = 0; i < count; ++i)
             row_of_node[columns[rows[i]]] = i;
         position.resize(count);
         if (gpu)
-            color(rows, columns);
+            color(rows, columns,cache);
         else
             partition(rows, columns, workers);
         for (MeshIndex i = 0; i < count; ++i)
@@ -35,10 +43,37 @@ struct CsgsOrder {
   private:
     // Жадная раскраска: запрещаем цвета ранее обработанных соседей. Номер
     // текущей строки служит меткой и избавляет от очистки массива для каждого узла.
-    void color(const std::vector<MeshIndex>& rows, const std::vector<MeshIndex>& columns) {
+    void color(const std::vector<MeshIndex>& rows, const std::vector<MeshIndex>& columns,CsgsColors* cache) {
         const auto n = position.size();
-        std::vector<MeshIndex> marks, colors(n);
+        std::vector<MeshIndex> marks, temporary;
+        auto& colors=cache ? cache->colors : temporary;
+        const bool reuse=cache && colors.size()==n && cache->incoming.size()==n;
+        colors.resize(n);
+        if (cache) cache->incoming.resize(n);
+        MeshIndex block=0;
+        bool changed=false;
         for (MeshIndex row = 0; row < n; ++row) {
+            if (cache) {
+                const auto& limits=*cache->blocks;
+                while (columns[rows[row]]>=limits[block+1]) { ++block; changed=false; }
+                // За диагональю столбцы отсортированы. Учитываем как появление,
+                // так и исчезновение контакта с более ранним блоком. Хвост MPI
+                // и более поздние строки не влияют на выбор цвета этой строки.
+                const auto first=rows[row]+1;
+                const bool incoming=first<rows[row+1] && columns[first]<limits[block];
+                bool dirty=!reuse || incoming || cache->incoming[row];
+                cache->incoming[row]=incoming;
+                // До упаковки position свободен. Метка меняется только при
+                // действительной смене цвета, поэтому цепочка обрывается сама.
+                if (!dirty && changed) for (auto k=first;k<rows[row+1];++k) {
+                    const auto other=row_of_node[columns[k]];
+                    if (other<row && position[other]) { dirty=true; break; }
+                }
+                if (!dirty) {
+                    if (colors[row]>=marks.size()) marks.resize(colors[row]+1,n);
+                    continue;
+                }
+            }
             for (MeshIndex p = rows[row] + 1; p < rows[row + 1]; ++p) {
                 const auto other = row_of_node[columns[p]];
                 if (other < row) marks[colors[other]] = row;
@@ -47,6 +82,7 @@ struct CsgsOrder {
             while (c < marks.size() && marks[c] == row)
                 ++c;
             if (c == marks.size()) marks.push_back(n);
+            if (reuse && c!=colors[row]) { position[row]=1; changed=true; }
             colors[row] = c;
         }
         offsets.assign(marks.size() + 1, 0);
@@ -105,7 +141,22 @@ struct CsgsOrder {
             const auto a = rows[i + 1] - rows[i], b = rows[j + 1] - rows[j];
             return a == b ? i < j : a < b;
         };
-        std::sort(roots.begin(), roots.end(), degree_order);
+        // На CPU любое изменение степени может поменять корень обхода
+        // Катхилла–Макки. Воспроизводим полный порядок по степени и номеру
+        // подсчётом в ещё свободном sequence. Удалённых столбцов MPI иногда
+        // больше, чем собственных строк, тогда остаётся обычная сортировка.
+        sequence.assign(n,0);
+        bool bounded=true;
+        for (auto row:roots) {
+            const auto degree=rows[row+1]-rows[row]-1;
+            if (degree>=n) { bounded=false; break; }
+            ++sequence[degree];
+        }
+        if (bounded) {
+            std::partial_sum(sequence.begin(),sequence.end(),sequence.begin());
+            for (auto i=n;i>0;--i) roots[--sequence[rows[i]-rows[i-1]-1]]=i-1;
+        } else std::sort(roots.begin(), roots.end(), degree_order);
+        sequence.clear();
         std::vector<bool> seen(n, false);
         for (auto root : roots) {
             if (seen[root]) continue;
@@ -113,7 +164,8 @@ struct CsgsOrder {
             sequence.push_back(root);
             seen[root] = true;
             while (head < sequence.size()) {
-                const auto row = sequence[head++], first = sequence.size();
+                const auto row = sequence[head++];
+                const auto first = sequence.size();
                 for (MeshIndex p = rows[row] + 1; p < rows[row + 1]; ++p) {
                     const auto j = row_of_node[columns[p]];
                     if (j == n || seen[j]) continue;
@@ -147,18 +199,18 @@ struct CsgsLayout {
     // Строит порядок строк и границы групп для проходов CSGS.
     void build(const CsgsOrder& order, const std::vector<MeshIndex>& starts,
                const std::vector<MeshIndex>& columns, bool gpu) {
-        const auto n=order.sequence.size();
+        const MeshIndex n=order.sequence.size();
         rows.assign(n, CsgsRow{});
         // Определяет проход CSGS, к которому относится зависимость строки.
         const auto pass_for=[&](MeshIndex row, MeshIndex other, MeshIndex index) {
             return other<n && (order.domain.empty() || order.domain[row]==order.domain[other]) &&
                    order.position[other]<index ? 0u : 1u;
         };
-        for (MeshIndex i=0;i<n;++i) {
+        parallel_for(n,[&](MeshIndex i) {
             const auto row=order.sequence[i];
             for (auto p=starts[row]+1;p<starts[row+1];++p)
                 ++rows[i].count[pass_for(row,order.row_of_node[columns[p]],i)];
-        }
+        });
         // Для сильно неоднородного графа оставляем компактное хранение без
         // заполнителей. Допустимая добавка памяти для раскладки GPU — до половины числа связей.
         const auto offsets=[&](unsigned stride) {
@@ -179,7 +231,7 @@ struct CsgsLayout {
         if (lanes>1 && size>entries+entries/2) { lanes=1; size=offsets(lanes); }
         source.assign(size,static_cast<MeshIndex>(-1));
         neighbours.resize(size);
-        for (MeshIndex i=0;i<n;++i) {
+        parallel_for(n,[&](MeshIndex i) {
             const auto row=order.sequence[i];
             MeshIndex next[]={rows[i].first[0],rows[i].first[1]};
             for (auto p=starts[row]+1;p<starts[row+1];++p) {
@@ -190,7 +242,7 @@ struct CsgsLayout {
                 neighbours[pos]=local ? 2*other : 2*node+1;
                 pos+=lanes;
             }
-        }
+        });
     }
 };
 }

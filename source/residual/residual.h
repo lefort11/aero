@@ -1,33 +1,33 @@
 #ifndef AERO_RESIDUAL_H
 #define AERO_RESIDUAL_H
 
-#include "../eulersolver/linear_euler.h"
-#include "../parallel/modules.h"
-#ifdef AERO_HAS_VISCOSITY
+#include "../riemannsolver/linear_euler.h"
 #include "../viscosity/transport.h"
-#endif
+#include "../viscosity/wall.h"
 
 namespace aero {
 namespace implicit { class SpatialJacobian; }
 namespace residual_detail { struct Geometry; }
-enum class ResidualVariables { Conservative, Characteristic, Flux, CharacteristicFlux };
-enum class ResidualSolver { Roe, LocalLF };
+enum class ResidualVariables : unsigned char { Conservative, Characteristic, Flux, CharacteristicFlux };
+enum class ResidualSolver : unsigned char { Roe, LocalLF };
 // Параметры потоков, реконструкции, вязкости и фонового состояния.
 struct ResidualOptions {
-#ifdef AERO_HAS_VISCOSITY
     const viscosity::Row* diffusion = nullptr; // Интегральный вклад AES в невязку каждого узла.
-    const unsigned char* wall = nullptr; // У неподвижной стенки компоненты импульса закреплены.
-#endif
+    const unsigned char* wall = nullptr; // Маска узлов прилипания.
+    viscosity::WallData motion{}; // Кинематика и тепловые связи закреплённых узлов.
+    // Возвращает ограничения узла i в базисе газа.
+    AERO_HOST_DEVICE viscosity::WallState wall_state(MeshIndex i,unsigned d) const {return motion.at(wall,i,d);}
     LinearBackground background; // Параметры линейных уравнений, общие для всех граней.
     // Переменные для реконструкции на площадке.
     ResidualVariables variables;
     // Численный поток для задачи Римана.
     ResidualSolver solver;
+    bool retry_nonphysical = false; // Активный откат сам собирает номера всех отказавших узлов.
+    double turkel_min_mach = 0.; // Нижняя граница β, безразмерная. Ноль отключает Turkel.
     double entropy_fix = 0.; // Ноль сохраняет исходные модули собственных значений Роу.
     double upw_coeff = 1; // Вес EBR в реконструкции и множитель диссипации LF/Roe. Оценка CFL полная.
     // Показатель адиабаты газа.
     double gamma;
-    bool retry_nonphysical = false; // Активный откат сам собирает номера всех отказавших узлов.
     double mp6_hybrid = 0; // Доля ограниченной центральной поправки на полном MP-шаблоне.
     // Допустимые отношения величин на грани к узловым значениям.
     double trace_ratio_min, trace_ratio_max;

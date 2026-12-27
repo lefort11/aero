@@ -7,8 +7,8 @@
 #include "../parallel/upload_compact.h"
 #include "flux_cfl.h"
 #include "../../tests/test_checks.h"
-#include "../eulersolver/roe.h"
-#include "../eulersolver/lax_friedrichs.h"
+#include "../riemannsolver/roe.h"
+#include "../riemannsolver/lax_friedrichs.h"
 #ifndef AERO_RESIDUAL_NO_TIME_TEST
 #include "../timestep/timestep.h"
 #include "../explicit/explicit.h"
@@ -136,9 +136,9 @@ void signed_surface_balance() {
 void mixed_face_list(int device) {
     using namespace residual_detail;
     const Surface surfaces[] = {
-        {0, 1, 0, {2, 0, 0}, 2, 1, 0},  // Ребро входит в список.
-        {0, 1, 0, {1, 0, 0}, 1, 1, 0},  // Ребро пропускаем.
-        {0, 0, 0, {-3, 0, 0}, 3, 1, 0}  // Нормаль стенки направлена против оси x.
+        {0, 1, 0, {2, 0, 0}, 2, 1, 0,0},  // Ребро входит в список.
+        {0, 1, 0, {1, 0, 0}, 1, 1, 0,0},  // Ребро пропускаем.
+        {0, 0, 0, {-3, 0, 0}, 3, 1, 0,0}  // Нормаль стенки направлена против оси x.
     };
     const MeshIndex selected[] = {2, 0};
     const BoundaryConfig wall;
@@ -389,12 +389,10 @@ void local_steady_cfl() {
     const MeshIndex owned[] = {1,0};
     double dt[2]{};
     double expected_gas = 1.;
-#ifdef AERO_HAS_VISCOSITY
     viscosity::Row diffusion[2]{};
     diffusion[0].cfl_rate = 2.;
     grid.options.diffusion = diffusion;
     expected_gas = .5;
-#endif
     const FluxCfl coupled(grid,flux,volumes,owned,2,sa_rate);
     LocalSteadySteps steps{coupled,1.,{},dt,{},false};
     StepRange range;
@@ -496,14 +494,12 @@ void adaptive_steady_step() {
     after[4] = 1.; after[5] = .024; after[6] = .032; after[7] = 2.+.5*.04*.04;
     expect(2./std::sqrt(2.),"velocity change is scaled by sound speed");
     after[5] = after[6] = 0.; after[7] = 2.;
-#ifdef AERO_HAS_TURBULENCE
     double old_sa[] = {0.,0.}, new_sa[] = {0.,.02};
     turbulence::View::Material material[2]{};
     material[1].nu = .1;
     step.old_sa = old_sa; step.sa = new_sa; step.material = material;
     expect(1.,"SA uses molecular viscosity at zero working viscosity");
     step.sa = nullptr;
-#endif
     step.ceiling = 1.; step.fraction = .5;
     expect(1.,"after retry the accepted shortened step is retained");
     // У линеаризованных уравнений нулевые пульсации допустимы. Масштабы задаёт фон.
@@ -567,7 +563,7 @@ void first_order_side_flux() {
     Geometry g{};
     g.dim = 2;
     g.options = residual_options("characteristic", "roe", 1.4);
-    Surface face = {0, 1, 0, {1., 0., 0.}, 1., 0, 0};
+    Surface face = {0, 1, 0, {1., 0., 0.}, 1., 0, 0,0};
     const double u[] = {1., .2, .04, 3., 1.1, .15, -.05, 3.1};
     euler_detail::InterfaceGas base;
     require(edge_gas(g, 0, face, u, u+4, base), "valid nodal gas");
@@ -599,7 +595,7 @@ void basis_test() {
         residual_detail::Geometry grid{};
         grid.dim = d;
         grid.options = residual_options("characteristic","roe",gamma_gas);
-        const residual_detail::Surface face{0,1,0,{dir[0],dir[1],dir[2]},1.,0,0};
+        const residual_detail::Surface face{0,1,0,{dir[0],dir[1],dir[2]},1.,0,0,0};
         euler_detail::InterfaceGas nodal_gas;
         require(residual_detail::edge_gas(grid,0,face,left,right,nodal_gas),"nodal Roe state");
         residual_detail::EdgeTraces traces{};
@@ -846,7 +842,7 @@ void edge_modes(int device) {
 // восемь строк, в которых центральная и обе ближние явно записаны дважды.
 void shared_characteristic_mp5() {
     using namespace residual_detail;
-    const Surface face{2,3,0,{1./3.,2./3.,2./3.},1.,0,0};
+    const Surface face{2,3,0,{1./3.,2./3.,2./3.},1.,0,0,0};
     const TwoNodeSlope shared[] = {{2,3,1.},{1,2,.8},{3,4,1.2},{0,1,.75},{4,5,.9}};
     const TwoNodeSlope separate[] = {shared[0],shared[1],shared[2],shared[3],
                                       shared[0],shared[2],shared[1],shared[4]};
@@ -878,11 +874,11 @@ void shared_characteristic_mp5() {
 }
 
 // Считаем фактически собранные строки до применения ограничителя.
-struct SlopeCountingReader : residual_detail::Reader {
+struct SlopeCountingReader : residual_detail::GasFieldReader {
     unsigned& count; // Число проекций в текущем вызове реконструкции.
     // Сохраняет базовый способ чтения газа и внешний счётчик проекций.
-    SlopeCountingReader(const residual_detail::Reader& reader, unsigned& calls)
-        : residual_detail::Reader(reader), count(calls) {}
+    SlopeCountingReader(const residual_detail::GasFieldReader& reader, unsigned& calls)
+        : residual_detail::GasFieldReader(reader), count(calls) {}
 };
 // Учитывает очередную проекцию и передаёт наклон штатному обработчику.
 bool project_slope(const SlopeCountingReader& r, bool characteristic, double* slope) {
@@ -890,9 +886,10 @@ bool project_slope(const SlopeCountingReader& r, bool characteristic, double* sl
     return residual_detail::project_slope(r,characteristic,slope);
 }
 
+// Сравнивает следы MPWENO при повторном использовании общих данных.
 void shared_mpweno_traces() {
     using namespace residual_detail;
-    const Surface face{2,3,0,{1.,.5,-.75},1.,0,0};
+    const Surface face{2,3,0,{1.,.5,-.75},1.,0,0,0};
     // Дальняя левая строка использует три опоры, остальные — взвешенные двухузловые разности.
     const ReconstructionIndex owners[]={2,3}, offsets[]={0,2,4,6,9,11,13,15,17};
     const ReconstructionIndex nodes[]={2,3, 1,2, 3,4, 0,1,2, 2,3, 3,4, 1,2, 4,5};
@@ -1025,7 +1022,7 @@ void compact_geometry_indices() {
         require(bool(incidence.narrow)==!excess && incidence[0].encoded==value,
                 "oriented face includes orientation bit in width check");
         for (unsigned field=0;field<3;++field) {
-            Surface surface{last,last,last,{-.0,.125,-2.75},3.125,3,1};
+            Surface surface{last,last,last,{-.0,.125,-2.75},3.125,3,1,2};
             (field==0 ? surface.begin : field==1 ? surface.end : surface.patch)=value;
             const auto table=upload_records<Surface32>(memory,1,&surface);
             const auto copy=table[0];
@@ -1035,9 +1032,8 @@ void compact_geometry_indices() {
                 require(double_bits(copy.area[d])==double_bits(surface.area[d]),"packed surface area bits");
             require(double_bits(copy.measure)==double_bits(surface.measure) &&
                     copy.use_nodal_traces==surface.use_nodal_traces &&
-                    copy.outside_zone==surface.outside_zone,"packed surface metadata");
+                    copy.outside_zone==surface.outside_zone && copy.sector==surface.sector,"packed surface metadata");
         }
-#ifdef AERO_HAS_VISCOSITY
         for (unsigned field=0;field<3;++field) {
             viscosity::Cell cell{};
             cell.count=8; cell.inverse_count=.125;
@@ -1060,7 +1056,6 @@ void compact_geometry_indices() {
             require(bool(slices.narrow)==!excess && decoded.node==slice.node &&
                     decoded.first==slice.first && decoded.end==slice.end,"gradient slice width");
         }
-#endif
     }
     StencilTestStorage empty;
     require(!upload_indices(empty,0,static_cast<const MeshIndex*>(nullptr)) &&
@@ -1197,7 +1192,7 @@ void relative_stencil_rows() {
 // должны совпасть: добавленные поперечные импульсы и потоки равны нулю.
 void weno_flux_dimensions() {
     using namespace residual_detail;
-    Surface face{2,3,0,{1.,0.,0.},1.,0,0};
+    Surface face{2,3,0,{1.,0.,0.},1.,0,0,0};
     const TwoNodeSlope pairs[]={{2,3,1.},{1,2,.8},{3,4,1.2}};
     unsigned char orders[2]={3,3};
     const double epsilon[]={.01,.02};
@@ -1241,7 +1236,7 @@ void weno_flux_dimensions() {
 // Маска обеих сторон обнуляет наклоны и оставляет обе ветви расщепления доступными.
 void split_entropy_fix() {
     using namespace residual_detail;
-    Surface face{0,1,0,{1.,0.,0.},1.,6,0};
+    Surface face{0,1,0,{1.,0.,0.},1.,6,0,0};
     Geometry g{};
     g.dim=2; g.nodes=2; g.faces=g.edges=1; g.surfaces=&face;
     g.options=ResidualOptions(ResidualVariables::CharacteristicFlux,ResidualSolver::Roe,1.4);
@@ -1259,6 +1254,38 @@ void split_entropy_fix() {
     }
 }
 
+// На концах ребра газ покоится при p=1. Дальняя опора при p=4 удваивает
+// спектральный радиус. При ошибочной подстановке βc в ограничитель вместо
+// физической скорости поток будет урезан из-за отрицательной пробной плотности.
+// Линейный наклон проходит через EBR и через укороченную строку WENO.
+void turkel_split_support() {
+    using namespace residual_detail;
+    Surface face{0,1,0,{1.,0.,0.},1.,4,0,0};
+    Geometry g{};
+    g.dim=1; g.nodes=3; g.faces=g.edges=1; g.surfaces=&face;
+    const ReconstructionIndex offsets[]={0,2,2},nodes[]={0,2};
+    const double weights[]={-.05,.05},u[]={1.,0.,2.5, 1.,0.,2.5, 1.,0.,10.};
+    const unsigned char orders[]={0,0};
+    auto& st=g.stencil;
+    st.node_count=3; st.edge_count=1; st.owner_edges=&face;
+    st.offsets=offsets; st.nodes=nodes; st.weights=weights;
+    const double beta=.1,c=std::sqrt(1.4),speed=2.*beta*c;
+    for (bool nonlinear : {false,true}) for (bool roe : {false,true}) {
+        st.weno_order=nonlinear ? orders : nullptr;
+        g.options=ResidualOptions(ResidualVariables::CharacteristicFlux,
+                                  roe ? ResidualSolver::Roe : ResidualSolver::LocalLF,1.4);
+        g.options.turkel_min_mach=beta;
+        EulerFluxResult result{};
+        require(characteristic_flux(g,0,u,result),"Turkel split with remote donor");
+        const double x=.25*weights[1]*3./(c*c);
+        const double pressure=(roe ? c/beta : speed*(1./(beta*beta)-1.))*x;
+        near(result.max_wave_speed,speed);
+        near(result.flux[0],pressure);
+        near(result.flux[1],1.+.25*weights[1]*3.);
+        near(result.flux[2],3.5*pressure+(roe ? 0. : speed*.25*weights[1]*7.5));
+    }
+}
+
 // Эталон полного шаблона до объединения размерностей. Строки содержат пять
 // компонент потока (с дополнением нулями) и скорость волны на наклонном ребре.
 void full_split_flux_dimensions() {
@@ -1271,7 +1298,7 @@ void full_split_flux_dimensions() {
          {-.018848970605502266,.95432311598915065,.47958549407087325,-.72157224286483634,-.0811328088325063,1.3550370616600886}}
     };
     using namespace residual_detail;
-    Surface face{2,3,0,{1.,0.5,-0.75},1.,0,0};
+    Surface face{2,3,0,{1.,0.5,-0.75},1.,0,0,0};
     const TwoNodeSlope neighbours[]={{1,2,.8},{3,4,1.2},{0,1,.75},{4,5,.9}};
     const unsigned char orders[]={5,5};
     const double epsilon[]={.01,.02};
@@ -1585,6 +1612,7 @@ int main(int argc, char** argv) {
         relative_stencil_rows();
         weno_flux_dimensions();
         split_entropy_fix();
+        turkel_split_support();
         full_split_flux_dimensions();
         oblique_mp_limit();
         const int devices = ReconstructionContext::cuda_device_count();

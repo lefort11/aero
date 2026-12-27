@@ -66,6 +66,9 @@ public:
     Prefix prefix(Id end_leaf, bool fifth);
     // Загружает упакованные записи геометрии одного листа.
     void read_leaf(Id leaf, Records& records);
+    // Учитывает по одному вхождению вершины выбранной грани в листе
+    // владельца узла. В records не создаётся копия распакованной сетки.
+    void count_patch_vertices(Id leaf,const std::vector<unsigned>& selected,std::map<Id,Id>& counts_by_leaf);
     // Проверяет наличие индексированного каталога ближнего halo.
     bool indexed_halo() const { return version_ >= 2; }
     // Проверяет наличие сохранённых связей дальнего halo.
@@ -90,6 +93,9 @@ public:
     std::vector<std::string> patches;
 
 private:
+    // Общий декодер записей листа. Заполняет либо records при загрузке,
+    // либо числа вхождений на выбранных границах при планировании.
+    void scan_leaf(Id leaf,Records* records,const std::vector<unsigned>* selected,std::map<Id,Id>* counts_by_leaf);
     // Открытый поток для выборочного чтения разделов.
     std::ifstream file_;
     // Файловые смещения, число строк и количество ссылок дисковой CSR-таблицы.

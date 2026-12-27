@@ -8,6 +8,13 @@
 
 namespace aero {
 class OutputQueue;
+// Сколько узлов газа нужно передать с устройства для текущей выборки.
+enum class OutputReadback {
+    None,     // Параметры шага и интегралы не требуют копирования поля.
+    Probes,   // Только доноры точек history.txt.
+    Surfaces, // Все доноры срезов и точек.
+    Full      // Диагностические поля, объёмный снимок или recovery.
+};
 // Публикует готовый снимок одной операцией. При ошибке сохраняется предыдущий выходной файл.
 class StagedFieldFile {
 public:
@@ -37,13 +44,19 @@ Field output_field(const std::string& name, FieldPrecision precision = FieldPrec
 
 // Все зоны используют общую последовательность принятых шагов и моментов записи.
 struct FieldAverage {
+    // Количество учтённых отсчётов в текущем окне.
     std::uint64_t count = 0;
+    // Число значений в одной строке накопителя.
     unsigned columns = 0;
+    // Суммы значений по выходным строкам и столбцам.
     std::vector<double> sums;
+    // Номер последнего учтённого шага для защиты от повторного накопления.
     std::uint64_t last_sample = 0;
+    // Добавляет строки выбранных полей в суммы окна на принятом шаге step.
     void sample(std::uint64_t step, const FieldRows&, const std::vector<std::size_t>& slots, std::size_t nodes);
 };
 
+// Общее расписание мгновенных полей, окон усреднения и таблиц датчиков.
 class OutputSchedule {
 public:
     // Создаёт расписание зон и выбирает их столбцы по размерности задачи.
@@ -52,16 +65,22 @@ public:
     void resume(std::uint64_t step, double time);
     // Ограничивает шаг ближайшим сроком записи активной зоны.
     double limit_dt(double time, double candidate) const;
+    // Возвращает ближайший срок записи после физического времени time.
     double next_deadline(double time) const;
     // Проверяет, наступил ли шаг или физическое время записи зоны.
     bool due(std::uint64_t step, double time, bool final_field = false) const;
-    bool only_surface_gas_due(std::uint64_t step, double time) const;
+    // Выбирает минимальный набор данных для всех наступивших сроков этого шага.
+    OutputReadback readback(std::uint64_t step, double time) const;
     // Проверяет, понадобится ли столбец хотя бы одной зоне именно в этом снимке.
     bool column_due(unsigned column, std::uint64_t step, double time, bool final_field) const;
+    // Возвращает true, если на шаге step в момент time нужны силы history или панели FW-H.
+    // Учитывает последнюю запись final_field и не сдвигает сроки зон.
+    bool wall_load_due(std::uint64_t step, double time, bool final_field = false) const;
     // Записывает одну зону с выбранными столбцами.
     using Writer = std::function<void(const OutputZone&, const std::vector<unsigned>& columns, bool sample, bool publish)>;
     // Проверяет наличие активных зон вывода.
     bool has_zones() const { return !zones_.empty(); }
+    // Проверяет наличие активного окна с ключом восстановления key.
     bool uses_average(const std::string& key) const;
     // Записывает зоны, срок которых наступил на принятом шаге.
     void write_due(std::uint64_t step, double time, const Writer& writer, bool final_field = false);
@@ -75,10 +94,15 @@ private:
         std::vector<unsigned> columns;
         // Следующий интервал расписания и последний записанный шаг.
         std::uint64_t next_tick = 1, last_step = 0;
+        // Номер окна усреднения, начиная с единицы.
         std::uint64_t window = 1;
+        // Признак уже выполненной записи зоны.
         bool wrote = false;
+        // Возвращает момент закрытия текущего окна.
         double window_end() const;
+        // Проверяет, достигнута ли граница окна в момент time.
         bool closing(double time) const;
+        // Проверяет, нужен ли отсчёт на указанном шаге и в заданный момент.
         bool sampling(std::uint64_t step, double time) const;
         // Вычисляет ближайшее физическое время записи зоны по целочисленному номеру срока.
         double deadline() const;
@@ -129,9 +153,13 @@ public:
 private:
     // Записывает поля текущего процесса по расписанию.
     LocalFieldOutput local_;
+    // Накопители полей по ключу расписания зоны.
     std::map<std::string, FieldAverage> averages_;
+    // Индексы строк состояния для выборки по выходной сетке.
     std::vector<std::size_t> slots_;
+    // Показатель адиабаты газа для вычисления выходных величин.
     double gamma_;
+    // Пространственная размерность выходной сетки.
     unsigned dimension_;
 };
 }

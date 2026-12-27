@@ -1,7 +1,7 @@
 #ifndef AERO_IMPLICIT_EDGE_JACOBIAN_H
 #define AERO_IMPLICIT_EDGE_JACOBIAN_H
 
-#include "../eulersolver/euler.h"
+#include "../riemannsolver/euler.h"
 
 namespace aero {
 namespace implicit {

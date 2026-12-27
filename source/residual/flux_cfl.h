@@ -6,6 +6,7 @@
 #include "../timestep/adaptive_step.h"
 #include "../timestep/local_rate_limit.h"
 #include "../mesh/mesh_index.h"
+#include "../turkel/preconditioner.h"
 
 namespace aero {
 namespace residual_detail {
@@ -24,10 +25,8 @@ struct FaceSpeeds {
 struct FluxCfl {
     IndexArray<Index> offsets; // Диапазоны смежных площадок для каждого узла.
     FaceSpeeds speeds;    // Передаём в редукцию Kokkos только нужные ей массивы.
-#ifdef AERO_HAS_VISCOSITY
     // Узловые строки вязкого ограничения шага.
     const viscosity::Row* diffusion;
-#endif
     // Объёмы для перевода суммы скоростей на гранях в ограничение шага.
     const double* volumes;
     // Соответствие обрабатываемых строк собственным узлам.
@@ -43,18 +42,21 @@ struct FluxCfl {
     // Размерность газового состояния.
     unsigned dimension;
     double linear_speed;   // Для Linear скорость определяется однородным фоном.
+    double turkel_min_mach; // Нижняя граница β при оценке шага по высоте.
+#ifdef AERO_HAS_ROTATION
+    const double* grid_velocity=nullptr; // Скорость сетки [узел][ось] в базисе газа, только для height.
+#endif
     // Связывает геометрию, скорости волн и объёмы для вычисления шагов CFL.
     FluxCfl(const Geometry& grid, const EulerFluxResult* flux, const double* node_volumes,
             const MeshIndex* owned_nodes, Index rows, const double* transport_rate = nullptr,
             const double* node_heights = nullptr,const double* node_state=nullptr)
         : offsets(grid.offsets), speeds{grid.incidence, grid.surfaces, flux},
-#ifdef AERO_HAS_VISCOSITY
           diffusion(grid.options.diffusion),
-#endif
           volumes(node_volumes),
           owned(owned_nodes), count(rows), sa_rate(transport_rate), heights(node_heights),
           gas(grid.packed.gas), state(node_state), gamma(grid.options.gamma), dimension(grid.dim), linear_speed(0.) {
         const auto& background = grid.options.background;
+        turkel_min_mach=grid.options.turkel_min_mach;
         if (background.active())
             linear_speed = wave_speed(dimension, background.velocity, background.sound);
     }
@@ -62,19 +64,36 @@ struct FluxCfl {
     AERO_HOST_DEVICE static double wave_speed(unsigned dim, const double* velocity, double sound) {
         return ::sqrt(euler_detail::dot(dim, velocity, velocity)) + sound;
     }
+    // Возвращает спектральный радиус относительно узла i для шага по высоте.
+    AERO_HOST_DEVICE double node_speed(Index i, const EulerState& value) const {
+#ifdef AERO_HAS_ROTATION
+        if (grid_velocity) {
+            double relative[3];
+            for (unsigned k=0;k<dimension;++k) relative[k]=value.velocity[k]-grid_velocity[i*dimension+k];
+            return wave_speed(dimension,relative,value.sound_speed);
+        }
+#else
+        (void)i;
+#endif
+        if (turkel_min_mach) {
+            const double v2=euler_detail::dot(dimension,value.velocity,value.velocity);
+            return turkel::radius(v2,::sqrt(v2),value.sound_speed,turkel_min_mach);
+        }
+        return wave_speed(dimension,value.velocity,value.sound_speed);
+    }
     // min по ячейкам h / max(|u|+c) равен min по узлам h_min / (|u|+c).
     // Поэтому каждый шаг читает одну высоту на узел, без повторного обхода ячеек.
     AERO_HOST_DEVICE CflStep height_step(Index i, double courant, double viscous_rate) const {
         double speed = linear_speed;
         if (gas) {
             if (!(gas[i].density > 0.)) return {-1., i};
-            speed = wave_speed(dimension, gas[i].velocity, gas[i].sound_speed);
+            speed = node_speed(i,gas[i]);
         } else if (state && linear_speed==0.) {
             // При тесном размещении нет кэша газа. Высота и формула CFL те же:
             // восстанавливаем скорость и звук из состояния только этого узла.
             EulerState local{};
             if (euler_state(dimension,state+i*(dimension+2),gamma,&local)!=EulerStatus::Success) return {-1.,i};
-            speed=wave_speed(dimension,local.velocity,local.sound_speed);
+            speed=node_speed(i,local);
         }
         if (!(speed > 0. && speed <= max_finite_double &&
               viscous_rate >= 0. && viscous_rate <= max_finite_double)) return {-1., i};
@@ -87,13 +106,15 @@ struct FluxCfl {
     AERO_HOST_DEVICE CflStep local(Index k, double courant) const {
         const Index i = owned ? owned[k] : k;
         const double volume = volumes[i];
+        // У распределённого оператора потоков без таблицы инцидентности
+        // уже есть сумма S·λ по собственной строке, включая удалённые вклады.
+        // Нормировка и защита от переполнения совпадают с обычной сеткой.
+        if (!offsets) return cfl_detail::from_sum(speeds.flux[k].max_wave_speed,volume,courant,i);
         if (!owned &&
             (!(volume > 0 && volume <= max_finite_double) || offsets[i] == offsets[i + 1]))
             return {-1, i};
         double viscous_rate = 0.;
-#ifdef AERO_HAS_VISCOSITY
         if (diffusion) viscous_rate = diffusion[i].cfl_rate;
-#endif
         const auto gas_step = heights ? height_step(i, courant, viscous_rate)
                                       : cfl_detail::local(offsets, volume, courant, i, speeds, viscous_rate);
         if (!sa_rate) return gas_step;
@@ -108,7 +129,12 @@ struct FluxCfl {
 };
 // Один обход сохраняет шаг каждого владельца и собирает границы диапазона для отчёта.
 // Пустая подобласть участвует в MPI-редукции с нейтральными границами.
-struct StepRange { double minimum, maximum; MeshIndex limited, capped; };
+struct StepRange {
+    double minimum;    // Наименьший шаг владельца, в единицах времени задачи.
+    double maximum;    // Наибольший шаг владельца, в тех же единицах.
+    MeshIndex limited; // Число узлов с ограничением локального шага.
+    MeshIndex capped;  // Число узлов с положительной оценкой и заданным пределом обратной связи.
+};
 // Вычисляет локальные псевдошаги и сводит их диапазон и ограничения.
 struct LocalSteadySteps {
     // Тип результата объединения локальных экстремумов шага.
@@ -218,6 +244,8 @@ struct NeighbourStepSweep {
             const Index face = incidence[k].face();
             if (face >= edges) continue;
             const auto& edge = surfaces[face];
+            // Чисто алгебраическая связь матрицы не является соседней гранью.
+            if (!edge.measure) continue;
             const Index other = edge.begin == node ? edge.end : edge.begin;
             if (previous[other] < smallest) smallest = previous[other];
         }

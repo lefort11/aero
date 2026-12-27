@@ -1,28 +1,11 @@
 #include "../io/cli_help.h"
-#include "geometry.h"
+#include "../parallel/processes.h"
 #include "console_log.h"
 #include "startup.h"
-#include "solver.h"
-#include "../mesh/mdec.h"
 #include <iostream>
 
 namespace {
 using namespace aero;
-
-// Проверяет сочетания параметров, которые зависят от режима запуска и сборки.
-void validate_run_mode(const RunSettings& run, const Processes& world, bool archive) {
-    if (run.directories.recover && run.directories.geometry_only) {
-        throw std::invalid_argument("--recover requires time integration");
-    }
-    if (world.size > 1 && !archive) {
-        throw std::invalid_argument("Multiple processes require an AERODEC1 (.mdec) mesh");
-    }
-#ifndef AERO_WITH_KOKKOS_GPU
-    if (world.size > 1 && !run.directories.geometry_only && run.use_cuda) {
-        throw std::invalid_argument("Distributed GPU calculation requires a build with MPI and a GPU backend");
-    }
-#endif
-}
 
 // Возвращает код ошибки запуска. В MPI сообщение печатает только процесс 0.
 int report_error(const std::exception& error, int rank) {
@@ -48,15 +31,15 @@ void print_usage(std::ostream& out) {
            "  aero --input=. --output=.\n";
 }
 
-// Читает постановку на каждом процессе и запускает выбранный режим.
-int run_application(int argc, char** argv, const Processes& world, ConsoleLog& log) {
-    const bool no_arguments = argc == 1;
-    const bool help_requested = aero::help_requested(argc, argv);
-    if (no_arguments || help_requested) {
-        if (world.rank == 0)
-            print_usage(help_requested ? std::cout : std::cerr);
-        return help_requested ? 0 : 1;
+// Разбирает argc и argv на всех процессах world. Возвращает код завершения.
+// Справку сопровождают только ошибки командной строки, до открытия журнала.
+int run_application(int argc, char** argv, const Processes& world) {
+    const bool help = help_requested(argc, argv);
+    if (argc == 1 || help) {
+        if (world.rank == 0) print_usage(help ? std::cout : std::cerr);
+        return help ? 0 : 1;
     }
+
     RunDirectories directories;
     try {
         world.local([&] { directories = parse_run_arguments(argc, argv); });
@@ -67,51 +50,29 @@ int run_application(int argc, char** argv, const Processes& world, ConsoleLog& l
         }
         return 1;
     }
-    RunSettings run{};
-    bool archive = false;
-    world.local([&] {
-        if (!world.rank) {
-            create_output_directory(directories.output);
-            log.open(directories.output + "/aero.log");
-        }
-    });
-    // Ошибка входного файла относится к постановке, поэтому сообщаем её отдельно.
-    world.local([&] {
-        run = read_run_settings(directories);
-        archive = mdec::Archive::matches(run.mesh_path);
-        validate_run_mode(run, world, archive);
-    });
-    if (run.directories.geometry_only) {
-        export_case_geometry(run, world, archive);
-        return 0;
+
+    ConsoleLog log;
+    try {
+        world.local([&] {
+            if (world.rank == 0) {
+                create_output_directory(directories.output);
+                log.open(directories.output + "/aero.log");
+            }
+        });
+        return run_case(directories, world);
+    } catch (const std::exception& error) {
+        // Сообщаем причину до закрытия журнала и коллективного завершения MPI.
+        return report_error(error, world.rank);
     }
-    ReconstructionOptions options;
-    if (run.stencil_geometry == "ijk") options.geometry = StencilGeometry::Ijk;
-    if (run.stencil_geometry == "pl") options.geometry = StencilGeometry::Pl;
-    if (run.stencil_geometry == "auto") options.geometry = StencilGeometry::Auto;
-    options.max_turn_degrees = run.stencil_max_angle;
-    options.scheme = reconstruction_scheme(run.reconstruction).scheme;
-    options.mpweno_ad_corr = run.mpweno_ad_corr;
-    if (reconstruction_scheme(options.scheme).family == ReconstructionFamily::Mp) {
-        options.mp5_alpha = mp5_alpha_for_time_scheme(run.cfl, run.uses_implicit_time());
-        if (!world.rank) std::cout << "MP alpha = " << options.mp5_alpha << '\n';
-    }
-    return calculate_case(run, options, world, archive);
 }
 }
 
-// Инициализирует MPI, запускает решатель и преобразует исключения в код завершения.
+// Инициализирует MPI по аргументам argc и argv и возвращает код завершения решателя.
 int main(int argc, char** argv) {
     try {
         aero::Processes world(argc, argv);
-        aero::ConsoleLog log;
-        try {
-            return run_application(argc, argv, world, log);
-        } catch (const std::exception& error) {
-            // Выводим причину до коллективного завершения MPI.
-            return report_error(error, world.rank);
-        }
+        return run_application(argc, argv, world);
     } catch (const std::exception& error) {
-        return report_error(error, 0); // Ошибка запуска самого MPI.
+        return report_error(error, 0);
     }
 }

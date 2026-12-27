@@ -4,6 +4,7 @@
 #include <charconv>
 #include <stdexcept>
 
+// Разбирает параметры командной строки и возвращает код выполнения объединения таблиц FW-H.
 int main(int argc,char** argv) {
     const char* usage="Usage: fwh_combine [--threads N] combine.txt\n"
                       "  --threads N, -j N    OpenMP threads (default: 1)\n";

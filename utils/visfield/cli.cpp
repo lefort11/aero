@@ -1,6 +1,7 @@
 #include "../../source/io/cli_help.h"
 #include "cli.h"
 #include "../../source/io/visualization/vtk.h"
+#include "../../source/io/visualization/frame.h"
 #include "../../source/io/scheduled_output.h"
 #include <fstream>
 #include <cctype>
@@ -25,6 +26,7 @@ void usage(std::ostream& out) {
            "  FIELDS      Optional AEROFIELDS v1: text, binary or LZMA.\n"
            "  OUTPUT      .vtk writes binary VTK Legacy. .plt writes binary Tecplot 360.\n"
            "              With name.fields, defaults to name.plt beside the snapshot.\n"
+           "  --block-frame Skip the laboratory transform from FIELDS.rotation or history.\n"
            "  --threads N Positive thread count (default: OpenMP runtime settings).\n"
            "  --transient Write Tecplot time strands for animation (default: static zones).\n"
            "  --frame N   Export zero-based frame N from a surface history (default: last complete).\n"
@@ -41,11 +43,11 @@ bool has_extension(const std::string& path, const std::string& extension) {
                       [](char expected, unsigned char actual) { return expected == std::tolower(actual); });
 }
 // Проверяет привязку внешнего снимка и публикует готовый VTK через временный файл.
-void export_vtk(const std::string& path, const Mesh& mesh, const FieldSnapshot* fields) {
+void export_vtk(const std::string& path, const Mesh& mesh, const FieldSnapshot* fields,const fwh::Motion* motion=nullptr) {
     if (fields) fields->check_mesh(mesh);
     StagedFieldFile staged(path);
     std::ofstream stream(staged.temporary(), std::ios::binary);
-    vtk::write(stream, &mesh, fields);
+    vtk::write(stream, &mesh, fields,nullptr,motion);
     stream.close();
     if (!stream) throw ExportError("Cannot finish VTK output");
     staged.publish(true);
@@ -85,7 +87,7 @@ int run_cli(int argc, const char* const* argv, std::ostream& out, std::ostream& 
             return 1;
         }
         tecplot::Options options;
-        bool frame_requested=false;
+        bool frame_requested=false,block_frame=false;
         std::uint64_t frame=0;
         options.time_strands = false; // Обычный запуск экспортирует один снимок для работы с отдельными зонами.
         for (int i = end_paths; i < argc; ++i) {
@@ -94,6 +96,7 @@ int run_cli(int argc, const char* const* argv, std::ostream& out, std::ostream& 
                 options.threads = positive(argv[++i]);
             else if (flag == "--transient" && !options.time_strands)
                 options.time_strands = true;
+            else if (flag=="--block-frame" && !block_frame) block_frame=true;
             else if (flag=="--frame" && !frame_requested && i+1<argc) {
                 frame=number_codec::parse_decimal(argv[++i],[](const char* why){throw ExportError(why);});
                 frame_requested=true;
@@ -120,16 +123,20 @@ int run_cli(int argc, const char* const* argv, std::ostream& out, std::ostream& 
         const Mesh mesh = has_extension(input, ".submesh") ? Submesh::read(input).mesh : Mesh::read(input);
         if (with_fields) {
             FieldSnapshot fields;
+            fwh::Motion motion;
             if (FieldHistoryReader::matches(argv[2])) {
                 FieldHistoryReader history(argv[2]);
                 if (!history.frames()) throw ExportError("No complete frames in field history");
                 if (history.incomplete_tail()) err<<"Ignoring incomplete final history frame\n";
+                if (!block_frame) motion=history.reference().motion;
                 fields=history.read(frame_requested ? frame : history.frames()-1);
             } else {
                 if (frame_requested) throw ExportError("--frame requires a field history");
                 fields=FieldSnapshot::read(argv[2]);
+                if (!block_frame) motion=read_motion(std::string(argv[2])+".rotation",fields);
             }
-            if (vtk_output) export_vtk(path, mesh, &fields);
+            if (motion.attached()) options.motion=&motion;
+            if (vtk_output) export_vtk(path, mesh, &fields,options.motion);
             else tecplot::write(path, mesh, fields, options);
             out << "Written: " << path << "; dimension=" << fields.dimension << ", cells=" << fields.counts[3]
                 << ", fields=" << fields.fields.size() << ", step=" << fields.step << "\n";

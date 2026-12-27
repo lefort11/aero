@@ -141,6 +141,23 @@ foreach(vendor MSMPI OPENMPI INTELMPI)
         break()
     endif()
 endforeach()
+# Сначала проверяем объявление и линковку, затем уже после MPI_Init
+# сам процесс проверит возможность передачи адресов CUDA. Выбор MPI
+# по имени библиотеки не гарантирует, что она собрана с поддержкой GPU.
+if(AERO_BACKEND STREQUAL "CUDA")
+    set(cuda_mpi_headers "#include <mpi.h>")
+    if(mpi_vendor STREQUAL "OPENMPI")
+        string(APPEND cuda_mpi_headers "\n#include <mpi-ext.h>")
+    endif()
+    unset(AERO_HAS_MPIX_CUDA CACHE)
+    check_cxx_source_compiles("${cuda_mpi_headers}
+        int main() { return MPIX_Query_cuda_support(); }" AERO_HAS_MPIX_CUDA)
+    if(AERO_HAS_MPIX_CUDA)
+        message(STATUS "MPI CUDA capability query available")
+    else()
+        message(STATUS "No MPI CUDA capability query, using pinned host buffers")
+    endif()
+endif()
 cmake_pop_check_state()
 if(NOT AERO_MPI MATCHES "^(AUTO|ON)$" AND NOT AERO_MPI STREQUAL mpi_vendor)
     message(FATAL_ERROR "Requested ${AERO_MPI}, found ${mpi_vendor}. Set AERO_MPI_ROOT or AERO_MPI_COMPILER.")

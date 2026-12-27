@@ -1,12 +1,13 @@
 #include "initial.h"
 #include "../io/freestream.h"
+#include "../io/block_path.h"
 #include "../parallel/parallel_for.h"
 #include "../bc/periodic.h"
 #include "../io/expression.h"
 #include "../io/flow_values.h"
 #include "../io/settings_text.h"
 #include "../io/fields.h"
-#include "../eulersolver/euler.h"
+#include "../riemannsolver/euler.h"
 
 #include <algorithm>
 #include <cmath>
@@ -101,9 +102,7 @@ std::string single(const Setting& s) {
 }
 // Разрешает путь поля относительно каталога начальной постановки.
 std::string resolve(const std::string& dir, const std::string& path) {
-    if (dir.empty() || path[0] == '/' || path[0] == '\\' || (path.size() > 1 && path[1] == ':'))
-        return path;
-    return dir + "/" + path;
+    return settings_detail::resolve(dir,path,settings_detail::Separator::Append);
 }
 // Проверяет отсутствие неизвестных и лишних параметров начального поля.
 void finish_settings(const Settings& settings, std::vector<std::string>* warnings) {
@@ -199,19 +198,35 @@ Column mapped_column(const FieldSnapshot& snapshot, const Setting& setting) {
     return component(f, names.size() == 2 ? names.back() : f.components.front(), setting.where);
 }
 // Читает только нужные узлы архива в MPI или сверяет всю сетку при обычном запуске.
-FieldSnapshot read_snapshot(const Mesh& mesh, const std::string& path, const FieldNodeSelection* selection) {
+FieldSnapshot read_snapshot(const Mesh* mesh, const std::string& path, const FieldNodeSelection* selection) {
     FieldSnapshot snapshot;
     if (selection) {
-        if (selection->nodes.size() != mesh.view().node_count)
+        if (mesh && selection->nodes.size() != mesh->view().node_count)
             throw std::invalid_argument("invalid local node count for field snapshot");
         snapshot.fields = FieldSnapshot::read_nodes(path, *selection);
     } else {
         snapshot = FieldSnapshot::read(path);
-        snapshot.check_mesh(mesh);
+        snapshot.check_mesh(*mesh);
     }
 
     return snapshot;
 }
+
+// Описание столбцов независимо от конкретной сетки. Пустой список
+// скалярных колонок означает одно составное консервативное поле.
+struct FieldBindings {
+    Setting combined;                // Имя составного поля и место его задания.
+    std::vector<Setting> primitive;    // Источники плотности, скоростей и давления.
+
+    // Извлекает привязки из settings в порядке names. Только для exact.txt
+    // допускаем имена по умолчанию, используя путь fallback для диагностики.
+    void read(Settings& settings,const std::vector<std::string>& names,const Setting* fallback=nullptr) {
+        if (settings.entries.count("field")) combined=take(settings,"field");
+        else for (const auto& name:names)
+            primitive.push_back(fallback && !settings.entries.count(name)
+                ? Setting{name,fallback->where} : take(settings,name));
+    }
+};
 
 // Общий для init.txt и exact.txt читатель. Снимок владеет памятью столбцов до конца чтения.
 struct NodalSnapshot {
@@ -233,26 +248,13 @@ struct NodalSnapshot {
         conservative = true;
     }
 
-    // Загружает исходный снимок или тестовую постановку начального поля.
-    void load(Settings& settings, const Mesh& mesh, const std::string& directory,
-              const FieldNodeSelection* selection, const std::vector<std::string>& names, bool exact) {
-        const Setting path = take(settings, "path");
-        snapshot = read_snapshot(mesh, resolve(directory, single(path)), selection);
-        node_count = mesh.view().node_count;
-        if (settings.entries.count("field")) {
-            const Setting spec = take(settings, "field");
-            bind_conservative(single(spec), spec.where, names);
-            return;
-        }
-        // В штатном снимке имена скалярных полей совпадают с именами величин в отчёте.
-        for (const auto& name : names) {
-            const Setting spec = exact && !settings.entries.count(name) ? Setting{name, path.where} : take(settings, name);
-            columns.push_back(mapped_column(snapshot, spec));
-        }
-        if (exact && settings.entries.count("E"))
-            energy = mapped_column(snapshot, take(settings, "E"));
-        else if (exact && find_node_field(snapshot, "E"))
-            energy = mapped_column(snapshot, Setting{"E", path.where});
+    // Связывает привязки bindings с колонками загруженного снимка в порядке names.
+    void bind(const FieldBindings& bindings,const std::vector<std::string>& names) {
+        if (bindings.primitive.empty()) {
+            const auto& spec=bindings.combined;
+            bind_conservative(single(spec),spec.where,names);
+        } else for (const auto& spec:bindings.primitive)
+            columns.push_back(mapped_column(snapshot,spec));
     }
 
     // Вычисляет или извлекает значение одной начальной физической величины.
@@ -264,6 +266,121 @@ struct NodalSnapshot {
         for (std::size_t k = 0; k < columns.size(); ++k) q[k] = value(columns[k], node);
     }
 };
+}
+
+// Описание исходных данных общее для обычной сетки, ALE и всех шайб.
+// Привязки храним отдельно от значений, чтобы повторять их для каждого блока.
+struct InitialInput::Data {
+    unsigned dim;                       // Размерность расчёта от 1 до 3.
+    double gamma;                       // Показатель адиабаты.
+    LinearBackground background;        // Фон Linear или пустое значение для Euler.
+    std::vector<std::string> names;      // Имена примитивных компонент этой размерности.
+    std::vector<Expression> expressions; // По одной формуле на компоненту.
+    std::vector<double> uniform;         // Постоянные примитивные значения freestream.
+    std::string recovery;               // Единый файл нового старта для всех блоков.
+    std::string path;                   // Путь к снимку, возможно с маркером блока.
+    FieldBindings bindings;             // Привязки из init.txt для всех снимков.
+    NodalSnapshot file;                 // Узловые столбцы только одной локальной выборки.
+};
+
+// В режиме recovery загрузку берёт на себя штатный читатель контрольных точек.
+// Для file откладываем чтение до появления нумерации узлов конкретного блока.
+InitialInput::InitialInput(std::istream& input,unsigned dim,double gamma,const std::string& directory,
+        const LinearBackground& background,double mach,std::vector<std::string>* warnings,bool constants)
+    :data_(new Data{}) {
+    if (dim<1 || dim>3) throw std::invalid_argument("initial: invalid dimension");
+    if (!(gamma>1 && std::isfinite(gamma))) throw std::invalid_argument("initial: invalid gamma");
+    auto& data=*data_;
+    data.dim=dim;
+    data.gamma=gamma;
+    data.background=background;
+    data.names=primitives(dim);
+    auto settings=read_settings(input,constants?"freestream.txt":"init.txt");
+    const auto type=single(take(settings,"initial_type"));
+    if (constants && type!="formula")
+        throw std::invalid_argument("freestream.txt: expected initial_type = formula");
+    if (type=="recovery") {
+        data.recovery=resolve(directory,single(take(settings,"path")));
+    } else if (type=="formula") {
+        for (const auto& name:data.names) {
+            const auto s=take(settings,name);
+            if (constants) settings_detail::finite_real(s.value,s.where);
+            try {
+                data.expressions.emplace_back(s.value);
+            } catch (const std::invalid_argument& e) {
+                throw error(s.where,name+": "+e.what());
+            }
+        }
+    } else if (type=="freestream") {
+        if (background.active()) throw std::invalid_argument("initial_type freestream requires Equations = Euler");
+        data.uniform=freestream(settings,dim,gamma,mach);
+    } else if (type=="file") {
+        data.path=resolve(directory,single(take(settings,"path")));
+        data.bindings.read(settings,data.names);
+    } else throw std::invalid_argument("initial: unknown initial_type "+type);
+    finish_settings(settings,warnings);
+}
+
+// Завершает работу с локальными столбцами и формулами.
+InitialInput::~InitialInput()=default;
+// Возвращает разрешённый относительно init.txt путь к общей контрольной точке.
+const std::string& InitialInput::checkpoint() const {return data_->recovery;}
+// Определяет, требуется ли привязка узловых данных перед чтением строк.
+bool InitialInput::from_file() const {return !data_->path.empty();}
+
+// Отпечаток и размеры проверяет один и тот же читатель .fields. При
+// скольжении локальная сетка к этому моменту уже может быть освобождена.
+void InitialInput::bind(const Mesh* mesh,const FieldNodeSelection* selection,const std::string& block) {
+    auto& data=*data_;
+    if (!from_file() || (!selection && !mesh)) throw std::invalid_argument("initial: missing field source");
+    if ((selection && selection->dimension!=data.dim) || (mesh && mesh->view().dimension!=data.dim))
+        throw std::invalid_argument("initial: inconsistent field dimension");
+    const auto path=block_field_path(data.path,block);
+    auto& file=data.file;
+    file=NodalSnapshot{};
+    file.snapshot=read_snapshot(mesh,path,selection);
+    file.node_count=selection?selection->nodes.size():mesh->view().node_count;
+    file.bind(data.bindings,data.names);
+}
+
+// Вычисляет строку без промежуточного массива координат или второго поля.
+// Формулы используют физическую точку, значения снимка уже относятся к узлу n.
+void InitialInput::evaluate(MeshIndex n,const Coordinate& x,double* q) const {
+    const auto& data=*data_;
+    try {
+        if (!data.uniform.empty()) {
+            std::copy(data.uniform.begin(),data.uniform.end(),q);
+        } else if (from_file()) {
+            if (n>=data.file.node_count) throw std::out_of_range("initial: missing snapshot node");
+            data.file.read_node(n,q);
+        } else {
+            if (data.expressions.empty()) throw std::logic_error("initial: expected checkpoint reader");
+            for (unsigned k=0;k<data.dim+2;++k) {
+                try {
+                    q[k]=data.expressions[k].evaluate(x[0],x[1],x[2]);
+                } catch (const std::domain_error& e) {
+                    throw std::domain_error(data.names[k]+": "+e.what());
+                }
+            }
+        }
+        prepare_state_row(q,data.dim,data.gamma,data.background,data.file.conservative);
+    } catch (const std::domain_error& e) {
+        throw std::domain_error("initial node "+std::to_string(n)+": "+e.what());
+    }
+}
+
+// Координаты передаются уже с начальной фазой. За счёт этого у двух сторон
+// стыка одна физическая формула даже при разных осях компонентов импульса.
+std::vector<double> initial_points(const std::string& path,unsigned d,double gamma,
+                                   const std::vector<Coordinate>& points,bool uniform) {
+    std::ifstream input(path);
+    if (!input) throw std::invalid_argument("cannot open "+path);
+    InitialInput source(input,d,gamma,".",{},0.,nullptr,uniform);
+    std::vector<double> values(points.size()*(d+2));
+    parallel_for(points.size(),[&](size_t i) {
+        source.evaluate(i,points[i],values.data()+i*(d+2));
+    });
+    return values;
 }
 
 // Выборка не требует промежуточного поля размером со всю сетку даже на одном процессе.
@@ -297,7 +414,17 @@ RowTable<double,6> read_exact_fields(const Mesh& mesh, double gamma, std::istrea
     const unsigned d = mesh.view().dimension;
     Settings settings = read_settings(input, "exact.txt");
     NodalSnapshot file;
-    file.load(settings, mesh, directory, selection, primitives(d), true);
+    const auto path=take(settings,"path");
+    file.snapshot=read_snapshot(&mesh,resolve(directory,single(path)),selection);
+    file.node_count=mesh.view().node_count;
+    const auto names=primitives(d);
+    FieldBindings bindings;
+    bindings.read(settings,names,&path);
+    file.bind(bindings,names);
+    if (!file.conservative) {
+        if (settings.entries.count("E")) file.energy=mapped_column(file.snapshot,take(settings,"E"));
+        else if (find_node_field(file.snapshot,"E")) file.energy=mapped_column(file.snapshot,Setting{"E",path.where});
+    }
     finish_settings(settings, warnings);
     RowTable<double,6> reference(nodes.size());
     parallel_for(nodes.size(), [&](MeshIndex i) {
@@ -333,44 +460,16 @@ void check_periodic_initial(const double* ref, const double* q, unsigned width, 
 std::vector<double> read_initial(const Mesh& mesh, double gamma, std::istream& input,
                                  const std::string& directory, const PeriodicView* seam,
                                  const FieldNodeSelection* selection, const LinearBackground& background, std::vector<std::string>* warnings,
-                                 double mach, std::string* recovery_path) {
-    if (!(gamma > 1 && std::isfinite(gamma)))
-        throw std::invalid_argument("initial: invalid gamma");
-    const auto m = mesh.view();
-    const unsigned d = m.dimension, width = d + 2;
-    // Размерность определяет состав переменных: плотность, активные скорости и давление.
-    const auto names = primitives(d);
-    Settings settings = read_settings(input, "init.txt");
-    const std::string type = single(take(settings, "initial_type"));
-    if (recovery_path) recovery_path->clear();
-    if (type == "recovery") {
-        // Записи recovery адресуются глобальными номерами. Их прочитает общий
-        // загрузчик солвера, когда известны владельцы узлов и периодические пары.
+                                 double mach, std::string* recovery_path,const std::string& block) {
+    const auto m=mesh.view();
+    const unsigned width=m.dimension+2;
+    InitialInput source(input,m.dimension,gamma,directory,background,mach,warnings);
+    if (recovery_path) *recovery_path=source.checkpoint();
+    if (!source.checkpoint().empty()) {
         if (!recovery_path) throw std::invalid_argument("initial_type recovery requires the solver checkpoint reader");
-        *recovery_path = resolve(directory, single(take(settings, "path")));
-        finish_settings(settings, warnings);
         return {};
     }
-    std::vector<Expression> expressions;
-    NodalSnapshot file;
-    std::vector<double> uniform;
-    if (type == "formula") {
-        for (const auto& name : names) {
-            const auto s = take(settings, name);
-            try {
-                expressions.emplace_back(s.value);
-            } catch (const std::invalid_argument& e) {
-                throw error(s.where, name + ": " + e.what());
-            }
-        }
-    } else if (type == "freestream") {
-        if (background.active()) throw std::invalid_argument("initial_type freestream requires Equations = Euler");
-        uniform = freestream(settings, d, gamma, mach);
-    } else if (type == "file") {
-        file.load(settings, mesh, directory, selection, names, false);
-    } else
-        throw std::invalid_argument("initial: unknown initial_type " + type);
-    finish_settings(settings, warnings);
+    if (source.from_file()) source.bind(&mesh,selection,block);
     const MeshIndex count = seam ? seam->node_count : m.node_count;
     if (seam && (seam->original_node_count != m.node_count || !seam->node_dof || count > m.node_count))
         throw std::invalid_argument("initial: incompatible periodic view");
@@ -379,28 +478,8 @@ std::vector<double> read_initial(const Mesh& mesh, double gamma, std::istream& i
         throw std::length_error("initial state too large");
     result.resize(static_cast<std::size_t>(count) * width);
     std::vector<MeshIndex> owner(seam ? count : 0, m.node_count);
-    const bool from_file = type == "file";
-    // Один вызов заполняет смежные компоненты одного узла и проверяет получившиеся давление и плотность.
-    auto evaluate = [&](MeshIndex n, double* q) {
-        try {
-            if (!uniform.empty()) {
-                std::copy(uniform.begin(), uniform.end(), q);
-            } else if (from_file) {
-                file.read_node(n, q);
-            } else {
-                for (unsigned k = 0; k < width; ++k) {
-                    try {
-                        q[k] = expressions[k].evaluate(m.x[n], m.y[n], m.z[n]);
-                    } catch (const std::domain_error& e) {
-                        throw std::domain_error(names[k] + ": " + e.what());
-                    }
-                }
-            }
-            prepare_state_row(q, d, gamma, background, file.conservative);
-        } catch (const std::domain_error& e) {
-            throw std::domain_error("initial node " + std::to_string(n) + ": " + e.what());
-        }
-    };
+    // Для копий периодического шва и обычных узлов действуют одни и те же привязки.
+    const auto evaluate=[&](MeshIndex n,double* q){source.evaluate(n,m.coordinate(n),q);};
     // На периодической границе несколько геометрических узлов делят одну степень свободы.
     // Представителем берём первый узел в порядке сетки.
     if (seam) {

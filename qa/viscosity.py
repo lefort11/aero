@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 import shutil
 
-from mpi_common import ROOT, backend_parser, mpi_workspace
+from mpi_common import backend_modes, check_backend, ROOT, backend_parser, mpi_workspace
 from mpi_fields import binary_snapshot
 from mpi_geometry import run
 from run import nodes
@@ -23,7 +23,7 @@ def setup(case, mpi, dim=2):
         shutil.copy(sample / name, case / name)
     (case / "main.txt").write_text(
         "mesh=grid.mesh\nbackend=cpu\nviscosity=normal\nreconstruction=first_order\n"
-        "reconstruction_variables=characteristic\neuler_solver=lf\nupw_coeff=0\n"
+        "reconstruction_variables=characteristic\nriemann_solver=lf\nupw_coeff=0\n"
         f"time_scheme=ssprk3\nfinal_time={END}\ncfl=.45\n"
     )
     (case / "gas.txt").write_text(f"gamma=1.4\nmach=.5\nreynolds={REYNOLDS}\nprandtl=.72\nt_amb=300\n")
@@ -34,22 +34,24 @@ def setup(case, mpi, dim=2):
     (case / "output.txt").write_text(
         f"[state]\nfile=state.fields\nformat=binary\nlayout=global\nevery_time={END}\nvariables={variables}\n"
     )
-    (case / "cuda.txt").write_text("devices=0,1\n")
+    (case / "gpu.txt").write_text("devices=0,1\n")
     shutil.copy(ROOT / "templates/implicit.txt", case / "implicit.txt")
     if mpi:
         run([mpi, case / "grid.mesh", case / "grid.mdec", "--target-ranks=2", "--compress"])
     return nodes(case / "grid.mesh", dim)
 
 
+# Выполняет именованный вязкий расчёт с выбранными параметрами GPU и MPI.
 def solve(case, args, name, gpu=False, distributed=False, options=()):
     target = case / name
     command = [args.aero.resolve(), f"--input={case}", f"--output={target}", *options]
     if distributed:
         command = [args.mpiexec, "-n", "2", *command, "main:mesh=grid.mdec"]
     if gpu:
-        command.extend(["main:backend=cuda", "cuda:devices=" + (args.devices if distributed else args.devices.split(",")[0])])
+        command.extend(["main:backend=gpu", "gpu:devices=" + (args.devices if distributed else args.devices.split(",")[0])])
     log = run(command)
-    if "Active backend = " + ("CUDA" if gpu else "CPU") not in log or "Completed " not in log:
+    check_backend(log, gpu, ranks=2 if distributed else 1)
+    if "Completed " not in log:
         raise AssertionError(log)
     metadata, fields = binary_snapshot(target / "state.fields")
     if "implicit:newton_max_iter=1" in options and "implicit:newton_without_predictor=on" in options:
@@ -62,6 +64,17 @@ def solve(case, args, name, gpu=False, distributed=False, options=()):
     return fields
 
 
+def check_isothermal(data, nodes, mach, ratio):
+    """Восстанавливает T/T_amb по давлению и плотности и проверяет SA при наличии модели."""
+    assert nodes
+    for i in nodes:
+        actual = 1.4*mach**2*data["p"][i]/data["rho"][i]
+        assert math.isclose(actual, ratio, rel_tol=2.e-12), (i, actual, ratio)
+        if "nu_tilde" in data:
+            assert data["nu_tilde"][i] == data["nut"][i] == 0., i
+
+
+# Находит наибольшее расхождение соответствующих значений двух наборов полей.
 def max_difference(left, right):
     if measurements.compare(left.keys(), "!=", right.keys()) or any(measurements.compare(len(left[k]), "!=", len(right[k])) for k in left):
         sizes = lambda fields: {key: len(values) for key, values in fields.items()}
@@ -74,12 +87,9 @@ def max_difference(left, right):
     return max(difference)
 
 
+# Сравнивает доступные режимы расчёта с эталонным решением для заданных настроек.
 def compare_backends(case, args, name, reference, options=()):
-    for gpu, mpi in ((False, True), (True, False), (True, True)):
-        if (gpu and not args.gpu) or (mpi and not args.mpi):
-            continue
-        if gpu and mpi and len(args.devices.split(",")) < 2:
-            continue
+    for gpu, mpi in backend_modes(args, mpi_first=True):
         label = name + ("-gpu" if gpu else "-cpu") + ("-mpi" if mpi else "")
         delta = max_difference(reference, solve(case, args, label, gpu, mpi, options))
         if measurements.error_exceeds(delta, 2.e-10):

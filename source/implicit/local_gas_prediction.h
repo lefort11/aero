@@ -22,8 +22,16 @@ struct LocalGasPrediction {
         if (*bad!=~residual_detail::Index(0) || !active(gas.rhs,node,width,threshold)) return;
         double balance[5]{};
         if (!residual_detail::assemble_node_residual(gas.grid,node,gas.flux,balance)) return;
+        gas.add_absorption(node,balance);
+        const auto& options=gas.grid.options;
+        if (options.turkel_min_mach) {
+            turkel::TimeBlock time;
+            if (!time.prepare(gas.grid.dim,gas.start+width*node,options.gamma,options.turkel_min_mach,false)) return;
+            time.apply(balance);
+        }
         const double factor=gas.local_steps.at(node,gas.dt)/gas.volumes[node];
         for (unsigned c=0; c<width; ++c) gas.state[width*node+c]=gas.start[width*node+c]-factor*balance[c];
+        gas.grid.options.wall_state(node,gas.grid.dim).impose(gas.grid.dim,gas.state+width*node);
         residual_detail::decode_nodal_gas(gas.grid.dim,gas.state,gas.grid.options.gamma,node,gas.grid.packed.gas);
     }
 };

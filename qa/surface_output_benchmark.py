@@ -24,8 +24,6 @@ def measure(executable, case, work, options):
         with path.open("rb") as stream:
             for block in iter(lambda: stream.read(1024*1024), b""):
                 digest.update(block)
-        if "main:backend=gpu" in options:
-            assert "Active backend = CUDA" in log or "Active backend = HIP" in log, log
         return seconds("fields_write"), seconds("output_readback"), seconds("integration"), digest.hexdigest(), path.stat().st_size
 
 

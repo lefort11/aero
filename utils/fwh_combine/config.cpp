@@ -37,6 +37,7 @@ void expression(Definition& target,const std::string& value,const Symbols& symbo
 }
 }
 
+// Возвращает проверенные описания таблиц в порядке секций файла конфигурации.
 std::vector<Definition> read_config(const std::string& path) {
     auto input=settings_detail::open(path);
     const auto directory=path.substr(0,path.find_last_of("/\\")+1);

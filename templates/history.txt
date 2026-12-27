@@ -1,0 +1,100 @@
+# Необязательный файл. Раскомментируйте нужные секции целиком.
+# В каждой секции обязательны file и variables. Для мгновенных значений
+# задайте every_steps или every_time, для средних за оборот — average = revolution.
+# Оба интервала положительны. При наличии обоих действует только every_time.
+# Ближайший срок history.txt или output.txt ограничивает шаг решателя.
+# При every_time начальный отсчёт на tmin (по умолчанию 0), далее tmin + k*every_time.
+# При every_steps отсчёты на кратных номерах принятых шагов, начиная с первого кратного.
+# Необязательные границы tmin и tmax включаются. В steady время псевдофизическое.
+# Выходной CSV относится к каталогу результатов. В начале строки всегда step,time.
+# buffer_size задаёт максимум строк между сбросами буфера, по умолчанию 1024.
+# Перед recovery, по STOP и при завершении накопленные строки сохраняются.
+
+# Один или несколько датчиков. Путь points относится к каталогу входных данных.
+# В файле координат каждая строка имеет вид [имя] x y z, пример в probes.txt.
+# Доступны узловые поля и группы из output.txt. Для Cp нужны точки на стенке.
+# CFL_local и dt_local относятся к датчику. CFL, dt, dt_min, dt_max общие для шага.
+# Порядок в CSV — step,time, затем поля каждой точки, затем общие столбцы один раз.
+# Без points локальные величины недоступны. Неизвестные поля и ключи вызывают ошибку.
+# [probes]
+# file = history/probes.csv
+# points = probes.txt
+# variables = CFL, p, p_prime, dt, dp_dt, mach, CFL_local, dt_local
+# every_time = 0.001
+# tmin = 0
+# tmax = 1
+# buffer_size = 1024
+
+# Нагрузки газа на ротор при rotation = on. Тяга thrust доступна в 3D.
+# Момент torque считается относительно оси через center по правилу правой руки
+# вокруг +axis из rotation.txt. Знак omega не меняет направления отсчёта.
+# В 2D запрашивайте Fx, Fy, Mz и torque на единицу размаха.
+# Компоненты Fx, Fy, Fz, Mx, My, Mz заданы в неподвижных осях.
+# Момент считается относительно center выбранного блока.
+# При скольжении используйте wall_label = rotor:blade, rotor:hub
+# Для отдельной лопасти задайте её метку в своей секции.
+# power = -omega * torque, положительная мощность означает затрату на валу.
+# Углы указаны в градусах, обороты считаются без знака и без начальной фазы.
+# Для CT, CQ, CP_rotor укажите rotor_radius в единицах сетки и rho_inf в gas.txt.
+# Нужна одна вращающаяся 3D-шайба с ненулевой omega. На висении S_ref не нужен.
+# Радиус относится к винту, а не к внешней границе скользящей шайбы.
+# Для совместного вывода, например variables = thrust, Cx, Cy, Cz, нужны также
+# S_ref и ненулевая скорость внешнего газа. Пример в rotation/thrust/.
+# [rotor]
+# file = history/thrust.csv
+# wall_label = blade_1, blade_2
+# rotor_radius = 1
+# variables = thrust, torque, power, CT, CQ, CP_rotor, azimuth, revolutions
+# every_steps = 1
+
+# Сумма по соосным винтам. block выбирает центр, +axis и отсчёт азимута.
+# Выберите имена блоков и метки из своих rotation.txt и bc.txt.
+# [both_rotors]
+# file = history/total.csv
+# block = upper
+# relative_to = lower
+# wall_label = upper:blade_1, upper:blade_2, lower:blade_1, lower:blade_2
+# variables = azimuth, relative_azimuth, revolutions, thrust, torque, power, Fx, Fy, Fz, Mx, My, Mz
+# every_steps = 1
+
+# Одна строка на полный оборот верхнего винта. Для корпуса можно задать
+# wall_label = stator:body и оставить period_block = upper.
+# Для одноблочного ALE уберите period_block и префиксы блоков перед метками.
+# Удалите строки periodic_*, если нужны только средние. Здесь проверяются
+# две пары оборотов подряд, поэтому сходимость возможна с третьего оборота.
+# [turns]
+# file = history/turns.csv
+# average = revolution
+# period_block = upper
+# wall_label = upper:blade_1, upper:blade_2
+# rotor_radius = 1
+# variables = thrust, torque, power, CT, CQ, CP_rotor
+# periodic_tol = 1e-3
+# periodic_abs_tol = 0
+# periodic_cycles = 2
+
+# Статистика принятого шага на первом стыке из rotation.txt.
+# Угол стороны a относительно b, длина (2D) или площадь (3D), худшие
+# ошибки покрытия и потоков, число использований сквозных и локальных строк.
+# Для каждого стыка укажите собственные номер, секцию и путь CSV.
+# [joint1]
+# interface = 1
+# file = history/joint1.csv
+# variables = relative_azimuth, interface_area, coverage_error, moment_error, mass_imbalance, momentum_imbalance, energy_imbalance, flux_imbalance, rays_used, rays_fallback, fallback_fraction, evaluations
+# every_steps = 1
+
+# Коэффициенты суммарной силы на одной или нескольких метках твёрдой стенки.
+# S_ref задайте в единицах площади сетки, в 2D нужна длина на единицу размаха.
+# При ненулевой скорости потока Cxa направлен вдоль него.
+# [body]
+# file = history/body.csv
+# wall_label = wing, fuselage
+# S_ref = 1
+# variables = Cx, Cy, Cz, Cxa, Cya, Cza
+# every_steps = 1
+
+# Параметры интегрирования можно писать без координат и стенок.
+# [solver]
+# file = history/solver.csv
+# variables = CFL, dt, dt_min, dt_max
+# every_steps = 10

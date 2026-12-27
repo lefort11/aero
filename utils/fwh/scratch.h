@@ -20,8 +20,10 @@ namespace fwh {
 // Временные файлы принадлежат рангу 0. Не публикуем их, поэтому после
 // закрытия читателей StagedFieldFile удалит только созданные им копии.
 class Scratch {
+    // Временные копии историй по исходному пути, общие для всех читателей.
     std::map<std::string,std::unique_ptr<StagedFieldFile>> files_;
 
+    // Возвращает число доступных байтов на диске рабочего каталога.
     static std::uint64_t available(const std::string& directory) {
 #ifdef _WIN32
         ULARGE_INTEGER bytes{};
@@ -33,6 +35,7 @@ class Scratch {
         throw FieldError("Cannot check free space in --scratch "+directory);
     }
 
+    // Копирует выбранные истории в рабочий каталог и запоминает временные файлы.
     void copy(const Settings& s,const std::string& directory) {
         std::uint64_t free=available(directory),total=0;
         std::map<std::string,std::uint64_t> sizes;
@@ -73,6 +76,7 @@ class Scratch {
         }
     }
 public:
+    // Готовит временные копии на ведущем ранге и согласует пути чтения между процессами.
     void prepare(Settings& settings,const Processes& world,const std::string& directory) {
         world.local([&] {
             if (!world.rank) copy(settings,directory);

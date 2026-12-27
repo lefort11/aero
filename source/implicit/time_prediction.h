@@ -2,6 +2,8 @@
 #include "krylov_scratch.h"
 #include "../timestep/node_step.h"
 #include "../parallel/kernel_math.h"
+#include "../viscosity/wall.h"
+#include "../turkel/preconditioner.h"
 #include <cmath>
 
 namespace aero {
@@ -9,6 +11,8 @@ namespace implicit {
 // Полином по принятым слоям служит только начальным приближением нелинейного решения.
 struct TimePrediction {
     const MeshIndex* owned; // Соответствие компактных строк полному локальному полю MPI.
+    const unsigned char* wall=nullptr; // Коды AES в исходной нумерации узлов.
+    viscosity::WallData motion{}; // Связи на пробе полиномиального предиктора.
     unsigned width;         // Число компонент газа на узел.
     unsigned count;         // Число предыдущих слоёв, участвующих в полиноме.
     double* state;          // Текущий слой U_n, на место которого записывается проба.
@@ -21,6 +25,10 @@ struct TimePrediction {
     double dt;             // Доля локального шага для формулы неявного Эйлера.
     double* intervals = nullptr; // Последние два узловых dt в свободном векторе BiCGSTAB.
 
+    const double* origin_field=nullptr; // Неповёрнутый U_n при экстраполяции компонент во вращающемся базисе.
+    double turkel_min_mach=0.; // Минимум β для экстраполяции балансов при auto LTS.
+    double gamma=0.; // Показатель адиабаты газа для преобразования баланса.
+
     // Связывает компактные строки поля с представлением узловых псевдошагов.
     TimePrediction(const MeshIndex* ids, unsigned components, double* values, const double* volume = nullptr,
                    NodeSteps local = {}, double fraction = 0.)
@@ -32,7 +40,9 @@ struct TimePrediction {
         const auto node=owned ? owned[row] : row;
         double* values = state + node*width;
         const double step = rate ? steps.at(node,dt) : 0.;
-        const double multiplier = rate ? step/volumes[node] : 1.;
+        // У нормированных мод PG масса единичная. При Turkel буфер
+        // единиц уже хранит опорный газ, а rate содержит P·R.
+        const double multiplier = rate ? (volumes ? step/volumes[node] : step) : 1.;
         double local_weights[2]{};
         const double* coefficients = weights;
         unsigned used = count;
@@ -58,9 +68,18 @@ struct TimePrediction {
             past[0]=step;
             coefficients=local_weights;
         }
+        // В истории каждой строки сохраняем P(U_n)·R_n. Для интерполяции
+        // самих состояний вместо скоростей никаких преобразований нет.
+        turkel::TimeBlock time{};
+        double pressure=0.;
+        if (rate && turkel_min_mach) {
+            if (!time.prepare(width-2,values,gamma,turkel_min_mach,false)) return;
+            pressure=time.project(rate+row*width);
+        }
         for (unsigned k=0; k<width; ++k) {
             const auto i=row*width+k;
-            const double origin = rate ? rate[i] : values[k];
+            double origin = rate ? rate[i] : (origin_field ? origin_field[i] : values[k]);
+            if (rate && turkel_min_mach) origin+=time.correction(k,pressure);
             double delta = 0.;
             for (unsigned j=0; j<used; ++j) delta += coefficients[j]*(fields[j][i]-origin);
             if (rate) {
@@ -68,6 +87,7 @@ struct TimePrediction {
                 if (save_rate) save_rate[i]=origin;
             } else values[k] = origin + delta;
         }
+        if (motion.thermal) motion.at(wall,node,width-2).impose(width-2,values);
     }
 };
 

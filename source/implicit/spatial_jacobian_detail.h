@@ -6,6 +6,11 @@
 #include "lf_edge_jacobian.h"
 #include "block_layout.h"
 #include "../residual/residual_detail.h"
+#include "../turkel/jacobian.h"
+#include "../sponge/steady.h"
+#ifdef AERO_HAS_ROTATION
+#include "../rotation/implicit_flux.h"
+#endif
 
 namespace aero {
 namespace implicit {
@@ -20,9 +25,7 @@ struct SpatialBlocks {
     const MeshIndex* computed;   // Индексы площадок, поток которых вычисляет процесс.
     // Размеры наборов площадок и строк матрицы.
     MeshIndex face_count, row_count;
-#ifdef AERO_HAS_VISCOSITY
     bool viscous;                // Блоки AES уже заполнены перед добавлением производных конвективных потоков.
-#endif
     // Шаги для узловой временной диагонали.
     NodeSteps local_steps;
     bool roe;                    // Выбор численного потока для матрицы поправки.
@@ -39,6 +42,7 @@ struct SpatialBlocks {
     const double* assembly_state;
     // Начальные данные для дифференцирования граничных условий.
     const double* assembly_initial;
+    TimeOrigin time_start; // Принятое U_n по строкам или по средним PG.
     double* face_values;        // Для внутреннего ребра два блока, для границы один.
 
     // Вклад производной по времени одинаков при первой сборке и при смене шага.
@@ -81,25 +85,73 @@ struct SpatialBlocks {
         }
         return true;
     }
+    // Для физической границы возвращает один диагональный блок. Внешние
+    // данные и скорость сетки уже выражены в осях текущей площадки.
+    AERO_HOST_DEVICE bool physical_block(MeshIndex f,const double* left,const double* initial,
+            double* out,double wn=0.,const FreeBoundaryRules* rules=nullptr) const {
+        const auto& s=grid.surfaces[f];
+        return boundary_detail::block(grid.dim,grid.patches.by_patch[s.patch],grid.patches.free_rules,
+            left,initial,s.area,grid.options.gamma,out,grid.patches.profile(f-grid.edges),wn,rules);
+    }
     // Каждая площадка единожды вычисляет свои производные и пишет только в свою память.
     AERO_HOST_DEVICE bool face_derivatives(MeshIndex f,const double* u,const double* initial,double* out) const {
-        const auto& s = grid.surfaces[f];
-        const double* left = grid.node_row(u, s.begin);
+        const auto& s=grid.surfaces[f];
+        if (f>=grid.edges && s.sector) {
+            for (unsigned k=0;k<stride();++k) out[k]=0.;
+            return true;
+        }
+        const double* left=grid.node_row(u,s.begin);
         if (grid.options.background.active()) return linear_blocks(f,out);
-        if (f >= grid.edges)
-            return boundary_detail::block(grid.dim, grid.patches.by_patch[s.patch], grid.patches.free_rules,
-                    left, grid.boundary_initial(initial, f), s.area, grid.options.gamma, out, grid.patches.profile(f-grid.edges));
+        const bool outer=f>=grid.edges;
+        double wn=0.;
+        bool exterior=false;
+#ifdef AERO_HAS_ROTATION
+        const auto* link=motion.links?motion.links+f:nullptr;
+        // Метка 0 в графе стыков обозначает старый farfield с заданным
+        // вторым состоянием для задачи Римана. У него нет столбца соседа.
+        exterior=link && outer && !s.patch;
+        if (link || motion.speed) {
+            wn=link?link->wn:motion.speed[f];
+            if (outer && !exterior) {
+                const rotation::BoundaryProjection prescribed(rotation::boundary_turn(motion,f),grid,f,initial);
+                return physical_block(f,left,prescribed.state(),out,wn,prescribed.data());
+            }
+        }
+#endif
+        if (outer && !exterior) return physical_block(f,left,grid.boundary_initial(initial,f),out);
+        const double* right=outer?grid.boundary_initial(initial,f):grid.node_row(u,s.end);
+        const double* neighbour_state=right;
         EdgeFluxJacobian edge;
-        const euler_detail::FaceStates states = {grid.dim, left, grid.node_row(u, s.end), s.area,
-                                                 grid.options.gamma, s.upwind(grid.options.upw_coeff)};
-        const bool valid = roe ? roe_edge_jacobian(states, s.measure, edge, simplified,grid.options.entropy_fix)
-                               : lf_edge_jacobian(states, s.measure, edge, simplified);
-        if (!valid)
-            return false;
-        const unsigned count = stride();
-        for (unsigned k = 0; k < count; ++k) {
-            out[k] = edge.left[k];
-            out[count + k] = edge.right[k];
+#ifdef AERO_HAS_ROTATION
+        double projected[5];
+        if (link && s.measure>0.) {
+            rotation::project_neighbour(*link,grid.components(),right,projected);
+            neighbour_state=projected;
+        }
+        // У чистой связи P/K нет нормали, поэтому задачи Римана здесь нет.
+        if (link && s.measure==0.) edge={};
+        else
+#endif
+        {
+            const euler_detail::FaceStates states={grid.dim,left,neighbour_state,s.area,
+                                                   grid.options.gamma,s.upwind(grid.options.upw_coeff)};
+            const bool valid=
+                grid.options.turkel_min_mach ?
+                    turkel::edge_jacobian(states,s.measure,roe,simplified,grid.options.turkel_min_mach,
+                                          grid.options.entropy_fix,edge) :
+                roe?roe_edge_jacobian(states,s.measure,edge,simplified,grid.options.entropy_fix,wn)
+                                :lf_edge_jacobian(states,s.measure,edge,simplified,wn);
+            if (!valid) return false;
+        }
+#ifdef AERO_HAS_ROTATION
+        if (link && !outer && !rotation::contact_blocks(motion,f,grid.dim,s,left,neighbour_state,edge)) return false;
+        if (link && !outer && !rotation::complete_link(*link,grid.dim,grid.options.gamma,
+                                                      left,right,s.measure>0.,edge)) return false;
+#endif
+        const unsigned count=stride();
+        for (unsigned k=0;k<count;++k) {
+            out[k]=edge.left[k];
+            if (!outer) out[count+k]=edge.right[k];
         }
         return true;
     }
@@ -107,6 +159,10 @@ struct SpatialBlocks {
     AERO_HOST_DEVICE bool differentiate(MeshIndex f,const double* u,const double* initial) const {
         return face_derivatives(f,u,initial,face_block(f));
     }
+#ifdef AERO_HAS_ROTATION
+    rotation::LinearMotion motion{}; // Положение и коэффициенты ALE текущей сборки.
+#endif
+    sponge::SteadySource absorption{}; // Источник пространственной диагонали, общий для BJ и CSGS.
     // Каждый исполнитель владеет одной строкой плотного блока (GPU) или всем блоком (CPU).
     // Одна и та же формула обрабатывает обычное ребро, границу и кратные связи.
     template<bool direct=false>
@@ -115,18 +171,22 @@ struct SpatialBlocks {
         const MeshIndex i = node(row);
         const unsigned width = grid.components();
         const unsigned stride = width*width;
+        const auto constraint=grid.options.wall_state(i,width-2);
+        // Для проекции работы нужна вся строка. Только на стенке выполняем
+        // её одним потоком, остальные компоненты этой строки пропускаем.
+        if (constraint.prescribed()) {
+            if (first) return true;
+            equations=width;
+        }
         const unsigned offset = first*width;
         const unsigned count = equations*width;
         double diagonal[25] = {};
-#ifdef AERO_HAS_VISCOSITY
         const bool add_to_existing = viscous;
         if (viscous) {
             const auto diffusion = layout.view(values, rows[row], width, true);
             for (unsigned k = 0; k < count; ++k) diagonal[k] = diffusion[offset+k];
         }
-#else
-        const bool add_to_existing = false;
-#endif
+        bool paired=false;
         for (MeshIndex p=grid.offsets[i]; p<grid.offsets[i+1]; ++p) {
             const auto entry = grid.incidence[p];
             const auto f=entry.face();
@@ -136,6 +196,7 @@ struct SpatialBlocks {
             // читают общую запись вычисленной грани. Ориентация и порядок суммы одинаковы.
             const double* pair=direct ? local : face_block(f);
             if (f >= grid.edges) {
+                paired|=grid.surfaces[f].sector==1;
                 const double* boundary=pair+offset;
                 for (unsigned k=0; k<count; ++k) diagonal[k] += boundary[k];
                 continue;
@@ -157,9 +218,14 @@ struct SpatialBlocks {
                 if (((slot&1) || block.neighbours) && !euler_detail::finite(block[offset+k])) return false;
             }
         }
-#ifdef AERO_HAS_VISCOSITY
         if (viscous) {
-            const bool wall = grid.options.wall && grid.options.wall[i];
+            bool wall = grid.options.wall && grid.options.wall[i];
+            if (constraint.prescribed()) {
+                constraint.matrix(grid.dim,viscosity::WallState::Diagonal{diagonal});
+                for (MeshIndex p=rows[row]+1;p<rows[row+1];++p)
+                    constraint.matrix(grid.dim,layout.view(values,p,width,false));
+                wall=false;
+            }
             for (unsigned r = 0; r < equations; ++r) {
                 // Невязка импульса на неподвижной стенке тождественно нулевая.
                 // Обнуляем всю пространственную строку уже после консервативной сборки.
@@ -175,10 +241,34 @@ struct SpatialBlocks {
                 }
             }
         }
-#endif
+        // Проекция произведения берёт полусумму двух строк. Удвоение
+        // только пространственной части даёт сумму потоков, а временной
+        // блок и источники полного объёма попадут в результат ровно раз.
+        if (paired) {
+            for (unsigned k=0;k<count;++k) diagonal[k]*=2.;
+            for (MeshIndex p=rows[row]+1;p<rows[row+1];++p) {
+                const auto block=layout.view(values,p,width,false);
+                for (unsigned k=offset;k<offset+count;++k) block.set(k,2.*block[k]);
+            }
+        }
         if (volumes) {
+#ifdef AERO_HAS_ROTATION
+            if (motion.frame.frozen && !constraint.prescribed())
+                motion.frame.diagonal(i,grid.dim,volumes[i],first,equations,diagonal);
+#endif
+            if (absorption.rows.count)
+                absorption.add_diagonal(i,volumes[i],width,first,equations,diagonal);
             double mass;
             if (!time_mass(i,volumes,dt,mass)) return false;
+            // Матрицу P⁻¹ фиксируем по тому же U_n, что и в правой части.
+            // Не храним отдельный массив плотных блоков на сетке.
+            if (grid.options.turkel_min_mach) {
+                turkel::TimeBlock time;
+                if (!time_start.state || !time.prepare(grid.dim,time_start.at(row,i,width),grid.options.gamma,
+                                                  grid.options.turkel_min_mach,true)) return false;
+                constraint.project_time(time);
+                time.add_matrix(mass,first,equations,diagonal);
+            }
             for (unsigned r = 0; r < equations; ++r) {
                 const unsigned k = first + r;
                 double& coefficient = diagonal[r*width + k];

@@ -150,9 +150,18 @@ void dimension(unsigned d) {
     t.config=parse("bc_type adiabatic_wall",d);
     require(t.config.type()==BoundaryType::Wall,"no-slip wall identifier");
     run(t,"adiabatic wall pressure flux");
+    require(!t.config.isothermal() && t.config.wall_temperature()==0.,"adiabatic thermal marker");
+    t.config=parse("bc_type isothermal_wall\nT 1.125",d);
+    require(t.config.type()==BoundaryType::Wall && t.config.isothermal() &&
+            t.config.wall_temperature()==1.125,"isothermal temperature round trip");
+    run(t,"isothermal wall pressure flux");
     t.config=parse("bc_type novisc_wall",d);
     require(t.config.type()==BoundaryType::SlipWall,"slip wall identifier");
     run(t,"slip wall pressure flux");
+    t.config=parse("bc_type symmetry",d);
+    require(t.config.type()==BoundaryType::Symmetry && !solid_wall(t.config.type()),
+            "symmetry is not a load-bearing wall");
+    run(t,"symmetry pressure flux");
     t.area[0] = t.area[1] = 0;
     error(t, BoundaryStatus::InvalidArgument);
 }
@@ -277,6 +286,9 @@ int main(int argc, char** argv) {
                  "bc_type free\ninflow base_p\noutflow base_u", "bc_type free\nsuperin\noutflow base_u",
                  "bc_type free\nsuperin\ninflow base_p", valid + "\nsuperin", valid + "\ninflow base_u",
                  valid + "\noutflow base_p", "bc_type superout", "bc_type superin", "bc_type wall\nsuperin",
+                 "bc_type isothermal_wall", "bc_type isothermal_wall\nT -1", "bc_type isothermal_wall\nT 0",
+                 "bc_type isothermal_wall\nT nan", "bc_type isothermal_wall\nT 1\nT 2",
+                 "bc_type adiabatic_wall\nT 1", "bc_type novisc_wall\nT 1", valid+"\nT 1",
                  "bc_type wall\ninflow base_u", "bc_type free\ninflow superin\noutflow base_u",
                  free_block("", "in_char profile", "base_p"), free_block("", "base_p", "in_char"),
                  free_block("", "base_u", "superout"), free_block("uz=1", "base_p", "base_u"),

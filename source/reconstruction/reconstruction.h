@@ -7,7 +7,9 @@
 #include "weno.h"
 
 namespace aero {
-typedef unsigned long long ReconstructionIndex;
+// Номера опор и смещения CSR используются напрямую и в таблицах сетки.
+// На LP64 тип uint64_t обычно совпадает с unsigned long, а не с unsigned long long.
+using ReconstructionIndex = MeshIndex;
 
 // Для наклона по двум узлам сумма уже записана через разность поля.
 // Первый коэффициент при этом не читается, а второй сохраняется в double.
@@ -21,7 +23,9 @@ struct TwoNodeSlope {
 };
 // Один узел объединённого шаблона EBR5 и номера двух точных весов в словаре плитки.
 struct EbrTerm {
+    // Индекс узла в шаблоне реконструкции.
     unsigned node;
+    // Левый и правый индексы в компактной записи.
     unsigned short left,right;
 };
 
@@ -65,6 +69,7 @@ struct StencilRow {
         return central ? (i ? central_second : central_first) :
                (pair ? (i ? pair->second : pair->first) : (nodes32 ? nodes32[i] : nodes[i]));
     }
+    // Возвращает вес указанного элемента шаблона с учётом формата хранения.
     AERO_HOST_DEVICE double weight(ReconstructionIndex i) const {
         if (central==4) return *weights;
         if (central>=2) {
@@ -132,6 +137,7 @@ struct ReconstructionStencilView {
     // Сборщик использовал одну центральную и две ближние строки для обеих сторон.
     // В CSR эти строки записаны дважды, в компактной таблице могут храниться один раз.
     bool matching_edge_slopes;
+    // Проверяет доступность ранее вычисленных наклонов для повторного использования.
     AERO_HOST_DEVICE bool can_reuse_slopes() const { return matching_edge_slopes || shared_edge_slopes; }
     // Проверяет наличие отдельной таблицы владельцев сторон шаблона.
     AERO_HOST_DEVICE bool has_owners() const { return row_owner || owner_edges; }
@@ -397,29 +403,19 @@ void aero_reconstruction_device_view(void* state, aero::ReconstructionStencilVie
 namespace aero {
 enum class ReconstructionSideScheme { FirstOrder, EdgeAverage, Ebr3, Ebr5, Weno3, Weno5, Mp5, MPWENO5 };
 
-enum class StencilGeometry { Straight, Ijk, Pl, Auto };
-// Выбранная схема, допуски и параметры построения опор реконструкции.
-struct ReconstructionOptions {
-    // Способ геометрического продолжения шаблона.
-    StencilGeometry geometry = StencilGeometry::Straight;
-    double max_turn_degrees = 36.; // Максимальное отклонение опоры от продолжения ребра.
+// Параметры запуска дополняются опорами и режимом построения для конкретной сетки.
+struct ReconstructionOptions : ReconstructionSettings {
     std::vector<std::string> wall_labels; // Физические метки, от которых растут слои PL.
-    std::vector<int> node_layers; // При разбиении номера слоёв передаются на вспомогательную сетку.
+    std::vector<int> node_layers; // Номера слоёв на вспомогательной сетке раздела.
+    double relative_tolerance = 1.e-10; // Относительный допуск поиска геометрических опор.
+    bool solver_rows_only = false; // Хранить только строки, читаемые потоком.
+    double weno_epsilon = 1.e-40; // Параметр ε для квадратов разделённых разностей WENO в единицах сетки.
+    bool require_complete_stencil = false; // Считать понижение порядка ошибкой.
 
-    ReconstructionScheme scheme; // Схема, запрошенная для обеих сторон всех рёбер.
-    // Параметры геометрии относятся к EBR и WENO. Для первого порядка внешние точки не требуются.
-    double relative_tolerance;
-    bool mpweno_ad_corr = true; // Добавлять chi_boost к нелинейным весам MPWENO5.
-    double mp5_alpha = 4; // По умолчанию 4. Для явной схемы солвер учитывает CFL.
-    bool solver_rows_only = false; // В рабочем шаблоне храним только строки, читаемые потоком.
-    // Параметр ε для квадратов разделённых разностей WENO в единицах сетки.
-    double weno_epsilon;
-    // В строгом режиме понижение порядка относительно запрошенной схемы считается ошибкой.
-    bool require_complete_stencil;
-    // Задаёт исходную схему EBR3 и стандартные допуски реконструкции.
-    ReconstructionOptions()
-        : scheme(ReconstructionScheme::Ebr3), relative_tolerance(1.e-10), weno_epsilon(1.e-40),
-          require_complete_stencil(false) {}
+    // Задаёт схему EBR3 и стандартные допуски для самостоятельного построения шаблона.
+    ReconstructionOptions() = default;
+    // Копирует общие настройки запуска без меток и номеров слоёв других сеток.
+    explicit ReconstructionOptions(const ReconstructionSettings& settings) : ReconstructionSettings(settings) {}
 };
 
 // Владеет CSR-строками, весами и геометрическими масштабами шаблона.

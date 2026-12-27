@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <set>
+#include <numeric>
 
 namespace aero {
 namespace {
@@ -49,9 +50,19 @@ struct Cover {
                 incident[n].push_back(c);
         }
     }
+    const SectorMap* sector=nullptr; // Непустой указатель выбирает поворот вместо переноса.
+    std::vector<SectorDonor> donors; // Донор и шаг поворота каждого добавленного образа.
+    int step=0; // Номер добавляемого сектора по модулю числа секторов.
+    rotation::Turn turn{}; // Преобразование в текущий сектор.
+
     // Находит или создаёт геометрический образ узла через периодическую границу.
     Id image(Id n, Coordinate shift) {
-        const Coordinate target = m.coordinate(n) + shift;
+        Coordinate target = m.coordinate(n) + shift;
+        if (sector) {
+            target=target-sector->pair.center;
+            turn.apply(3,target.begin());
+            target=target+sector->pair.center;
+        }
         auto& candidates = images[dof[n]];
         for (Id i : candidates)
             if (std::hypot(std::hypot(data.x[i] - target[0], data.y[i] - target[1]), data.z[i] - target[2]) <=
@@ -63,12 +74,14 @@ struct Cover {
         data.z.push_back(target[2]);
         candidates.push_back(id);
         field.push_back(dof[n]);
+        if (sector) donors.push_back({n,step});
         return id;
     }
     // Добавляет образ ячейки в расширенную сетку периодического шаблона.
     void add_cell(Id c, Coordinate shift) {
         MeshCell cell = m.cell(c);
-        if (!cells.emplace(c, image(cell.node_id(0), shift)).second)
+        // В секторе первая вершина может лежать на оси и совпадать во всех образах.
+        if (!cells.emplace(c, sector ? Id(step) : image(cell.node_id(0), shift)).second)
             return;
         for (Id k = 0; k < cell.face_count(); ++k) {
             Ids cycle;
@@ -101,6 +114,44 @@ struct Cover {
         }
         data.cell_faces.offsets.push_back(data.cell_faces.indices.size());
     }
+    // Достраивает звёзды срезов. Для луча через ось нужна вся окружность
+    // первой звезды, даже когда угол сектора меньше половины оборота.
+    void rotate_layers(const SectorMap& map,const std::vector<std::pair<Id,Id>>& pairs,unsigned rings) {
+        sector=&map;
+        const int count=static_cast<int>(std::round(360./std::abs(map.pair.angle)));
+        cells.clear();
+        // Добавляем каждую ячейку один раз для данного углового положения.
+        const auto place=[&](Id node,int offset) {
+            step=offset%count;
+            if (step<0) step+=count;
+            if (!step) return;
+            turn=sector->turn(step);
+            for (Id cell:incident[node]) add_cell(cell,{});
+        };
+        std::map<Id,std::pair<Id,int>> other;
+        for (const auto& pair:pairs) {
+            const auto a=pair.first,b=pair.second;
+            if (a==b) {
+                for (int k=1;k<count;++k) place(a,k);
+            } else {
+                other[a]={b,-1};
+                other[b]={a,1};
+                place(a,1);
+                place(b,-1);
+            }
+        }
+        Id begin=0;
+        for (unsigned layer=1;layer<rings;++layer) {
+            const Id end=donors.size();
+            for (;begin<end;++begin) {
+                const auto donor=donors[begin];
+                place(donor.node,donor.step);
+                const auto it=other.find(donor.node);
+                if (it!=other.end()) place(it->second.first,donor.step+it->second.second);
+            }
+        }
+        finish();
+    }
     // Дополняет сетку периодическими образами, необходимыми для реконструкции.
     void extend(unsigned rings) {
         Id begin = 0, end = m.node_count;
@@ -117,6 +168,10 @@ struct Cover {
             begin = end;
             end = data.x.size();
         }
+        finish();
+    }
+    // Отмечает край временного покрытия после склейки внутренних граней.
+    void finish() {
         Ids count(data.face_nodes.offsets.size() - 1, 0);
         for (Id f : data.cell_faces.indices)
             ++count[f];
@@ -149,6 +204,19 @@ Mesh periodic_stencil_cover(const Mesh& mesh, const Ids& dof, Id count, double t
     field = std::move(cover.field);
     return Mesh(std::move(cover.data));
 }
+// Использует ту же сборку граней, что перенос. Поле исходных узлов
+// остаётся раздельным, поскольку компоненты импульса на срезах различны.
+Mesh sector_stencil_cover(const Mesh& mesh,const SectorMap& map,const std::vector<std::pair<Id,Id>>& pairs,
+                          unsigned rings,std::vector<SectorDonor>& donors) {
+    Ids dof(mesh.view().node_count);
+    std::iota(dof.begin(),dof.end(),Id(0));
+    for (const auto& p:pairs) dof[p.second]=p.first;
+    Cover cover(mesh,dof,dof.size(),map.tolerance);
+    cover.rotate_layers(map,pairs,rings);
+    donors=std::move(cover.donors);
+    return Mesh(std::move(cover.data));
+}
+
 // Подготавливает реконструкцию на периодическом покрытии и сводит её к общим узлам.
 ReconstructionStencil PeriodicDomain::prepare(const ReconstructionOptions& options) const {
     Ids field;

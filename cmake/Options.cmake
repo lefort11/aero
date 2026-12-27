@@ -1,3 +1,19 @@
+if(AERO_REQUIRE_ARM64)
+    # Имя хоста не гарантирует, что компиляторы выпускают код для ARM64.
+    include(CheckSourceCompiles)
+    foreach(lang C CXX)
+        check_source_compiles(${lang} "
+            #if !defined(__aarch64__) || !defined(__LP64__)
+            #error Expected 64-bit ARM
+            #endif
+            int main(void) { return 0; }" AERO_${lang}_ARM64)
+        if(NOT AERO_${lang}_ARM64)
+            message(FATAL_ERROR "The ARM64 preset requires an AArch64 ${lang} compiler. "
+                "Run on ARM64 or select a matching toolchain and configure with --fresh.")
+        endif()
+    endforeach()
+endif()
+
 if(WIN32 AND NOT MINGW)
     message(FATAL_ERROR "Use the MinGW toolchain with Ninja on Windows")
 endif()
@@ -12,6 +28,10 @@ if(WIN32 AND AERO_BACKEND STREQUAL "CUDA")
 endif()
 
 if(AERO_OPENMP)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+        # Homebrew устанавливает libomp отдельно от системного компилятора.
+        list(APPEND CMAKE_PREFIX_PATH "/opt/homebrew/opt/libomp")
+    endif()
     # FindOpenMP в MinGW по умолчанию предпочитает импортную libgomp.dll.a.
     # При статической линковке она конфликтует с libgomp.a из -fopenmp.
     if(AERO_STATIC AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -25,6 +45,17 @@ if(AERO_OPENMP)
 endif()
 find_package(Threads REQUIRED)
 add_library(aero_settings INTERFACE)
+option(AERO_ENABLE_PETROVGALERKIN "Build sparse EBR-PG when source/petrovgalerkin is present" ON)
+if(AERO_ENABLE_PETROVGALERKIN AND EXISTS "${PROJECT_SOURCE_DIR}/source/petrovgalerkin/driver.cpp")
+    set(aero_pg ON)
+    target_compile_definitions(aero_settings INTERFACE AERO_HAS_PETROVGALERKIN=1)
+endif()
+# Один признак для компилятора CPU и отдельной команды сборки ядер CUDA/HIP.
+option(AERO_ENABLE_ROTATION "Build rigid mesh rotation when source/rotation is present" ON)
+if(AERO_ENABLE_ROTATION AND EXISTS "${PROJECT_SOURCE_DIR}/source/rotation/settings.h")
+    set(aero_rotation ON)
+    target_compile_definitions(aero_settings INTERFACE AERO_HAS_ROTATION=1)
+endif()
 target_link_libraries(aero_settings INTERFACE Threads::Threads)
 if(AERO_OPENMP)
     target_link_libraries(aero_settings INTERFACE OpenMP::OpenMP_CXX)
@@ -37,6 +68,10 @@ target_compile_definitions(aero_settings INTERFACE AERO_MIXED_LINEAR=$<BOOL:${AE
 set(release_options ${AERO_RELEASE_FLAGS})
 if(AERO_NATIVE)
     list(APPEND release_options ${AERO_NATIVE_FLAGS})
+elseif(AERO_REQUIRE_ARM64)
+    # При автоматическом FMA прямой и поэтапный расчёты могут округляться
+    # по-разному. Явные вызовы fma в численных схемах остаются в силе.
+    list(APPEND release_options -ffp-contract=off)
 endif()
 list(JOIN release_options " " release_flags)
 list(JOIN AERO_DEBUG_FLAGS " " debug_flags)

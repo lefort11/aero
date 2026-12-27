@@ -12,14 +12,14 @@ import sys
 import tempfile
 
 from exact import CASES
-from mpi_common import program
+from mpi_common import check_backend, program
 
 QA = Path(__file__).resolve().parent
 RECONSTRUCTIONS = ("first_order", "ebr3", "ebr5", "weno3", "weno5", "mp5", "MPWENO5")
 VARIABLES = ("characteristic", "flux")
 FLUXES = ("roe", "lf")
 TIME_SCHEMES = ("euler", "ssprk3")
-SCHEME_KEYS = ("reconstruction", "reconstruction_variables", "euler_solver", "time_scheme")
+SCHEME_KEYS = ("reconstruction", "reconstruction_variables", "riemann_solver", "time_scheme")
 
 
 def binary(name, override):
@@ -83,6 +83,7 @@ def read_snapshot(path, count, dim, time, expected):
     """Проверяет описание снимка и извлекает значения полей в ожидаемом порядке узлов."""
     words = iter(path.read_text(encoding="ascii").split())
 
+    # Проверяет очередные токены снимка и продвигает позицию чтения.
     def expect(*tokens):
         for token in tokens:
             actual = next(words, None)
@@ -256,10 +257,8 @@ def run_case(name, variants, options, solver, exporter, progress, total):
                 work = Path(work)
                 prepare_variant(work, folder, main, mesh, variant, options)
                 log = execute([solver, f"--input={work}", f"--output={work}"])
-                if f"Active backend = {active}" not in log.splitlines():
-                    raise RuntimeError(
-                        f"{name}/{label}: solver did not confirm {active}.\n{log.strip()}"
-                    )
+                check_backend(log, options.backend != "cpu", device=options.device,
+                              expected=options.backend.upper())
                 snap = work / "final.fields"
                 fields = read_snapshot(snap, len(coords), dim, time, exact)
                 limits = tolerances.get(variant[0], tolerances["default"])
@@ -268,7 +267,7 @@ def run_case(name, variants, options, solver, exporter, progress, total):
                 if problems:
                     raise ValueError(" | ".join(problems))
                 print(f"  OK  {active}  max/mean  {summary}", flush=True)
-        except (OSError, ValueError, StopIteration, KeyError) as exc:
+        except (OSError, ValueError, StopIteration, KeyError, AssertionError) as exc:
             failures += 1
             print(f"  FAIL  {name}/{label}: {exc}", flush=True)
     return failures

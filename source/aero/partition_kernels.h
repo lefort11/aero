@@ -3,10 +3,12 @@
 #include "../parallel/kernel_math.h"
 #include "../residual/residual_detail.h"
 #include "../explicit/explicit_stage.h"
-#include "../mesh/mesh_index.h"
-#ifdef AERO_HAS_SPONGE
-#include "../sponge/step.h"
+#include <type_traits>
+#ifdef AERO_HAS_ROTATION
+#include "../rotation/motion.h"
 #endif
+#include "../mesh/mesh_index.h"
+#include "../sponge/step.h"
 
 namespace aero {
 namespace viscosity { struct Operator; }
@@ -39,16 +41,36 @@ struct Grid {
     double *initial, *state, *original;
     // Потоки газа, индексируемые по площадке.
     EulerFluxResult* flux;
-#ifdef AERO_HAS_TURBULENCE
     const viscosity::Operator* filtered_gas; // На цельной сетке готовим материал при обновлении газа.
-#endif
     // Рабочая память для регистрации недопустимых состояний.
     Index* bad;
     Index *failed_count, *failed_nodes; // Список недопустимых собственных узлов для отката на GPU.
-#ifdef AERO_HAS_SPONGE
-    sponge::Stage absorption; // Заполняется только для совмещённой последней стадии.
+#ifdef AERO_HAS_ROTATION
+    rotation::Spin spin; // Общая для пакета ось и угловая скорость в базисе импульса.
+    Index stage_offset; // Начало диапазона ошибок узлов этой стадии в очереди одного GPU.
 #endif
+    sponge::Stage absorption; // Заполняется только для совмещённой последней стадии.
 };
+// Переводит приращение residual в приращение давления в состоянии u размерности dim.
+// Для газа используется показатель gamma, а при linear давление уже хранится в поле.
+AERO_HOST_DEVICE inline double pressure_derivative(unsigned dim,double gamma,bool linear,
+                                                   const double* u,const double* residual) {
+    // В Linear последняя компонента состояния уже является пульсацией давления.
+    double pressure_balance = residual[dim + 1];
+    if (!linear) {
+        // В Euler p = (gamma-1)*(E - |m|²/(2*rho)). Дифференцируем по
+        // консервативным переменным в состоянии именно записываемого слоя.
+        double speed_squared = 0.;
+        for (unsigned axis = 0; axis < dim; ++axis) {
+            const double velocity = u[1 + axis] / u[0];
+            pressure_balance -= velocity * residual[1 + axis];
+            speed_squared += velocity * velocity;
+        }
+        pressure_balance = (gamma - 1.) *
+                           (pressure_balance + .5 * speed_squared * residual[0]);
+    }
+    return pressure_balance;
+}
 // Пространственный оператор хранит интегральные потоки на гранях. Складываем их
 // с теми же знаками и вязкими членами, что и при обновлении решения.
 struct PressureRate {
@@ -71,21 +93,8 @@ struct PressureRate {
             return;
         }
         const unsigned dim = geometry.dim;
-        // В Linear последняя компонента состояния уже является пульсацией давления.
-        double pressure_balance = residual[dim + 1];
-        if (!geometry.options.background.active()) {
-            // В Euler p = (gamma-1)*(E - |m|²/(2*rho)). Дифференцируем по
-            // консервативным переменным в состоянии именно записываемого слоя.
-            const double* u = geometry.node_row(state, node);
-            double speed_squared = 0.;
-            for (unsigned axis = 0; axis < dim; ++axis) {
-                const double velocity = u[1 + axis] / u[0];
-                pressure_balance -= velocity * residual[1 + axis];
-                speed_squared += velocity * velocity;
-            }
-            pressure_balance = (geometry.options.gamma - 1.) *
-                               (pressure_balance + .5 * speed_squared * residual[0]);
-        }
+        const double pressure_balance=pressure_derivative(dim,geometry.options.gamma,
+            geometry.options.background.active(),geometry.node_row(state,node),residual);
         // Невязка положительна при оттоке. Правая часть для узла равна -R/V.
         values[row] = -pressure_balance / volumes[node];
     }
@@ -100,60 +109,68 @@ AERO_HOST_DEVICE inline bool admissible_node(const residual_detail::Geometry& ge
     return euler_state(geometry.dim, geometry.node_row(state, node), geometry.options.gamma, gas) == EulerStatus::Success;
 }
 // Кэш описывает всё текущее поле только при проверке каждого локального узла.
+// Добавляет в failed локальные номера недопустимых собственных строк.
+// При наличии cache одновременно сохраняет декодированный газ для расчёта потоков.
+template<class Nodes,class Failures>
+inline void failed_gas_nodes(const residual_detail::Geometry& geometry,const double* field,
+                             const Nodes& owned,Failures& failed,EulerState* cache=nullptr) {
+    for (Index node:owned)
+        if (!admissible_node(geometry,field,node,cache)) failed.push_back(node);
+}
+
 inline EulerState* validation_cache(const residual_detail::Geometry& geometry, bool whole_mesh, MeshIndex owned) {
     return whole_mesh && geometry.packed.state_nodes == owned ? geometry.packed.gas : nullptr;
 }
 // Обновляет один собственный узел. k — его номер среди узлов процесса.
-// Ненулевая размерность выбирает совмещённую стадию с поглощением.
-// На цельной сетке с кэшем газа dense исключает чтение таблицы владельцев.
-template<unsigned dimension=0, bool dense=false>
-KOKKOS_FORCEINLINE_FUNCTION bool update_node(const Grid& g, Index k, explicit_detail::Stage stage,
+// За шаг dt применяет stage, при save_original сохраняет состояние до шага.
+// absorb включает гашение после явного обновления, dense означает прямую
+// нумерацию с кэшем газа. Возвращает false при недопустимом состоянии.
+template<bool absorb=false, bool dense=false, bool inviscid=false, class Stage=explicit_detail::Stage>
+KOKKOS_FORCEINLINE_FUNCTION bool update_node(const Grid& g, Index k, Stage stage,
                                              double dt, bool save_original) {
     const auto& geometry = g.geometry;
     const Index node = dense || !g.owned ? k : g.owned[k];
     // У совмещённого ядра наличие кэша определено до запуска. В обычной
     // стадии оставляем прежнюю проверку, в том числе для режима отката.
-    const bool cache = dimension ? dense : !g.owned && geometry.packed.gas;
-    const unsigned width = geometry.components<dimension>();
+    const bool cache = absorb ? dense : !g.owned && geometry.packed.gas;
+    const unsigned width = geometry.components();
+#if !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+    // На CPU вычисляем экспоненту до накопления невязки, чтобы вызов
+    // математической библиотеки не вытеснял пять готовых сумм из регистров.
+    const auto damp=absorb?g.absorption.prepare(width,node,dt):sponge::Damping{nullptr,sponge::Weights(0.)};
+#endif
     double residual[5];
     // Сначала собираем всю строку выходящих потоков из готового буфера стадии.
-    if (!residual_detail::assemble_node_residual<dimension>(geometry, node, g.flux, residual))
+    if (!residual_detail::assemble_node_residual<false,inviscid>(geometry, node, g.flux, residual))
         return false;
 
-    // Обновляем только активную часть локальной строки. Та же граница цикла,
-    // что и при сборке, сохраняет компоненты невязки в регистрах до их чтения.
-    for (unsigned c=0;c<5;++c) if (c<width) {
-        // В поле есть и узлы соседей. В компактном снимке позиция k считается только среди собственных узлов.
-        double& current = g.state[node * width + c];
-        const Index saved_entry = k * width + c;
-        if (save_original)
-            g.original[saved_entry] = current;
-        // На стадиях со смешиванием читаем U_n. Для Эйлера буфер снимка может отсутствовать.
-        const double step_start = stage.uses_step_start() ? g.original[saved_entry] : current;
-        // На совмещённой стадии освободившаяся компонента невязки хранит
-        // результат до гашения. В глобальную память попадёт только итоговая строка.
-        if (!explicit_detail::advance_component(stage, step_start, current, residual[c], g.volumes[node], dt,
-                                                dimension ? residual[c] : current))
-            return false;
-    }
-#ifdef AERO_HAS_SPONGE
-    if (dimension) {
-        if (!g.absorption.finish<dimension+2>(node,dt,geometry.options.gamma,
-                geometry.options.background.active(),cache,residual)) return false;
-        for (unsigned c=0;c<width;++c) g.state[node*width+c]=residual[c];
-    }
-#else
-    static_assert(dimension==0,"Fused stage requires sponge");
+    // В поле есть и узлы соседей. В компактном снимке k считает только собственные узлы.
+    double* current=g.state+node*width;
+    double* start=g.original ? g.original+k*width : nullptr;
+    // Поворот и гашение завершаются в строке невязки до записи газа в поле.
+    // На обычной стадии обновляем поле сразу, как и при откате.
+    constexpr bool buffered = absorb || !std::is_same<Stage,explicit_detail::Stage>::value;
+    double* next = buffered ? residual : current;
+    if (!advance_gas(stage,width,start,current,residual,g.volumes[node],dt,next,save_original))
+        return false;
+    if (absorb) {
+        // На GPU адрес эталона и вес нужны лишь в момент смешивания.
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+        const auto damp=g.absorption.prepare(width,node,dt);
 #endif
+        if (!damp.finish(width,geometry.options.gamma,
+                geometry.options.background.active(),cache,residual)) return false;
+    }
+    if (!inviscid) geometry.options.wall_state(node,width-2).impose(width-2,next);
+    // У вращения и поглощения временная строка уже содержит результат.
+    // Сохраняем его в поле и декодируем напрямую, без повторного чтения поля.
+    if (buffered) for (unsigned c=0;c<5;++c) if (c<width) current[c]=residual[c];
     // Без списка owned обрабатываем всё поле. Пока строка в кэше, готовим газ для следующей стадии.
     // В разделённой сетке сначала должен закончиться обмен состояниями с соседями.
     if (cache) {
-        if (dimension)
-            residual_detail::decode_gas_row(width-2, residual, geometry.options.gamma, geometry.packed.gas[node]);
-        else
-            residual_detail::decode_nodal_gas(geometry.dim, g.state, geometry.options.gamma, node, geometry.packed.gas);
+        residual_detail::decode_gas_row(geometry.dim,next,geometry.options.gamma,geometry.packed.gas[node]);
         if (!geometry.options.retry_nonphysical && !(geometry.packed.gas[node].density > 0.)) return false;
-    } else if (!dimension && !geometry.options.retry_nonphysical && !geometry.options.background.active()) {
+    } else if (!absorb && !geometry.options.retry_nonphysical && !geometry.options.background.active()) {
         // Даже на последней стадии проверяем допустимость принятого состояния.
         EulerState gas;
         if (euler_state(geometry.dim, g.state + node * width, geometry.options.gamma, &gas) != EulerStatus::Success)
@@ -163,22 +180,14 @@ KOKKOS_FORCEINLINE_FUNCTION bool update_node(const Grid& g, Index k, explicit_de
 }
 
 // При совмещении с подготовкой материала GPU обрабатывает всю сетку в прямой нумерации.
-template<bool fused_sa, unsigned dimension, bool dense>
-KOKKOS_FORCEINLINE_FUNCTION bool advance_owned_node(const Grid& g, Index k, explicit_detail::Stage stage,
+template<bool fused_sa, bool absorb, bool dense, class Stage>
+KOKKOS_FORCEINLINE_FUNCTION bool advance_owned_node(const Grid& g, Index k, Stage stage,
         double dt, StageSave save, const viscosity::Operator* material, const turbulence::View* sa) {
-#ifdef AERO_HAS_TURBULENCE
     if (fused_sa) sa = material ? &material->sa : nullptr;
     if (sa && (!fused_sa || sa->active))
         sa->advance_explicit(fused_sa || !g.owned ? k : g.owned[k],stage,dt,save != StageSave::None);
-#else
-    (void)sa;
-#endif
-    if (!update_node<dimension,dense>(g,k,stage,dt,save == StageSave::GasAndSa)) return false;
-#ifdef AERO_HAS_VISCOSITY
+    if (!update_node<absorb,dense>(g,k,stage,dt,save == StageSave::GasAndSa)) return false;
     if (material) material->prepare_gas(k,g.state,g.geometry.packed.gas);
-#else
-    (void)material;
-#endif
     return true;
 }
 // Вид передаваемой записи. Обычное поле имеет width последовательных чисел.

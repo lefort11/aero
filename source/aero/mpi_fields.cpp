@@ -28,7 +28,7 @@ struct GlobalFieldFile {
 
     // Последним действием публикует основной файл и заказанные представления.
     void publish() {
-        if (zone.visualize()) publish_zone_files(staged, path, zone, mesh, metadata, &offsets);
+        if (zone.visualize() || zone.motion) publish_zone_files(staged, path, zone, mesh, metadata, &offsets);
         else staged.publish(!zone.numbered());
     }
 

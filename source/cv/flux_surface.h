@@ -13,6 +13,7 @@ struct Surface {
     double measure; // Длина этого вектора.
     unsigned char use_nodal_traces; // Маска перехода на первый порядок для сторон ребра.
     unsigned char outside_zone; // Хотя бы один конец вне зоны LES/DDES. Занимает байт выравнивания.
+    unsigned char sector; // 1 — представитель пары, 2 — ось, 3 — прочие части шва, 0 — вне шва.
 
     // На внешних и пересекающих границу рёбрах берём полную противопоточность.
     AERO_HOST_DEVICE double upwind(double weight) const { return outside_zone ? 1. : weight; }
@@ -28,20 +29,21 @@ struct Surface32 {
     // Маска сторон с узловым значением вместо реконструкции.
     unsigned char use_nodal_traces;
     unsigned char outside_zone; // Тот же признак в свободном байте компактной записи GPU.
+    unsigned char sector; // Роль площадки на поворотном шве, как в Surface.
     // Тип записи после раскрытия упакованных индексов.
     using View=Surface;
     // Проверяет все индексы перед сужением, включая номер физической метки.
     static bool fits(const Surface& s) { return s.begin<=UINT32_MAX && s.end<=UINT32_MAX && s.patch<=UINT32_MAX; }
     // Копирует геометрию точно, сохраняя порядок компонент площади.
-    static Surface32 pack(const Surface& s) {
+    AERO_HOST_DEVICE static Surface32 pack(const Surface& s) {
         return {{s.area[0],s.area[1],s.area[2]},s.measure,static_cast<std::uint32_t>(s.begin),
-                static_cast<std::uint32_t>(s.end),static_cast<std::uint32_t>(s.patch),s.use_nodal_traces,s.outside_zone};
+                static_cast<std::uint32_t>(s.end),static_cast<std::uint32_t>(s.patch),s.use_nodal_traces,s.outside_zone,s.sector};
     }
     // Исходный формат остаётся доступен для сеток с большими номерами.
     AERO_HOST_DEVICE static Surface view(const Surface& s) { return s; }
     // Расширяет только номера; арифметика потока получает прежние значения.
     AERO_HOST_DEVICE static Surface view(const Surface32& s) {
-        return {s.begin,s.end,s.patch,{s.area[0],s.area[1],s.area[2]},s.measure,s.use_nodal_traces,s.outside_zone};
+        return {s.begin,s.end,s.patch,{s.area[0],s.area[1],s.area[2]},s.measure,s.use_nodal_traces,s.outside_zone,s.sector};
     }
 };
 // Запись списка узла хранит номер поверхности и направление её нормали относительно узла.

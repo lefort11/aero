@@ -2,11 +2,33 @@
 #include "../io/settings_text.h"
 
 #include <sstream>
+#include <cstring>
 #include <locale>
+#include <limits>
 #include <memory>
 #include <string>
 
 namespace aero {
+// Биты положительного конечного double помещаются в положительный long long.
+// Значения ниже последнего служебного кода свободны, запас до LLONG_MIN
+// больше числа кодов. Декодирование нужно только при подготовке AES на CPU.
+BoundaryConfig BoundaryConfig::isothermal_wall(double ratio) {
+    static_assert(sizeof(double)==sizeof(long long) && std::numeric_limits<double>::is_iec559,
+                  "wall temperatures require IEEE binary64");
+    if (!(ratio>0.) || !std::isfinite(ratio))
+        throw std::invalid_argument("isothermal_wall requires positive finite T");
+    long long bits;
+    std::memcpy(&bits,&ratio,sizeof(bits));
+    return BoundaryConfig(Sector-bits);
+}
+// Восстанавливает заданное отношение температур из компактной метки.
+double BoundaryConfig::wall_temperature() const {
+    if (!isothermal()) return 0.;
+    const long long bits=Sector-index_;
+    double ratio;
+    std::memcpy(&ratio,&bits,sizeof(ratio));
+    return ratio;
+}
 // Восстанавливает плотность по параметрам граничного газа.
 double BoundaryTemperature::density(double pressure, double temperature, bool linear) const {
     const double scale = gas.gamma * gas.mach * gas.mach;
@@ -90,12 +112,14 @@ BoundaryType read_type(const Tokens& words) {
         if (words[1] == "free")
             return BoundaryType::Free;
         if (words[1] == "novisc_wall") return BoundaryType::SlipWall;
-        if (words[1] == "adiabatic_wall" || words[1] == "wall")
+        if (words[1] == "adiabatic_wall" || words[1] == "isothermal_wall" || words[1] == "wall")
             return BoundaryType::Wall;
+        if (words[1] == "symmetry") return BoundaryType::Symmetry;
+        if (words[1] == "rotational_periodic") return BoundaryType::RotationalPeriodic;
         if (words[1] == "periodic")
             return BoundaryType::Periodic;
     }
-    throw std::invalid_argument("expected bc_type adiabatic_wall, novisc_wall, free or periodic");
+    throw std::invalid_argument("expected bc_type adiabatic_wall, isothermal_wall, novisc_wall, symmetry, free, periodic or rotational_periodic");
 }
 
 // Промежуточное состояние одной секции позволяет задавать строки в любом порядке.
@@ -106,7 +130,11 @@ struct BoundarySection {
     std::unique_ptr<FreeBoundaryRules> rules; // Создаётся при первой строке superin, inflow или outflow.
     PeriodicPair periodic{};                  // Имена и перенос, если метка периодическая.
     bool has_type = false;                    // Тип обязателен для всех меток.
+    bool isothermal=false; // Задана стенка с фиксированной температурой.
+    bool has_ratio=false; // Наличие отдельной строки T независимо от порядка ключей.
+    double ratio=0.; // Температура стенки относительно T_amb.
     bool has_superin = false, has_inflow = false, has_outflow = false; // Наличие каждой строки free.
+    bool has_angle = false; // Отличает пропуск угла от недопустимого нулевого поворота.
     bool has_translation = false; // Нулевой вектор тоже может быть явно записан.
 
     // При чтении стенки или периодики даже временный набор правил не нужен.
@@ -143,7 +171,11 @@ struct BoundarySection {
         const auto& key = words.front();
         if (key == "bc_type" && !has_type) {
             type = read_type(words);
+            isothermal=words[1]=="isothermal_wall";
             has_type = true;
+        } else if (key=="T" && words.size()==2 && !has_ratio) {
+            ratio=number(words[1]);
+            has_ratio=true;
         } else if (key == "reference_state") {
             read_reference(words, 1, dimension, linear);
         } else if (key == "superin" && !has_superin) {
@@ -168,6 +200,15 @@ struct BoundarySection {
             periodic.patch = words[1];
         } else if (key == "pair" && words.size() == 2 && periodic.pair.empty()) {
             periodic.pair = words[1];
+        } else if (key == "angle" && words.size()==2 && !has_angle) {
+            has_angle=true;
+            periodic.angle=number(words[1]);
+        } else if (key == "center" && words.size()==4 && !periodic.has_center) {
+            periodic.has_center=true;
+            for (unsigned k=0;k<3;++k) periodic.center[k]=number(words[k+1]);
+        } else if (key == "axis" && words.size()==4 && !coordinate_length(periodic.axis)) {
+            for (unsigned k=0;k<3;++k) periodic.axis[k]=number(words[k+1]);
+            if (!settings_detail::normalize_axis(periodic.axis)) throw std::invalid_argument("invalid periodic axis");
         } else if (key == "translation" && words.size() == 4 && !has_translation) {
             for (unsigned k = 0; k < 3; ++k)
                 periodic.translation[k] = number(words[k + 1]);
@@ -181,6 +222,8 @@ struct BoundarySection {
     void validate(unsigned dimension) const {
         if (!has_type)
             throw std::invalid_argument("missing bc_type");
+        if (has_ratio!=isothermal)
+            throw std::invalid_argument(isothermal?"isothermal_wall requires T":"T requires isothermal_wall");
         if (type == BoundaryType::Free) {
             if (!has_superin)
                 throw std::invalid_argument("free boundary is missing superin");
@@ -202,6 +245,19 @@ struct BoundarySection {
         } else if (rules) {
             throw std::invalid_argument("superin, inflow and outflow require bc_type free");
         }
+        if (type==BoundaryType::RotationalPeriodic) {
+            if (dimension<2 || has_translation || periodic.patch.empty() || periodic.pair.empty() ||
+                periodic.patch==periodic.pair || !has_angle || !(std::abs(periodic.angle)>0.))
+                throw std::invalid_argument("rotational_periodic requires two distinct patches and angle in degrees");
+            const double count=360./std::abs(periodic.angle);
+            // Замкнутый ряд секторов должен покрывать ровно один оборот.
+            if (!(count>=2. && count<=std::numeric_limits<int>::max()) ||
+                std::abs(count-std::round(count))>1.e-10)
+                throw std::invalid_argument("rotational_periodic: angle must divide 360 degrees");
+            return;
+        }
+        if (has_angle || periodic.has_center || coordinate_length(periodic.axis))
+            throw std::invalid_argument("angle, center and axis require rotational_periodic");
         if (type == BoundaryType::Periodic) {
             if (!has_translation || periodic.patch.empty() || periodic.pair.empty() ||
                 periodic.patch == periodic.pair)
@@ -242,9 +298,15 @@ BoundaryConfig read_boundary(std::istream& input, unsigned dimension, BoundaryPa
         throw std::runtime_error("boundary settings read failed");
     section.validate(dimension);
     periodic = section.periodic;
+    if (section.isothermal) {
+        if (linear) throw std::invalid_argument("isothermal_wall requires viscous Euler equations");
+        return BoundaryConfig::isothermal_wall(section.ratio);
+    }
     // Стенка и периодическая пара занимают только запись метки. Для них комплект правил не создаётся.
     if (section.type == BoundaryType::Free)
         return patches.add_free(*section.rules);
+    if (section.type == BoundaryType::Symmetry) return BoundaryConfig::symmetry();
+    if (section.type == BoundaryType::RotationalPeriodic) return BoundaryConfig::sector();
     if (section.type == BoundaryType::SlipWall) return BoundaryConfig::slip_wall();
     if (section.type == BoundaryType::Periodic)
         return BoundaryConfig::periodic();
@@ -255,7 +317,7 @@ BoundaryConfig read_boundary(std::istream& input, unsigned dimension, BoundaryPa
 BoundaryConfig read_boundary(std::istream& input, unsigned dimension, BoundaryPatches& patches) {
     PeriodicPair spec;
     BoundaryConfig result = read_boundary(input, dimension, patches, spec);
-    if (result.type() == BoundaryType::Periodic)
+    if (result.type() == BoundaryType::Periodic || result.type()==BoundaryType::RotationalPeriodic)
         throw std::invalid_argument("read_boundary requires a PeriodicPair output for periodic settings");
     return result;
 }

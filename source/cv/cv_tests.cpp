@@ -1,8 +1,9 @@
 #include "cv.h"
+#include "mesh_geometry.h"
 #include "../../tests/test_checks.h"
 #include "../../tests/mesh_fixture.h"
 #include "../mesh/mesh.h"
-#include "../eulersolver/lax_friedrichs.h"
+#include "../riemannsolver/lax_friedrichs.h"
 #include <cmath>
 #include <iostream>
 #include <numeric>
@@ -84,10 +85,32 @@ void reject(MeshData data, const std::string& where) {
     throw std::runtime_error("invalid geometry accepted");
 }
 }
+// Сверяет размерности и указатели рёбер без обращения к отсутствующим данным.
+// Для нормали проверяет ориентацию при обоих направлениях оси.
+static void check_geometry_views() {
+    const aero::Mesh mesh(line_mesh());
+    const aero::MedianDual dual(mesh);
+    auto cv=dual.view();
+    require(aero::compatible_geometry(mesh.view(),cv),"valid geometry");
+    ++cv.dimension;
+    require(!aero::compatible_geometry(mesh.view(),cv),"wrong dimension");
+    cv=dual.view();
+    cv.edge_areas=nullptr;
+    require(!aero::compatible_geometry(mesh.view(),cv),"missing areas");
+    const aero::CvVector basis[]={{1.,0.,0.},{0.,1.,0.}};
+    for (double sign:{-1.,1.}) {
+        const auto axis=aero::planar_axis({0.,0.,sign},basis,[](double x,double y) {
+            return x!=0. || y!=0.;
+        },"unexpected tilt");
+        require(axis[2]==sign,"axis orientation");
+    }
+}
+
 // Запускает проверки модуля и возвращает ненулевой код при ошибке.
 int main(int argc, char** argv) {
     try {
         const bool required = argc == 2 && aero_test::require_gpu_argument(argv[1]);
+        check_geometry_views();
         verify(line_mesh(), 6, {.125, 1, 2.875, 2});
         const MedianDual line{Mesh(line_mesh())};
         const double widths[] = {.25, .25, 1.75, 4.};

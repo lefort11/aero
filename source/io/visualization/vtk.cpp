@@ -152,7 +152,7 @@ std::string vtk_name(const std::string& name) {
 // В CELL_DATA все массивы имеют общую длину. Для элементов другого размещения
 // выводим NaN прямо в поток, без временного массива размера всей сетки.
 void attributes(std::ostream& out, Block& block, const FieldSnapshot& snapshot, const Groups& groups,
-                bool point_data, bool wall, BinaryColumns* columns) {
+                bool point_data, bool wall, BinaryColumns* columns,const DisplayFrame& frame) {
     bool first = true;
     std::set<std::string> names;
     for (const auto& field : snapshot.fields) {
@@ -177,6 +177,9 @@ void attributes(std::ostream& out, Block& block, const FieldSnapshot& snapshot, 
                 columns->visit(field, count, [&](const char* bytes, std::size_t n) {
                     for (std::size_t i = 0; i < n; ++i) block.scalar(field_codec::load(bytes+field_bytes(precision)*i,precision),precision);
                 });
+            } else if (frame.component(field)>=0) {
+                const auto axis=static_cast<unsigned>(frame.component(field));
+                for (MeshIndex i=0;i<count;++i) block.scalar(frame.speed(axis,i),precision);
             } else {
                 for (MeshIndex i = 0; i < count; ++i) block.scalar(field.values[k * count + i],precision);
             }
@@ -188,7 +191,8 @@ void attributes(std::ostream& out, Block& block, const FieldSnapshot& snapshot, 
 }
 
 // Формирует файл последовательно, сохраняя порядок узлов и ячеек снимка.
-void write(std::ostream& out, const Mesh* geometry, const FieldSnapshot* snapshot, BinaryColumns* columns) {
+void write(std::ostream& out, const Mesh* geometry, const FieldSnapshot* snapshot, BinaryColumns* columns,const fwh::Motion* motion) {
+    const DisplayFrame frame(snapshot,motion);
     const bool wall = !geometry;
     const MeshView mesh = geometry ? geometry->view() : MeshView{};
     const MeshIndex points = wall ? snapshot->counts[0] : mesh.node_count;
@@ -212,14 +216,16 @@ void write(std::ostream& out, const Mesh* geometry, const FieldSnapshot* snapsho
     }
     out << "POINTS " << points << " double\n";
     for (MeshIndex n = 0; n < points; ++n) {
-        if (wall) for (unsigned k = 1; k <= 3; ++k) block.real(snapshot->fields[k].values[n]);
-        else { block.real(mesh.x[n]); block.real(mesh.y[n]); block.real(mesh.z[n]); }
+        Coordinate x=wall?Coordinate{{snapshot->fields[1].values[n],snapshot->fields[2].values[n],
+                                      snapshot->fields[3].values[n]}}:mesh.coordinate(n);
+        if (frame.active()) x=frame.point(x);
+        for (auto v:x) block.real(v);
     }
     block.end();
     topology(out, block, mesh, groups, wall);
     if (snapshot) {
-        attributes(out, block, *snapshot, groups, true, wall, columns);
-        attributes(out, block, *snapshot, groups, false, wall, columns);
+        attributes(out, block, *snapshot, groups, true, wall, columns,frame);
+        attributes(out, block, *snapshot, groups, false, wall, columns,frame);
     }
     if (!out) throw FieldError("Cannot finish VTK output");
 }

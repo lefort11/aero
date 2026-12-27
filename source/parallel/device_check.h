@@ -1,6 +1,7 @@
 #ifndef AERO_GPU_CHECK_H
 #define AERO_GPU_CHECK_H
 
+#include "backend.h"
 #include "device_memory.h"
 #include <cstdio>
 #include <stdexcept>
@@ -12,7 +13,7 @@ namespace gpu {
 // и учитываем вместимость вызывающей стороны, включая завершающий нулевой байт.
 inline int report_status(Status code, char* error, unsigned capacity) {
     if (code != Status::Success && error && capacity)
-        std::snprintf(error, capacity, "CUDA: %s", message(code));
+        std::snprintf(error, capacity, "%s: %s", gpu_backend_label, message(code));
     return code == Status::Success ? 0 : 1;
 }
 
@@ -28,7 +29,7 @@ inline int available_devices(int* devices, char* error, unsigned capacity) {
     return report_status(code, error, capacity);
 }
 
-// Вызывается на CPU после обращения к CUDA. При ошибке сохраняет текст драйвера и контекст операции.
+// Вызывается на CPU после обращения к драйверу GPU. При ошибке сохраняет текст драйвера и контекст операции.
 inline void checked(aero::gpu::Status code, const char* context = "") {
     if (code != aero::gpu::Status::Success)
         throw std::runtime_error(std::string(context) + aero::gpu::message(code));

@@ -7,14 +7,17 @@
 namespace aero {
 namespace fwh_combine {
 namespace {
+// Проверяет, служит ли символ разделителем в текстовой таблице.
 bool whitespace(char c) {
     return c==' ' || (c>='\t' && c<='\r');
 }
 }
+// Прерывает чтение с указанием места и причины ошибки.
 void TableReader::fail(const std::string& reason) const {
     throw FieldError(source_+", line "+std::to_string(number_)+": "+reason);
 }
 
+// Находит следующую строку данных и сообщает, удалось ли её прочитать.
 bool TableReader::next_line() {
     while (std::getline(input_,line_)) {
         ++number_;
@@ -25,6 +28,7 @@ bool TableReader::next_line() {
     return false;
 }
 
+// Открывает файл path, проверяет заголовок и заполняет список имён столбцов names.
 TableReader::TableReader(const std::string& label,const std::string& path,std::vector<std::string>& names)
     : source_(label+" ("+path+")"),input_(path) {
     if (!input_) throw FieldError("Cannot open "+source_);
@@ -46,6 +50,7 @@ TableReader::TableReader(const std::string& label,const std::string& path,std::v
     if (names.empty()) fail("no microphones");
 }
 
+// Разбирает текущую строку в row и продвигает чтение таблицы.
 void TableReader::next(Row& row) {
     row.available=next_line();
     if (!row.available) {

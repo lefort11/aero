@@ -8,6 +8,8 @@
 #include <set>
 
 namespace aero {
+struct CaseGeometry;
+struct RunSettings;
 namespace periodic_mpi {
 using Id = MeshIndex;
 using Key = std::pair<Id, Id>; // Для узла пара (n,n), для ребра — упорядоченные исходные номера концов.
@@ -123,8 +125,85 @@ inline Ref representative(const Labels& labels, Ref ref) {
     const auto it = labels.find(ref.key);
     return it == labels.end() ? ref : it->second;
 }
-// Сопоставляет периодические участки разных рангов и строит общие метки узлов.
-Labels match_periodic(const MeshPartition&, CvView, const std::vector<PeriodicPair>&, const Processes&);
+// Сопоставленный узел или ребро среза в глобальной нумерации.
+struct SectorLink {
+    Ref mate; // Ключ и владелец второго образа.
+    int step; // Знак поворота от местного элемента к парному, нуль для оси.
+};
+using SectorLinks=std::map<Key,SectorLink>;
+// Для каждой стороны шва запоминаем только номера граничных площадок.
+// После обхода ячеек в том же порядке передаём площади вместе с первой
+// порцией геометрии, без нового поиска пар и дополнительного обмена MPI.
+struct FaceChecks {
+    const MeshPartition& part; // Исходные имена участков для диагностики.
+    const std::vector<PeriodicPair>& pairs; // Связи участков в порядке файла граничных условий.
+    // Сохраняет ссылки на сетку p и настройки швов seams до окончания проверки.
+    FaceChecks(const MeshPartition& p,const std::vector<PeriodicPair>& seams) : part(p),pairs(seams) {}
+    // Площадки, которые надо отправить каждому владельцу противоположной грани.
+    std::vector<std::vector<Id>> send;
+    // Парные площадки в порядке отправки соответствующим процессом.
+    std::vector<std::vector<Id>> receive;
+    // Перед началом сопоставления создаёт по одному списку на каждый из ranks процессов.
+    void resize(int ranks) { send.resize(ranks); receive.resize(ranks); }
+
+    // Передаёт площади из cv, при необходимости поворачивает их в базис второго среза.
+    // Данные pack и обработчик unpack относятся к основной части того же сообщения.
+    template<class Pack,class Unpack>
+    void exchange_geometry(const Processes& world, CvView cv, const rotation::Turn* turn,
+                           const Pack& pack, const Unpack& unpack) const {
+        exchange(world, [&](Messages& out) {
+            for (int p=0; p<world.size; ++p) {
+                if (p==world.rank) continue;
+                for (Id i:send[p]) put(out[p],area(cv,i,turn));
+            }
+            // Локальные пары не нуждаются в упаковке и пересылке.
+            for (std::size_t j=0; j<send[world.rank].size(); ++j)
+                check(cv,receive[world.rank][j],area(cv,send[world.rank][j],turn),turn);
+            pack(out);
+        }, [&](Reader& r,int p) {
+            if (!r.offset && p!=world.rank)
+                for (Id i:receive[p]) check(cv,i,r.point(),turn);
+            if (r.offset<r.data.size()) unpack(r,p);
+        });
+    }
+
+private:
+    // Возвращает площадь площадки i из cv в осях получателя. Для переноса turn пуст.
+    static Coordinate area(CvView cv,Id i,const rotation::Turn* turn) {
+        auto a=point(cv.boundary[i].area);
+        if (turn) turn->apply(3,a.begin());
+        return a;
+    }
+    // Сверяет входящий вектор a с площадкой i. Тип шва определяет текст ошибки.
+    void check(CvView cv,Id i,const Coordinate& a,const rotation::Turn* turn) const {
+        if (periodic_detail::compatible_areas(a,point(cv.boundary[i].area))) return;
+        const auto& name=part.mesh.data().patch_names[cv.boundary[i].patch];
+        std::string label=turn ? "rotational_periodic " : "periodic ";
+        for (const auto& pair:pairs)
+            if (pair.pair==name) label+=pair.patch+" -> "+name;
+        throw MeshError(label+": incompatible face areas");
+    }
+};
+
+// Объединяет готовые площади, объёмы и расходы ALE в геометрии сектора по найденным связям.
+void assemble_sector(const RunSettings&,const MeshPartition&,const Processes&,CaseGeometry&,
+                     const SectorLinks&,const FaceChecks&);
+// По связности сетки заполняет sector и checks, возвращает связи собственных элементов.
+SectorLinks match_sector(const MeshPartition&,SectorMap&,const Processes&,FaceChecks& checks);
+// Строит метки узлов и рёбер по исходной сетке, сохраняя пары площадок в checks.
+Labels match_periodic(const MeshPartition&,const std::vector<PeriodicPair>&,const Processes&,FaceChecks& checks);
+// Связи трансляционной периодики до вычисления площадей и объёмов.
+struct PeriodicLinks {
+    Labels labels; // Представители узлов и рёбер шва во владении данного процесса.
+    std::vector<Ref> nodes; // Представитель каждого местного узла, включая ореол MPI.
+};
+// Находит пары на сетке part, согласует их между рангами и сохраняет в checks
+// порядок проверки граничных площадок после построения геометрии.
+PeriodicLinks prepare_periodic(const MeshPartition& part,const std::vector<PeriodicPair>& pairs,
+                               const Processes& world,FaceChecks& checks);
+// Собирает готовые вклады cv по меткам шва и проверяет парные площадки.
+PeriodicPartition partition_periodic(const MeshPartition&,CvView,const std::vector<PeriodicPair>&,
+                                     const Processes&,const PeriodicLinks&,const FaceChecks&);
 }
 }
 #endif

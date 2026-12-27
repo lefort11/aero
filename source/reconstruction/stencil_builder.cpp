@@ -241,9 +241,43 @@ void build_far_layer_slope(const RayPoint& far, unsigned side, double length, do
 }
 }
 
+// Виртуальные индексы лежат вне Mesh, поэтому записываем их без обращения
+// к геометрии сетки. Формулы приращений и наборы наклонов остаются штатными.
+ReconstructionStencilData extended_rows(MeshIndex i,MeshIndex j,double h,const CurvedPoints& p,
+                                         const ReconstructionOptions& opts) {
+    ReconstructionStencilData out;
+    const auto scheme=reconstruction_scheme(opts.scheme);
+    const bool nonlinear=uses_slope_rows(scheme.family);
+    const SparseRow central={{i,-1.},{j,1.}};
+    SideSupport supports[2];
+    for (unsigned k=0;k<2;++k) {
+        auto& s=supports[k];
+        s.near_point=p.near[k];
+        if (!s.near_point.weights.empty()) s.near_slope=ray_derivative(k?j:i,s.near_point,h,k);
+    }
+    if (scheme.layers==2 && !supports[0].near_slope.empty() && !supports[1].near_slope.empty())
+        for (unsigned k=0;k<2;++k) build_far_layer_slope(p.far[k],k,h,opts.relative_tolerance,supports[k]);
+    for (unsigned k=0;k<2;++k) {
+        const auto& s=supports[k];
+        const auto order=s.available_order();
+        out.row_owner.push_back(k?j:i);
+        if (!nonlinear || !order) {
+            const auto row=linear_increment(order,central,s,supports[1-k]);
+            for (const auto& t:row) if (t.second!=0.) {
+                out.nodes.push_back(t.first);
+                out.weights.push_back(t.second);
+            }
+        }
+        out.offsets.push_back(out.nodes.size());
+        if (nonlinear) append_weno_slopes(out,order,h*std::sqrt(opts.weno_epsilon),central,s,supports[1-k]);
+    }
+    return out;
+}
+
 // EBR и WENO одного порядка используют одни и те же опорные грани и расстояния.
 void build_layer_stencil(const Mesh& mesh, const ReconstructionOptions& options,
-                        const ReconstructionSchemeInfo& scheme, ReconstructionStencilData& data) {
+                        const ReconstructionSchemeInfo& scheme, ReconstructionStencilData& data,EdgeRays* rays) {
+    std::mutex guard;
     const ReconstructionGeometry geometry(mesh, options.relative_tolerance);
     const auto view = mesh.view();
     const NodeIncidence cells(view.node_count, view.cell_count, [&](MeshIndex c) { return view.cell_nodes(c); });
@@ -285,13 +319,31 @@ void build_layer_stencil(const Mesh& mesh, const ReconstructionOptions& options,
                 s.near_slope = ray_derivative(node, s.near_point, length, side);
         }
         // Обе формулы пятого порядка требуют ближних опор с двух сторон и дальней опоры со своей стороны.
-        if (scheme.layers == 2 && !support[0].near_slope.empty() && !support[1].near_slope.empty()) {
+        const bool both=!support[0].near_slope.empty() && !support[1].near_slope.empty();
+        if (scheme.layers == 2 && (both || rays)) {
             for (unsigned side = 0; side < 2; ++side) {
-                const auto far = use_curve
-                                     ? points.far[side]
-                                     : geometry.layer_hit(edge, side, layers.faces(endpoints[side], true));
-                build_far_layer_slope(far, side, length, options.relative_tolerance, support[side]);
+                if (!use_curve) points.far[side]=geometry.layer_hit(edge,side,layers.faces(endpoints[side],true));
+                if (both) build_far_layer_slope(points.far[side], side, length, options.relative_tolerance, support[side]);
             }
+        }
+        if (rays && (!both || (fifth && (support[0].far_slope.empty() || support[1].far_slope.empty())))) {
+            // Локальные строки ниже остаются штатными. Только для сквозной
+            // строки запрашиваем направление со стороны, где слой не оборван.
+            bool curve=use_curve;
+            if (!curve && !both && options.geometry!=StencilGeometry::Straight) {
+                CurvedPoints partial;
+                if (curves.points(edge,fifth,partial,true)) {
+                    const unsigned missing=partial.near[0].weights.empty()?0:1;
+                    if (support[missing].near_point.weights.empty()) {
+                        points=std::move(partial);
+                        curve=true;
+                    }
+                }
+            }
+            if (!curve) for (unsigned k=0;k<2;++k) points.near[k]=support[k].near_point;
+            std::lock_guard<std::mutex> lock(guard);
+            if (curve) rays->steps.emplace(edge,curves.steps(edge,points));
+            rays->emplace(edge,std::move(points));
         }
         append_stencil_sides(rows, geometry, options, scheme, edge, endpoints, length, central, support, use_curve);
     });

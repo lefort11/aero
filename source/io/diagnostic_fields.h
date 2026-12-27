@@ -1,5 +1,5 @@
 #pragma once
-#include "../eulersolver/linear_euler.h"
+#include "../riemannsolver/linear_euler.h"
 #include <array>
 #include <string>
 #include <vector>
@@ -172,7 +172,9 @@ struct Fields {
     const double *pressure_rate = nullptr; // Мгновенная производная давления в неподвижном узле.
     // Данные вращения для вычисляемой диагностики.
     const double *rotation = nullptr;
+    // Суммы диагностических величин накопленного окна в порядке выходных строк.
     const double* averaged = nullptr; // Accumulated rows in zone column order.
+    // Число отсчётов окна для преобразования сумм в средние.
     double average_count = 1.;
     const double *schlieren = nullptr; // Модуль пространственного градиента плотности.
 };

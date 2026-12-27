@@ -114,6 +114,230 @@
      herr_t      ret_value        = SUCCEED;
  
      FUNC_ENTER_PACKAGE
+@@ -834,4 +834,4 @@
+     /* Copy simpler info */
+-    strncpy(file_ptr->fa.wo_path, fapl_ptr->wo_path, H5FD_SPLITTER_PATH_MAX + 1);
+-    strncpy(file_ptr->fa.log_file_path, fapl_ptr->log_file_path, H5FD_SPLITTER_PATH_MAX + 1);
++    H5MM_memcpy(file_ptr->fa.wo_path, fapl_ptr->wo_path, sizeof(file_ptr->fa.wo_path));
++    H5MM_memcpy(file_ptr->fa.log_file_path, fapl_ptr->log_file_path, sizeof(file_ptr->fa.log_file_path));
+     file_ptr->fa.ignore_wo_errs = fapl_ptr->ignore_wo_errs;
+--- a/src/H5L.c
++++ b/src/H5L.c
+@@ -691,8 +691,8 @@
+     /* Encode the external link information */
+     p    = (uint8_t *)ext_link_buf;
+     *p++ = (H5L_EXT_VERSION << 4) | H5L_EXT_FLAGS_ALL; /* External link version & flags */
+-    strncpy((char *)p, file_name, buf_size - 1);       /* Name of file containing external link's object */
++    H5MM_memcpy(p, file_name, file_name_len);          /* Name of file containing external link's object */
+     p += file_name_len;
+-    strncpy((char *)p, norm_obj_name, buf_size - (file_name_len + 1)); /* External link's object */
++    H5MM_memcpy(p, norm_obj_name, norm_obj_name_len); /* External link's object */
+
+     loc_params.type                         = H5VL_OBJECT_BY_NAME;
+--- a/src/H5Cpkg.h
++++ b/src/H5Cpkg.h
+@@ -544,4 +544,5 @@
+ #define H5C__UPDATE_STATS_FOR_HT_SEARCH(cache_ptr, success, depth)                                           \
+     do {                                                                                                     \
++        (void)(depth);                                                                                       \
+     } while (0)
+ #define H5C__UPDATE_STATS_FOR_INSERTION(cache_ptr, entry_ptr)                                                \
+--- a/src/H5B2cache.c
++++ b/src/H5B2cache.c
+@@ -278,7 +278,8 @@
+     /* checksum verification already done in verify_chksum cb */
+
+     /* Metadata checksum */
+     UINT32DECODE(image, stored_chksum);
++    (void)stored_chksum;
+
+     /* Sanity check */
+     assert((size_t)(image - (const uint8_t *)_image) == hdr->hdr_size);
+@@ -684,7 +685,8 @@
+     /* checksum verification already done in verify_chksum cb */
+
+     /* Metadata checksum */
+     UINT32DECODE(image, stored_chksum);
++    (void)stored_chksum;
+
+     /* Sanity check parsing */
+     assert((size_t)(image - (const uint8_t *)_image) <= len);
+@@ -1056,7 +1058,8 @@
+     /* checksum verification already done in verify_chksum cb */
+
+     /* Metadata checksum */
+     UINT32DECODE(image, stored_chksum);
++    (void)stored_chksum;
+
+     /* Sanity check parsing */
+     assert((size_t)(image - (const uint8_t *)_image) <= udata->hdr->node_size);
+--- a/src/H5EAcache.c
++++ b/src/H5EAcache.c
+@@ -367,7 +367,8 @@
+     /* checksum verification already done in verify_chksum cb */
+
+     /* Metadata checksum */
+     UINT32DECODE(image, stored_chksum);
++    (void)stored_chksum;
+
+     /* Sanity check */
+     assert((size_t)(image - (const uint8_t *)_image) == len);
+@@ -745,7 +746,8 @@
+     /* checksum verification already done in verify_chksum cb */
+
+     /* Metadata checksum */
+     UINT32DECODE(image, stored_chksum);
++    (void)stored_chksum;
+
+     /* Sanity check */
+     assert((size_t)(image - (const uint8_t *)_image) == iblock->size);
+@@ -1144,7 +1146,8 @@
+     /* checksum verification already done in verify_chksum cb */
+
+     /* Metadata checksum */
+     UINT32DECODE(image, stored_chksum);
++    (void)stored_chksum;
+
+     /* Sanity check */
+     assert((size_t)(image - (const uint8_t *)_image) == sblock->size);
+@@ -1551,7 +1554,8 @@
+     /* checksum verification already done in verify_chksum cb */
+
+     /* Metadata checksum */
+     UINT32DECODE(image, stored_chksum);
++    (void)stored_chksum;
+
+     /* Sanity check */
+     assert((size_t)(image - (const uint8_t *)_image) == len);
+@@ -1945,7 +1949,8 @@
+     /* checksum verification already done in verify_chksum cb */
+
+     /* Metadata checksum */
+     UINT32DECODE(image, stored_chksum);
++    (void)stored_chksum;
+
+     /* Sanity check */
+     assert((size_t)(image - (const uint8_t *)_image) == dblk_page->size);
+--- a/src/H5FAcache.c
++++ b/src/H5FAcache.c
+@@ -300,7 +300,8 @@
+     /* checksum verification already done in verify_chksum cb */
+
+     /* Metadata checksum */
+     UINT32DECODE(image, stored_chksum);
++    (void)stored_chksum;
+
+     /* Sanity check */
+     assert((size_t)(image - (const uint8_t *)_image) == len);
+@@ -677,7 +678,8 @@
+     /* checksum verification already done in verify_chksum cb */
+
+     /* Metadata checksum */
+     UINT32DECODE(image, stored_chksum);
++    (void)stored_chksum;
+
+     /* Sanity check */
+     assert((size_t)(image - (const uint8_t *)_image) == len);
+@@ -1054,7 +1056,8 @@
+     /* checksum verification already done in verify_chksum cb */
+
+     /* Metadata checksum */
+     UINT32DECODE(image, stored_chksum);
++    (void)stored_chksum;
+
+     /* Sanity check */
+     assert((size_t)(image - (const uint8_t *)_image) == dblk_page->size);
+--- a/src/H5FScache.c
++++ b/src/H5FScache.c
+@@ -296,7 +296,8 @@
+     /* checksum verification already done in verify_chksum cb */
+
+     /* Metadata checksum */
+     UINT32DECODE(image, stored_chksum);
++    (void)stored_chksum;
+
+     /* Sanity check */
+     assert((size_t)(image - (const uint8_t *)_image) <= len);
+@@ -1048,7 +1049,8 @@
+     /* There may be empty space between entries and chksum */
+     chksum_image = (const uint8_t *)(_image) + old_sect_size - H5FS_SIZEOF_CHKSUM;
+     /* Metadata checksum */
+     UINT32DECODE(chksum_image, stored_chksum);
++    (void)stored_chksum;
+
+     /* Sanity check */
+     assert((image == chksum_image) ||
+--- a/src/H5Fsuper_cache.c
++++ b/src/H5Fsuper_cache.c
+@@ -591,7 +591,8 @@
+             HGOTO_ERROR(H5E_FILE, H5E_OVERFLOW, NULL, "image pointer is out of bounds");
+
+         /* Decode checksum */
+         UINT32DECODE(image, read_chksum);
++        (void)read_chksum;
+
+         /* The Driver Information Block may not appear with the version
+          * 2 super block.  Thus we set the driver_addr field of the in
+--- a/src/H5HFcache.c
++++ b/src/H5HFcache.c
+@@ -539,7 +539,8 @@
+     } /* end if */
+
+     /* Metadata checksum */
+     UINT32DECODE(image, stored_chksum);
++    (void)stored_chksum;
+
+     /* Sanity check */
+     assert((size_t)(image - (const uint8_t *)_image) == hdr->heap_size);
+@@ -1047,7 +1048,8 @@
+     /* checksum verification already done by verify_chksum cb */
+
+     /* Metadata checksum */
+     UINT32DECODE(image, stored_chksum);
++    (void)stored_chksum;
+
+     /* Sanity check */
+     assert((size_t)(image - (const uint8_t *)_image) == iblock->size);
+@@ -1800,7 +1802,8 @@
+         /* checksum verification already done in verify_chksum cb */
+
+         /* Metadata checksum */
+         UINT32DECODE(image, stored_chksum);
++        (void)stored_chksum;
+     } /* end if */
+
+     /* Sanity check */
+--- a/src/H5Ocache.c
++++ b/src/H5Ocache.c
+@@ -1497,7 +1497,8 @@
+         /* Metadata checksum */
+         if (H5_IS_BUFFER_OVERFLOW(chunk_image, 4, p_end))
+             HGOTO_ERROR(H5E_OHDR, H5E_OVERFLOW, FAIL, "ran off end of input buffer while decoding");
+         UINT32DECODE(chunk_image, stored_chksum);
++        (void)stored_chksum;
+     }
+
+     /* Size check */
+--- a/src/H5SMcache.c
++++ b/src/H5SMcache.c
+@@ -273,7 +273,8 @@
+     /* checksum verification already done in verify_chksum cb */
+
+     /* Read in checksum */
+     UINT32DECODE(image, stored_chksum);
++    (void)stored_chksum;
+
+     /* Sanity check */
+     assert((size_t)(image - (const uint8_t *)_image) == table->table_size);
+@@ -563,7 +564,8 @@
+     /* checksum verification already done in verify_chksum cb */
+
+     /* Read in checksum */
+     UINT32DECODE(image, stored_chksum);
++    (void)stored_chksum;
+
+     /* Sanity check */
+     assert((size_t)(image - (const uint8_t *)_image) <= udata->header->list_size);
 --- a/src/H5trace.c
 +++ b/src/H5trace.c
 @@ -241,16 +241,17 @@

@@ -1,4 +1,5 @@
 #include "settings_boundary.h"
+#include "settings.h"
 #include "settings_text.h"
 #include "settings_sem.h"
 #include "../mesh/mesh.h"
@@ -8,6 +9,29 @@
 #include <sstream>
 
 namespace aero {
+// Связывает правила из bc.txt с фоном и параметрами газа текущего запуска.
+// Имена участков задаёт mesh, в том числе для составных сеток.
+CaseBoundaries read_case_boundaries(const RunSettings& run,const MeshData& mesh,std::vector<std::string>* warnings,
+                                   NamedBoundaryConfigs* named) {
+    const BoundaryTemperature temperature{{run.gamma,run.mach,run.reference_phi,run.reference_theta},
+        run.background.rho,run.background.p,
+        {run.background.velocity[0],run.background.velocity[1],run.background.velocity[2]}};
+    auto result=read_case_boundaries(run.boundary_path,mesh,run.background.active(),warnings,temperature,run.ambient,run.mach_inf,named);
+    // В потоке Эйлера без AES температура стенки не участвует в теплообмене.
+    // Проверяем также отложенные метки блоков, пока их ещё нет в by_patch.
+    if (run.viscosity.law=="off") {
+        // Проверяет одну метку до выделения массивов задачи.
+        const auto check=[](const BoundaryConfig& bc) {
+            if (bc.isothermal()) throw std::invalid_argument("isothermal_wall requires viscosity = normal or sutherland");
+        };
+        if (named) {
+            for (const auto& item:*named) check(item.second);
+        } else {
+            for (const auto& bc:result.patches.by_patch) check(bc);
+        }
+    }
+    return result;
+}
 namespace {
 using namespace settings_detail;
 // Промежуточные правила, участки и профиль одной секции граничного файла.
@@ -30,25 +54,14 @@ struct Section {
 // и пустые имена проверяет общий разборщик меток.
 std::vector<std::string> patch_names(const std::string& text, const std::string& where) {
     std::vector<std::string> names;
-    std::size_t begin = 0;
-    bool quoted = false;
-    for (std::size_t pos = 0; pos < text.size(); ++pos) {
-        if (text[pos] == '"') quoted = !quoted;
-        if (text[pos] == ',' && !quoted) {
-            names.push_back(label(trim(text.substr(begin, pos - begin)), where));
-            begin = pos + 1;
-        }
-    }
-    names.push_back(label(trim(text.substr(begin)), where));
+    visit_comma_list(text,[&](std::string token) {names.push_back(label(std::move(token),where));});
     return names;
 }
 
 // Читаем профиль один раз, пока открывается bc.txt. Координаты и газовые
 // величины даны в тех же единицах, что в сетке и начальных условиях.
 void read_profile(Section& section, const std::string& bc_path) {
-    std::string path = section.profile_path;
-    if (path.front() != '/' && path.front() != '\\' && !(path.size() > 1 && path[1] == ':'))
-        path = bc_path.substr(0,bc_path.find_last_of("/\\")+1) + path;
+    const auto path=resolve(bc_path.substr(0,bc_path.find_last_of("/\\")+1),section.profile_path,Separator::Included);
     auto input = open(path);
     std::string line;
     std::size_t row = 0;
@@ -126,11 +139,7 @@ void add_rule(Section& section, const std::string& line, const std::string& wher
         seen = true;
         auto& vector = axis ? section.profile.axis : section.profile.center;
         vector = boundary_vector(value,where);
-        if (axis) {
-            const double length = coordinate_length(vector);
-            if (!(length>0.) || !std::isfinite(length)) throw std::invalid_argument(where + ": invalid profile axis");
-            for (double& x : vector) x /= length;
-        }
+        if (axis && !normalize_axis(vector)) throw std::invalid_argument(where + ": invalid profile axis");
         return;
     }
     if (key == "patch")
@@ -138,10 +147,10 @@ void add_rule(Section& section, const std::string& line, const std::string& wher
     if (key == "pair") {
         if (!section.pair.empty() || split == std::string::npos)
             throw std::invalid_argument(where + ": expected one periodic partner");
-        section.pair = label(trim(line.substr(split)), where);
+        section.pair = label(value, where);
         section.rules += "pair partner\npatch owner\n";
     } else {
-        section.rules += line + "\n";
+        section.rules += key + " " + value + "\n";
     }
 }
 }
@@ -149,7 +158,7 @@ void add_rule(Section& section, const std::string& line, const std::string& wher
 // Связывает граничные секции постановки с участками загруженной сетки.
 CaseBoundaries read_case_boundaries(const std::string& path, const MeshData& mesh, bool linear,
                                    std::vector<std::string>* warnings, BoundaryTemperature temperature,
-                                   AmbientGas ambient, double mach_inf) {
+                                   AmbientGas ambient, double mach_inf,NamedBoundaryConfigs* named) {
     auto input = settings_detail::open(path);
     CaseBoundaries result;
     result.patches.by_patch.resize(mesh.patch_names.size());
@@ -160,6 +169,13 @@ CaseBoundaries read_case_boundaries(const std::string& path, const MeshData& mes
     Section section;
     // Связывает разобранные граничные правила с соответствующими участками.
     auto assign = [&](const std::string& name, const BoundaryConfig& config) {
+        // Многоблочный расчёт читает архивы по одному. Откладывается только
+        // присвоение номера участка, все правила разбираются здесь же.
+        if (named) {
+            if (!named->emplace(name,config).second)
+                throw std::invalid_argument(section.where+": already assigned mesh label '"+name+"'");
+            return;
+        }
         const auto it = unassigned.find(name);
         if (it == unassigned.end())
             throw std::invalid_argument(section.where + ": unknown or already assigned mesh label '" + name +
@@ -226,13 +242,13 @@ CaseBoundaries read_case_boundaries(const std::string& path, const MeshData& mes
         }
         // Все метки free ссылаются на один уже разобранный комплект правил.
         for (const auto& patch : section.patches) assign(patch, config);
-        if (config.type() == BoundaryType::Periodic) {
+        if (config.type() == BoundaryType::Periodic || config.type()==BoundaryType::RotationalPeriodic) {
             if (section.patches.size() != 1)
                 throw std::invalid_argument(section.where + ": periodic requires one patch and one partner");
             assign(section.pair, config);
             pair.patch = section.patches.front();
             pair.pair = section.pair;
-            result.periodic_pairs.push_back(pair);
+            (pair.angle ? result.sectors : result.periodic_pairs).push_back(pair);
         }
     };
     std::string line, where;
@@ -254,6 +270,7 @@ CaseBoundaries read_case_boundaries(const std::string& path, const MeshData& mes
                 continue;
             }
             if (warnings && key != "profile" && key != "profile_axis" && key != "profile_center" && key != "bc_type" && key != "pair" && key != "patch" && key != "translation" &&
+                key != "center" && key != "axis" && key != "angle" && key != "T" &&
                 key != "superin" && key != "inflow" && key != "outflow" && key != "reference_state" && key != "external" &&
                 key != "profile_ref" && key != "profile_interior" && key != "profile_init" && key != "profile_uniform") {
                 warnings->push_back(where + ": unknown parameter " + key);

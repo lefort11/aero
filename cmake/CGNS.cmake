@@ -16,25 +16,31 @@ else()
     set(cgns_library "${install_dir}/lib/${CMAKE_STATIC_LIBRARY_PREFIX}cgns${CMAKE_STATIC_LIBRARY_SUFFIX}")
     set(hdf5_library "${install_dir}/lib/${CMAKE_STATIC_LIBRARY_PREFIX}hdf5${CMAKE_STATIC_LIBRARY_SUFFIX}")
 
+    # Подключает зависимость конвертера по имени, версии, контрольной сумме и заголовку.
     function(aero_converter_dependency name version sha256 header)
         string(TOLOWER "${name}" lib)
         set(archive "${PROJECT_SOURCE_DIR}/third_party/${name}-${version}.zip")
         set(prefix "${deps}")
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-            find_package(Git REQUIRED)
-            set(patch "${PROJECT_SOURCE_DIR}/third_party/${lib}-${version}-linux.patch")
-            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${patch}")
+            aero_prepare_patches(patch "${lib}-${version}-linux.patch")
             file(SHA256 "${patch}" hash)
             string(SUBSTRING "${hash}" 0 10 stamp)
             set(prefix "${deps}/${stamp}")
-            set(patch_step PATCH_COMMAND "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${prefix}/src"
-                "${GIT_EXECUTABLE}" apply --whitespace=nowarn "${patch}")
+            aero_git_apply_command(apply_patch "${prefix}/src")
+            set(patch_step PATCH_COMMAND ${apply_patch} "${patch}")
         endif()
         if(CMAKE_GENERATOR STREQUAL "Unix Makefiles")
             # Рекурсивный Make использует общий лимит заданий родительской сборки.
             set(build_command "$(MAKE)" install)
         else()
             set(build_command ${aero_compiler_env} "${CMAKE_COMMAND}" --build <BINARY_DIR> --target install --config Release)
+        endif()
+        # Вложенные проекты не наследуют целевую архитектуру основной сборки.
+        if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+            list(APPEND platform_args "-DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES}")
+        endif()
+        if(CMAKE_CROSSCOMPILING AND CMAKE_TOOLCHAIN_FILE)
+            list(APPEND platform_args "-DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}")
         endif()
         # Установка входит в шаг сборки, поэтому её результаты объявлены в BUILD_BYPRODUCTS.
         ExternalProject_Add(aero_${lib}
@@ -48,7 +54,7 @@ else()
                 "-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}" -DCMAKE_C_STANDARD=11 -DCMAKE_C_STANDARD_REQUIRED=ON
                 -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release
                 "-DCMAKE_INSTALL_PREFIX=${install_dir}"
-                ${ARGN}
+                ${platform_args} ${ARGN}
             BUILD_COMMAND ${build_command}
             BUILD_BYPRODUCTS "${${lib}_library}" "${cgns_include}/${header}"
             INSTALL_COMMAND ""

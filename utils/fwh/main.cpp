@@ -1,5 +1,6 @@
 #include "piece.h"
 #include "progress.h"
+#include "../../source/parallel/backend.h"
 #include "scratch.h"
 #include "table_writer.h"
 #ifdef AERO_WITH_KOKKOS_GPU
@@ -23,6 +24,7 @@
 
 namespace aero {
 namespace fwh {
+// Возвращает ширину терминала в столбцах для форматирования отчёта.
 size_t terminal_columns() {
 #ifdef _WIN32
     CONSOLE_SCREEN_BUFFER_INFO info{};
@@ -47,14 +49,16 @@ size_t terminal_columns() {
 }
 
 namespace {
+// Печатает три компоненты координатного вектора.
 void print_vector(const Coordinate& v) {
     std::cout<<"("<<v[0]<<", "<<v[1]<<", "<<v[2]<<")";
 }
 
+// Выводит фактические параметры интегрирования, число процессов и выбранное устройство.
 void print_settings(const Settings& s,int ranks,int device) {
     std::cout<<std::setprecision(15)<<"Input [fwh]\n";
     for (const auto& option:s.options) std::cout<<"  "<<option<<'\n';
-    std::cout<<"Effective settings\n  FW-H "<<(s.cuda ? "CUDA" : "CPU")<<", MPI ranks = "<<ranks;
+    std::cout<<"Effective settings\n  FW-H "<<(s.cuda ? gpu_backend_label : "CPU")<<", MPI ranks = "<<ranks;
 #ifdef _OPENMP
     std::cout<<", OpenMP max threads = "<<omp_get_max_threads();
 #endif
@@ -112,10 +116,10 @@ void run(const Processes& world,const std::string& path,const std::string& scrat
 #endif
     int device=-1;
     if (s.cuda) {
-#if defined(AERO_WITH_KOKKOS_GPU) && !defined(AERO_WITH_HIP)
+#ifdef AERO_WITH_KOKKOS_GPU
         device=select_rank_gpu(world,s.devices);
 #else
-        throw FieldError("backend = cuda requires a build configured with -DAERO_BACKEND=CUDA");
+        throw FieldError("GPU backend requires a CUDA or HIP build");
 #endif
     }
     if (!world.rank) print_settings(s,world.size,device);
@@ -136,7 +140,7 @@ void run(const Processes& world,const std::string& path,const std::string& scrat
                 std::cout<<std::endl;
             }
             pieces.emplace_back(config,world,s);
-            total_points+=pieces.back().local_points();
+            total_points+=pieces.back().local_points()*config.sources.size();
             const auto& ref=pieces.back().reference();
             const auto& initial=pieces.front().reference();
             if (ref.rho!=initial.rho || ref.p!=initial.p || ref.perturbations!=initial.perturbations)
@@ -163,35 +167,39 @@ void run(const Processes& world,const std::string& path,const std::string& scrat
         observations.resize(rows);
         for (size_t j=0;j<rows;++j) observations[j]=std::fma(static_cast<double>(j),s.dt,first);
     });
+    size_t passes=0,pass=0;
+    for (const auto& surface:s.surfaces) passes+=surface.sources.size();
     if (!world.rank) {
         std::cout<<"Output grid: ["<<observations.front()<<", "<<observations.back()<<"], dt = "<<s.dt
-                 <<", samples = "<<observations.size()<<", tables = "<<pieces.size()*s.terms.size()
+                 <<", samples = "<<observations.size()<<", tables = "<<passes*s.terms.size()
                  <<"\nIntegration progress by completed points"<<(world.size>1 ? " on MPI rank 0" : "")<<std::endl;
     }
     Progress progress(!world.rank,total_points);
-    for (size_t i=0;i<pieces.size();++i) {
+    for (size_t i=0;i<pieces.size();++i) for (const auto& source:s.surfaces[i].sources) {
+        auto table=s.surfaces[i];
+        if (!source.empty()) table.label+="_"+source;
         world.local([&] {
-            progress.begin(i+1,pieces.size(),s.surfaces[i].label,pieces[i].local_points());
+            progress.begin(++pass,passes,table.label,pieces[i].local_points());
             std::fill(pressure.begin(),pressure.end(),0.);
-            pieces[i].integrate(s,observations,device,pressure,progress,world);
+            pieces[i].integrate(s,observations,device,pressure,progress,world,source);
         });
         reduce_table(world,pressure);
         world.local([&] {
             if (!world.rank) for (size_t t=0;t<s.terms.size();++t) {
-                progress.writing(table_name(s.surfaces[i],s.terms[t]));
-                write_table(s,s.surfaces[i],s.terms[t],pressure.data()+t*observations.size()*s.names.size(),observations);
+                progress.writing(table_name(table,s.terms[t]));
+                write_table(s,table,s.terms[t],pressure.data()+t*observations.size()*s.names.size(),observations);
             }
             progress.finish();
         });
     }
     if (!scratch_dir.empty()) world.local([&]{pieces.clear();});
-    if (!world.rank) std::cout<<"FW-H complete: "<<s.surfaces.size()*s.terms.size()<<" tables saved."<<std::endl;
+    if (!world.rank) std::cout<<"FW-H complete: "<<passes*s.terms.size()<<" tables saved."<<std::endl;
 }
 }
 }
 }
 
-// Точка входа CPU, CUDA и MPI. Только ведущий процесс печатает ошибку расчёта.
+// Точка входа CPU, GPU и MPI. Только ведущий процесс печатает ошибку расчёта.
 int main(int argc,char** argv) {
     try {
         aero::Processes world(argc,argv);

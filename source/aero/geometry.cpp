@@ -9,15 +9,20 @@
 #include <limits>
 
 namespace aero {
+// Создаёт таблицу с независимым от локали представлением чисел double.
+std::ofstream geometry_table(const std::string& path) {
+    std::ofstream out(path.c_str());
+    if (!out) throw MeshError("Cannot create "+path);
+    out.exceptions(std::ios::failbit|std::ios::badbit);
+    out.imbue(std::locale::classic());
+    out<<std::setprecision(std::numeric_limits<double>::max_digits10);
+    return out;
+}
+
 // Строит контрольные объёмы и записывает геометрию каждого процесса.
 void export_case_geometry(const RunSettings& run, const Processes& world, bool archive) {
     const auto layout = plan_partition(run, world);
-    auto partition = read_mesh_with_report(world.rank, [&] {
-        if (archive) return load_partition(run.mesh_path, world, nullptr, layout);
-        MeshPartition local;
-        local.mesh = Mesh::read(run.mesh_path);
-        return local;
-    });
+    const auto partition = load_case_mesh(run, world, archive, layout);
 
     std::unique_ptr<MedianDual> dual;
     world.local([&] { dual.reset(new MedianDual(partition.mesh)); });
@@ -36,7 +41,7 @@ void export_case_geometry(const RunSettings& run, const Processes& world, bool a
 
 // Записывает объёмы и площади с исходными номерами узлов и граней.
 void write_geometry(const std::string& output, const Mesh& mesh, const CvView& cv, const MeshPartition* part,
-                    int rank, int ranks) {
+                    int rank, int ranks, const unsigned* sliding) {
     const auto m = mesh.view();
     // Проверяет принадлежность геометрической сущности текущему процессу.
     const auto owned = [&](MeshIndex n) { return !part || part->node_owners[n] == rank; };
@@ -44,12 +49,7 @@ void write_geometry(const std::string& output, const Mesh& mesh, const CvView& c
     const auto node = [&](MeshIndex n) { return part ? part->nodes[n] : n; };
     const std::string path =
         output + "/geometry-" + std::to_string(rank) + "-of-" + std::to_string(ranks) + ".tsv";
-    std::ofstream out(path.c_str());
-    if (!out)
-        throw MeshError("Cannot create " + path);
-    out.exceptions(std::ios::failbit | std::ios::badbit);
-    out.imbue(std::locale::classic());
-    out << std::setprecision(std::numeric_limits<double>::max_digits10);
+    auto out=geometry_table(path);
     out << "# Original mesh IDs, median dual in SI units\n";
     for (MeshIndex i = 0; i < m.node_count; ++i)
         if (owned(i))
@@ -63,7 +63,7 @@ void write_geometry(const std::string& output, const Mesh& mesh, const CvView& c
         }
     for (MeshIndex k = 0; k < cv.boundary_count; ++k) {
         const auto& b = cv.boundary[k];
-        if (owned(b.node) && (!part || b.patch < part->physical_patches)) {
+        if (owned(b.node) && (!part || b.patch < part->physical_patches) && (!sliding || !sliding[b.patch])) {
             out << "B\t" << (part ? part->faces[b.face] : b.face) << '\t' << node(b.node) << '\t' << b.patch;
             vector(b.area);
         }

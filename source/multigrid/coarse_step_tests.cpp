@@ -81,6 +81,22 @@ void check_transfer() {
     for (unsigned i=0;i<6;++i) scale(i);
     require(coarse[0]==masses[0] && coarse[1]==masses[1] && coarse[2]==masses[0] &&
             coarse[3]==masses[2] && coarse[4]==masses[3] && coarse[5]==masses[2],"aggregate mass component mapping");
+    // Стенка с T=const. Пробу формируем с переставленными узлами и обратным
+    // порядком компонент, чтобы исключить зависимость от порядка работы потоков.
+    const unsigned char hot[]={2,0,0,0};
+    const double speed[]={.5,0.,0.,0.}, internal[]={3.};
+    double state[12]{};
+    transfer.motion={speed,internal};
+    transfer.wall=hot;
+    transfer.state=state;
+    transfer.fraction=.5;
+    coarse[0]=2.;
+    transfer.operation=multigrid::Transfer::Prolong;
+    for (int i=5;i>=0;--i) transfer(i);
+    require(fine[3]==2. && fine[4]==1. && fine[5]==6.25,"isothermal prolongation");
+    transfer.operation=multigrid::Transfer::TrialField;
+    for (int i=5;i>=0;--i) transfer(i);
+    require(state[0]==4. && state[1]==2. && state[2]==12.5,"isothermal trial field");
 }
 }
 
@@ -94,7 +110,7 @@ void test_steady_multigrid(int device) {
     // Четыре периодических объёма, два агрегата. При постоянном газе матрица LF
     // имеет ненулевую диффузию неоднородной плотности даже при нулевой скорости.
     std::vector<Surface> edges;
-    for (MeshIndex i = 0; i < 4; ++i) edges.push_back({i,(i+1)%4,0,{1.,0.,0.},1.,0,0});
+    for (MeshIndex i = 0; i < 4; ++i) edges.push_back({i,(i+1)%4,0,{1.,0.,0.},1.,0,0,0});
     std::vector<Index> offsets;
     std::vector<OrientedFace> incidence;
     build_incidence(4,4,edges,offsets,incidence);

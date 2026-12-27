@@ -31,14 +31,12 @@ struct TransportResult {
     double residual;       // Дефект SA; при передаче в общий Ньютон он нормирован по допуску слоя.
     unsigned corrections;  // Выполненные поправки Ньютона после проверки предиктора.
 };
-#ifdef AERO_HAS_MULTIGRID
 // Исходная невязка и принятый масштаб пробной стационарной коррекции.
 struct SteadyCorrection {
     double initial_norm; // Общая норма газа и дополнительных уравнений до грубой поправки.
     double scale;        // Принятый множитель. Ноль означает отказ или равновесие.
     bool history;        // Поправка направлена вдоль изменения газа за предыдущий псевдошаг.
 };
-#endif
 // Число поправок Ньютона и достигнутая относительная нелинейная невязка.
 struct NewtonResult {
     unsigned iterations;       // Сколько поправок применили к полю.
@@ -56,9 +54,15 @@ public:
              const Partition& partition = Partition());
     // Освобождает принадлежащие объекту ресурсы при завершении его времени жизни.
     ~BdfStep();
+    // Для подвижного графа меняет соседей и ореол в host, active и partition.
+    // Исполнитель и нумерация собственных строк неизменны. История BDF2 остаётся на месте.
+    void rebind_graph(const residual_detail::Geometry& host, const residual_detail::Geometry& active,
+                      const Partition& partition);
     // Максимум |R_i|/V_i по собственным узлам всех процессов и всем уравнениям.
+    // Для источников steady нужен state на активном исполнителе, включая
+    // проверку пробного поля multigrid. Без источников достаточно потоков.
     double spatial_rate_norm(const double* volumes, const EulerFluxResult* flux, bool save_rows = false,
-                             bool save_balance = false);
+                             bool save_balance = false, double* state = nullptr);
     // После изменения потоков следующий шаг заново собирает начальную правую часть.
     void invalidate_spatial_balance();
     // Вычисляет пространственные скорости изменения поля без временного вклада BDF.
@@ -69,13 +73,11 @@ public:
     double* report_workspace() const;
     // После смены оператора прошлые пространственные балансы теряют смысл.
     void clear_prediction_history();
-#ifdef AERO_HAS_MULTIGRID
     // Пробуем уменьшить невязку стационарного уравнения после обычного шага.
     SteadyCorrection correct_steady(double* state, const double* initial, const double* volumes,
                                     const EulerFluxResult* flux, double dt, const NewtonSettings& settings,
                                     double other_rate, const std::function<double()>& trial_norm,
                                     const std::function<void()>& restore_flux);
-#endif
     // Копирует предыдущий слой BDF и его шаг для контрольной точки.
     void export_history(BdfHistory& history) const;
     // Восстанавливает предыдущий слой BDF и длительность его шага.

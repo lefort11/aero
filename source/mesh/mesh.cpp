@@ -1,4 +1,6 @@
 #include "mesh.h"
+#include "disjoint_set.h"
+#include "../io/checked_file.h"
 #include "node_incidence.h"
 #include "../parallel/parallel_for.h"
 #include "mesh_reader.h"
@@ -78,38 +80,6 @@ std::vector<Index> canonical_face(const MeshCsr& faces, std::size_t face) {
     return result;
 }
 
-// Система непересекающихся множеств для проверки связности сетки.
-class DisjointSet {
-public:
-    // Инициализирует отдельное множество для каждого элемента.
-    explicit DisjointSet(std::size_t count) : parent_(count) {
-        std::iota(parent_.begin(), parent_.end(), std::size_t(0));
-    }
-    // Возвращает корневую запись дерева или представителя множества.
-    std::size_t root(std::size_t x) {
-        while (parent_[x] != x) {
-            parent_[x] = parent_[parent_[x]];
-            x = parent_[x];
-        }
-        return x;
-    }
-    // Объединяет два множества связанных элементов сетки.
-    void join(std::size_t a, std::size_t b) { parent_[root(a)] = root(b); }
-    // Проверяет, образуют ли рассматриваемые сущности одну связную компоненту.
-    bool connected() {
-        if (parent_.empty())
-            return true;
-        const std::size_t first = root(0);
-        for (std::size_t i = 1; i < parent_.size(); ++i)
-            if (root(i) != first)
-                return false;
-        return true;
-    }
-
-private:
-    // Родительские индексы для объединения множеств.
-    std::vector<std::size_t> parent_;
-};
 
 // Вхождение ребра в грань с направлением обхода.
 struct EdgeUse {
@@ -142,7 +112,7 @@ void validate_cell_shell(const MeshData& d, std::size_t cell) {
         }
     }
     std::sort(edges.begin(), edges.end());
-    DisjointSet shell(static_cast<std::size_t>(last - first));
+    DisjointSet<std::size_t> shell(static_cast<std::size_t>(last - first));
     typedef std::pair<std::size_t, std::size_t> Link;
     using VertexLink = std::pair<Index,Link>;
     thread_local std::vector<VertexLink> vertex_links;
@@ -180,7 +150,7 @@ void validate_cell_shell(const MeshData& d, std::size_t cell) {
         }
         std::sort(incident.begin(), incident.end());
         incident.erase(std::unique(incident.begin(), incident.end()), incident.end());
-        DisjointSet link_graph(incident.size());
+        DisjointSet<std::size_t> link_graph(incident.size());
         for (auto it=first_link; it!=begin; ++it) {
             const Link& link = it->second;
             const std::size_t a = static_cast<std::size_t>(
@@ -705,11 +675,7 @@ void Mesh::validate() const {
 
 // Файловый ввод и вывод выполняются на CPU. Путь передаётся в узкой кодировке системы.
 Mesh Mesh::read(const std::string& path, const MeshReadLimits& limits) {
-    if (path.find('\0') != std::string::npos)
-        fail("NUL in mesh path");
-    std::ifstream input(path.c_str(), std::ios::binary);
-    if (!input)
-        fail("Cannot open mesh for reading: " + path);
+    auto input = io_detail::open_input(path, "mesh", "mesh", fail);
     return read(input, limits);
 }
 
@@ -775,15 +741,9 @@ void write_encoded(const MeshData& data, std::ostream& output, MeshFormat format
 void Mesh::write(const std::string& path, MeshFormat format) const {
     if (format != MeshFormat::Text && format != MeshFormat::Binary && format != MeshFormat::Lzma)
         fail("Unsupported mesh encoding");
-    if (path.find('\0') != std::string::npos)
-        fail("NUL in mesh path");
-    std::ofstream output(path.c_str(), std::ios::binary | std::ios::trunc);
-    if (!output)
-        fail("Cannot open mesh for writing: " + path);
-    write_encoded(data_, output, format);
-    output.close();
-    if (!output)
-        fail("Cannot finish writing mesh: " + path);
+    io_detail::write_file(path, "mesh", "mesh", fail, [&](std::ostream& output) {
+        write_encoded(data_, output, format);
+    });
 }
 
 // При ошибке записи часть выходного файла уже может находиться на диске.

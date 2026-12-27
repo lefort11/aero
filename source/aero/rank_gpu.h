@@ -42,6 +42,9 @@ inline int select_rank_gpu(const Processes& world, const std::vector<int>& devic
         for (const auto& line : lines)
             std::cout << "MPI " << gpu_backend_label << " placement: " << line << '\n';
     });
+    const bool direct=world.configure_gpu_exchange();
+    if (!world.rank && world.size>1)
+        std::cout << "MPI GPU fields = " << (direct?"direct":"pinned") << '\n';
     return device;
 }
 }

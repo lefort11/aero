@@ -2,7 +2,7 @@
 #define AERO_DEVICE_PLATFORM_H
 #include <Kokkos_Core.hpp>
 
-// Native operations absent from the Kokkos 3.2 public execution/memory interfaces.
+// Операции драйвера, для которых в публичном интерфейсе Kokkos 3.2 нет общей реализации.
 namespace aero { namespace gpu { namespace native {
 #ifdef KOKKOS_ENABLE_HIP
 using Error = hipError_t;
@@ -24,12 +24,15 @@ constexpr auto create_stream = hipStreamCreateWithFlags;
 constexpr auto nonblocking = hipStreamNonBlocking;
 constexpr auto blocking = hipStreamDefault;
 constexpr auto destroy_stream = hipStreamDestroy;
+// Записывает в alias адрес зарегистрированной памяти host на GPU и возвращает статус драйвера.
 inline Error mapped_pointer(void** alias, void* host, unsigned flags) {
     return hipHostGetDevicePointer(alias, host, flags);
 }
 using Pinned = Kokkos::Experimental::HIPHostPinnedSpace;
+// Возвращает стандартный поток этого драйвера.
 inline Stream default_stream() { return nullptr; }
 using Properties = hipDeviceProp_t;
+// Заполняет result свойствами карты device и возвращает статус запроса.
 inline Error properties(Properties* result, int device) { return hipGetDeviceProperties(result, device); }
 #elif defined(KOKKOS_ENABLE_CUDA)
 using Error = cudaError_t;
@@ -51,12 +54,15 @@ constexpr auto create_stream = cudaStreamCreateWithFlags;
 constexpr auto nonblocking = cudaStreamNonBlocking;
 constexpr auto blocking = cudaStreamDefault;
 constexpr auto destroy_stream = cudaStreamDestroy;
+// Записывает в alias адрес зарегистрированной памяти host на GPU и возвращает статус драйвера.
 inline Error mapped_pointer(void** alias, void* host, unsigned flags) {
     return cudaHostGetDevicePointer(alias, host, flags);
 }
 using Pinned = Kokkos::CudaHostPinnedSpace;
+// Возвращает стандартный поток этого драйвера.
 inline Stream default_stream() { return cudaStreamLegacy; }
 using Properties = cudaDeviceProp;
+// Заполняет result свойствами карты device и возвращает статус запроса.
 inline Error properties(Properties* result, int device) { return cudaGetDeviceProperties(result, device); }
 #endif
 } } }

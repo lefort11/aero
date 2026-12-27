@@ -3,3 +3,12 @@
 /cmake/Machine.local.cmake
 /qa/output/
 /qa/__pycache__/
+/source/rotation
+/source/petrovgalerkin
+/templates/rotation
+/qa/pg_mp
+/qa/pg_sa_order
+/qa/rotation*
+/qa/sliding*
+/qa/pg*
+/AGENTS.md

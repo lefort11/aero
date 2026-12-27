@@ -1,6 +1,9 @@
 #include "cv.h"
 #include "../parallel/parallel_for.h"
 #include "../mesh/mesh.h"
+#ifdef AERO_HAS_ROTATION
+#include "../rotation/geometry.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -121,11 +124,22 @@ double normal_width(const Geometry& g, MeshIndexSpan vertices, MeshIndex origin,
 
 // Делит ячейку на доли узлов. Внешняя грань принадлежит ровно одной ячейке,
 // поэтому её площадки можно заполнять сразу даже при параллельном обходе.
+// Для подвижной сетки сохраняет также интегралы для рёбер в порядке parts.
+template<bool moving,bool record=false>
 double collect_cell_contributions(const MeshView& m, MeshIndex id, const std::vector<MeshIndex>& boundary_start,
-                                std::vector<CvBoundary>& boundary, std::vector<Contribution>& parts) {
+                                std::vector<CvBoundary>& boundary, std::vector<Contribution>& parts,
+                                rotation::Geometry* motion, std::vector<double>* integrals,MedianPieces* pieces=nullptr) {
+#ifndef AERO_HAS_ROTATION
+    (void)motion;
+    (void)integrals;
+#endif
     const Geometry g = {m, id};
     const MeshCell cell = m.cell(id);
     if (m.dimension == 1) {
+        if (record) {
+            const auto e=cell.edge_id(0);
+            (*pieces)[id].push_back({m.edge_begin[e],m.edge_end[e],e,{},{}});
+        }
         return split_segment(g, cell, boundary_start, boundary, parts);
     }
     const MeshIndex origin = cell.node_id(0);
@@ -153,13 +167,13 @@ double collect_cell_contributions(const MeshView& m, MeshIndex id, const std::ve
             const V edge = g.delta(b, a);
             // Вектор от середины ребра к центру ячейки задаёт одно направление двойственной площадки.
             const V to_cell = center - g.delta(a, origin) - edge * 0.5;
-            V dual_area, exterior;
+            V dual_area, exterior, to_face{};
             if (m.dimension == 2) {
                 dual_area = to_cell.cross(normal) * sign;
                 exterior = edge.cross(normal) * (0.5 * sign);
             } else {
                 // В 3D второе направление ведёт к центру грани; половина векторного произведения даёт площадь треугольника.
-                const V to_face = face_center - g.delta(a, nodes[0]) - edge * 0.5;
+                to_face = face_center - g.delta(a, nodes[0]) - edge * 0.5;
                 dual_area = to_cell.cross(to_face) * (0.5 * sign);
                 exterior = edge.cross(to_face) * (0.25 * sign);
             }
@@ -168,6 +182,25 @@ double collect_cell_contributions(const MeshView& m, MeshIndex id, const std::ve
             face_area = face_area + exterior;
             g.require(share > 0 && std::isfinite(share), "non-positive or non-finite median subcell");
             parts.push_back({a, b, e, share, dual_area * (a == m.edge_begin[e] ? 1 : -1)});
+            if (record) (*pieces)[id].push_back({a,b,e,to_cell,to_face});
+#ifdef AERO_HAS_ROTATION
+            if (moving) {
+                // Центры тяжести отсчитываем от середины ребра. У внутренней площадки это
+                // середина отрезка (2D) либо центр треугольника (3D). Внешние половинки
+                // имеют равные векторы площади, но разные скорости при вращении.
+                const V half=edge*.5;
+                const auto point=[&](V offset) {
+                    const V r=half+offset*(1./m.dimension);
+                    return m.coordinate(a)+Coordinate{{r.x,r.y,r.z}};
+                };
+                // В покое для момента нужны только внешние части, без массива рёбер.
+                if (integrals) integrals->push_back(motion->integral(point(to_cell+to_face),parts.back().area));
+                if (start!=no_boundary) {
+                    motion->add_boundary(m.edge_count,start+j,point(to_face-half),exterior);
+                    motion->add_boundary(m.edge_count,start+next,point(to_face+half),exterior);
+                }
+            }
+#endif
             if (start != no_boundary) {
                 boundary[start + j].area = boundary[start + j].area + exterior;
                 boundary[start + next].area = boundary[start + next].area + exterior;
@@ -182,8 +215,9 @@ double collect_cell_contributions(const MeshView& m, MeshIndex id, const std::ve
 
 // Строит медианные объёмы на неподвижной сетке. Центр равен среднему координат вершин.
 // Каждая часть многоугольника или пирамиды должна иметь положительную ориентированную меру.
-MedianDual::MedianDual(const Mesh& mesh) : dimension_(mesh.data().dimension) {
+MedianDual::MedianDual(const Mesh& mesh, rotation::Geometry* motion,MedianPieces* pieces) : dimension_(mesh.data().dimension) {
     const MeshView m = mesh.view();
+    if (pieces) pieces->assign(m.cell_count,{});
     volumes_.resize(m.node_count);
     min_heights_.assign(m.node_count, std::numeric_limits<double>::max());
     edge_areas_.resize(m.edge_count);
@@ -199,13 +233,34 @@ MedianDual::MedianDual(const Mesh& mesh) : dimension_(mesh.data().dimension) {
     const MeshIndex batch = 1024;
     std::vector<std::vector<Contribution>> parts(std::min(batch, m.cell_count));
     std::vector<double> heights(parts.size());
+#ifdef AERO_HAS_ROTATION
+    std::vector<std::vector<double>> integrals;
+    if (motion) {
+        motion->flux.assign((motion->moving() ? m.edge_count : 0)+boundary_.size(),0.);
+        if (motion->need_stress) motion->arms.assign(boundary_.size(),rotation::StressMoment{});
+        if (motion->need_moments) motion->moments.assign(boundary_.size(),Coordinate{});
+        if (motion->moving()) integrals.resize(parts.size());
+    }
+#endif
     for (MeshIndex first = 0; first < m.cell_count;) {
         const MeshIndex size = std::min(batch, m.cell_count - first);
         parallel_for(
             size,
             [&](MeshIndex i) {
                 parts[i].clear();
-                heights[i] = collect_cell_contributions(m, first + i, boundary_start, boundary_, parts[i]);
+#ifdef AERO_HAS_ROTATION
+                if (motion) {
+                    auto* edge_flux=integrals.empty() ? nullptr : &integrals[i];
+                    if (edge_flux) edge_flux->clear();
+                    heights[i]=pieces
+                        ? collect_cell_contributions<true,true>(m,first+i,boundary_start,boundary_,parts[i],motion,edge_flux,pieces)
+                        : collect_cell_contributions<true>(m,first+i,boundary_start,boundary_,parts[i],motion,edge_flux);
+                    return;
+                }
+#endif
+                heights[i]=pieces
+                    ? collect_cell_contributions<false,true>(m,first+i,boundary_start,boundary_,parts[i],motion,nullptr,pieces)
+                    : collect_cell_contributions<false>(m,first+i,boundary_start,boundary_,parts[i],motion,nullptr);
             },
             128);
         for (MeshIndex i = 0; i < size; ++i) {
@@ -217,6 +272,11 @@ MedianDual::MedianDual(const Mesh& mesh) : dimension_(mesh.data().dimension) {
                 volumes_[v.b] += v.volume;
                 edge_areas_[v.edge] = edge_areas_[v.edge] + v.area;
             }
+#ifdef AERO_HAS_ROTATION
+            // Суммирование в порядке ячеек сохраняет воспроизводимость по числу потоков.
+            if (!integrals.empty()) for (std::size_t k=0;k<parts[i].size();++k)
+                motion->flux[parts[i][k].edge]+=integrals[i][k];
+#endif
         }
         first += size;
     }

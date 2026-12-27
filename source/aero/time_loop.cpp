@@ -107,9 +107,14 @@ TimeStep choose_time_step(std::uint64_t next_number, double current_time, double
     double deadline = run.steady() ? std::numeric_limits<double>::infinity() : run.final_time;
     // Все стадии шага используют один порядок. Попадаем точно в t_fo,
     // даже если CFL или расписание вывода допускают более длинный шаг.
-    if (current_time < run.t_fo && run.reconstruction != "first_order") deadline = std::min(deadline, run.t_fo);
+    if (current_time < run.t_fo && run.reconstruction.scheme != ReconstructionScheme::FirstOrder) deadline = std::min(deadline, run.t_fo);
     deadline = std::min(deadline, output.next_deadline(current_time));
     const double remaining = deadline - current_time;
+#ifdef AERO_HAS_ROTATION
+    // Одинаковый предел для всех стадий и итераций слоя, включая повторные
+    // попытки. Само значение CFL и расписание записи при этом не меняются.
+    cfl_dt = run.rotation_step.limit(cfl_dt);
+#endif
     const double dt = std::min(cfl_dt, remaining);
     if (!(dt > 0. && std::isfinite(dt)))
         throw std::runtime_error("Invalid time step");
@@ -139,8 +144,9 @@ void write_step_results(const TimeStep& step, OutputSchedule& output, Recovery& 
     const bool error_due = operations.exact_error && (step.reporting || final_step);
     if (fields_due || checkpoint_due || error_due) {
         WallTimer timer(use_cuda ? timing.counter(SolverTimings::Readback) : nullptr);
-        const bool compact=use_cuda && !checkpoint_due && !error_due && output.only_surface_gas_due(step.number,step.end);
-        state = &operations.output_state(compact);
+        const auto mode=use_cuda && !checkpoint_due && !error_due
+            ? output.readback(step.number,step.end) : OutputReadback::Full;
+        state = &operations.output_state(mode);
     }
     if (error_due) operations.exact_error(step, *state);
     if (fields_due) {
@@ -164,14 +170,23 @@ void integrate_time(const RunSettings& run, const Processes& world, OutputSchedu
     double time = recovery.time;
     // Даже при выводе в файл сообщение должно появиться до первого шага на любом процессе MPI.
     world.local([&] {
-        if (!world.rank)
+        if (!world.rank) {
+#ifdef AERO_HAS_ROTATION
+            if (std::isfinite(run.rotation_step.maximum()))
+                std::cout << "Rotation time step limit = " << run.rotation_step.maximum() << '\n';
+#endif
             std::cout << "Starting time integration" << std::endl;
+        }
     });
     // При продолжении расчёта пропускаем уже записанные снимки.
     if (number || run.directories.recover)
         world.local([&] { output.resume(number, time); });
 
     SolverTimings timing(world, run.mpi_timing, run.use_cuda, number);
+    // Вне CFL, невязки и попытки шага локальное время относится к управлению
+    // и выводу. Вложенные фазы обменов выделяются также при отклонении шага.
+    std::unique_ptr<MpiProfile> profile;
+    if (run.mpi_detail) profile.reset(new MpiProfile(world.rank));
     const auto first_step = number;
     CompletionForecast forecast(time, !world.rank && run.steady() && run.prophecy_every_step);
     double& reference = recovery.steady_reference;
@@ -196,10 +211,18 @@ void integrate_time(const RunSettings& run, const Processes& world, OutputSchedu
             throw std::overflow_error("Step number overflow");
         }
         const bool first_order_start = run.first_order_start(time, number);
-        const double cfl_dt = operations.cfl_step(time, first_order_start, timing);
+        double cfl_dt;
+        {
+            MpiProfile::Scope compute(MpiProfile::Local);
+            cfl_dt=operations.cfl_step(time,first_order_start,timing);
+        }
         // При продолжении сравниваем загруженное поле с исходным полем всего расчёта.
         if (check_initial) {
-            const double norm = operations.steady_residual(false,first_order_start,timing);
+            double norm;
+            {
+                MpiProfile::Scope compute(MpiProfile::Local);
+                norm=operations.steady_residual(false,first_order_start,timing);
+            }
             if (reference < 0.) reference = norm;
             criterion = steady_measure(norm);
             check_initial = false;
@@ -211,7 +234,10 @@ void integrate_time(const RunSettings& run, const Processes& world, OutputSchedu
             }
         }
         const TimeStep step = choose_time_step(number + 1, time, cfl_dt, run, output);
-        if (!operations.advance(step, timing)) continue; // Время и расписание вывода остаются прежними.
+        {
+            MpiProfile::Scope compute(MpiProfile::Local);
+            if (!operations.advance(step, timing)) continue; // Время и расписание вывода остаются прежними.
+        }
         number = step.number;
         time = step.end;
         const bool next_first_order_start=run.first_order_start(time,number);
@@ -223,6 +249,7 @@ void integrate_time(const RunSettings& run, const Processes& world, OutputSchedu
             // Даже при остановке ровно на t_fo/steps_fo проверяем выбранную
             // реконструкцию на принятом поле. История её LTS пока не получает
             // наблюдение о работе последнего шага первого порядка.
+            MpiProfile::Scope compute(MpiProfile::Local);
             criterion = steady_measure(operations.steady_residual(!startup_finished,next_first_order_start,timing));
             // Выход на стационар проверяем по невязке выбранной схемы.
             converged = !next_first_order_start && criterion <= run.steady_tol;

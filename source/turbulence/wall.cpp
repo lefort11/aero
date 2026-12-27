@@ -1,4 +1,6 @@
-#include "storage.h"
+#include "wall_search.h"
+#include "../mesh/turn.h"
+#include <memory>
 #include "../parallel/parallel_for.h"
 #include <algorithm>
 #include <cstring>
@@ -104,12 +106,27 @@ struct WallTree {
     }
 };
 
+// Преобразуем только точку запроса. Для всех образов используется одно
+// дерево границы, в том числе при поиске ближайшей стенки на соседнем ранге.
+struct WallImage {
+    Coordinate shift{}; // Вектор переноса либо центр вращения в осях сетки.
+    rotation::Turn turn{}; // Единичный поворот задаётся нулевой осью.
+
+    // Возвращает положение точки p в системе поиска исходного сектора.
+    Coordinate operator()(Coordinate p) const {
+        if (turn.cosine==0. && turn.sine==0.) return p+shift;
+        auto relative=p-shift;
+        turn.apply(3,relative.begin());
+        return shift+relative;
+    }
+};
+
 // Проверяет все образы узла по местному дереву. Возвращает квадрат расстояния.
-double local_distance(const WallTree& tree, Coordinate point, const std::vector<Coordinate>& shifts) {
+double local_distance(const WallTree& tree, Coordinate point, const std::vector<WallImage>& shifts) {
     double best = std::numeric_limits<double>::infinity();
     if (!tree.faces.empty())
         for (auto s : shifts)
-            best = tree.nearest(0, point + s, best);
+            best = tree.nearest(0, s(point), best);
     return best;
 }
 
@@ -205,9 +222,10 @@ std::vector<RankBox> rank_boxes(const WallTree& tree, const Processes& world) {
 }
 
 // Уточняет минимумы на чужих рангах. Ранги без узлов продолжают обслуживать запросы.
-void distributed_distances(const MeshView& mesh, const WallTree& tree, const Processes& world,
+template<class Points>
+void distributed_distances(const Points& mesh, const WallTree& tree, const Processes& world,
                            const std::vector<RankBox>& boxes,
-                           const std::vector<Coordinate>& shifts, const std::vector<unsigned char>& wall,
+                           const std::vector<WallImage>& shifts, const std::vector<unsigned char>& wall,
                            std::vector<double>& best) {
     // Ограничиваем буферы даже при перекрытии корней всех процессов.
     const size_t batch = std::max<size_t>(1, 65536 / static_cast<size_t>(world.size) / shifts.size());
@@ -240,7 +258,7 @@ void distributed_distances(const MeshView& mesh, const WallTree& tree, const Pro
                     const auto owner = std::min_element(boxes.begin(), boxes.end(),
                         [&](const RankBox& a, const RankBox& b) { return a.lower(p) < b.lower(p); });
                     seed[j] = owner->rank;
-                    for (auto s : shifts) queries.add(owner->rank, i, {p + s, best[i]});
+                    for (const auto& s : shifts) queries.add(owner->rank, i, {s(p), best[i]});
                 }
             });
             queries.execute(tree, world, best);
@@ -255,7 +273,7 @@ void distributed_distances(const MeshView& mesh, const WallTree& tree, const Pro
                     if (best[i] == 0. || (!seed.empty() && seed[j] == box.rank)) continue;
                     const auto p = mesh.coordinate(i);
                     for (auto s : shifts) {
-                        const auto image = p + s;
+                        const auto image = s(p);
                         if (box.lower(image) < best[i]) queries.add(box.rank, i, {image, best[i]});
                     }
                 }
@@ -269,10 +287,25 @@ void distributed_distances(const MeshView& mesh, const WallTree& tree, const Pro
 std::vector<double> wall_distances(const MeshPartition &part, const PeriodicPartition *seam,
                                    const BoundaryPatches &bc, const std::vector<PeriodicPair> &pairs,
                                    const Processes &world, MeshIndex nodes) {
+    return wall_distances(part,seam,bc,pairs,world,nodes,nullptr);
+}
+
+// Приводит набор перемещённых точек к тому же представлению, что MeshView.
+struct WallQueries {
+    const std::vector<Coordinate>& points; // Точки запроса в неподвижных осях дерева.
+    MeshIndex node_count; // Число запросов своего процесса.
+    // Возвращает точку с локальным номером i.
+    Coordinate coordinate(MeshIndex i) const {return points[i];}
+};
+
+// Если задан search, после первого обхода сохраняет только дерево и границы разделов.
+std::vector<double> wall_distances(const MeshPartition &part, const PeriodicPartition *seam,
+                                   const BoundaryPatches &bc, const std::vector<PeriodicPair> &pairs,
+                                   const Processes &world, MeshIndex nodes,WallSearch* search) {
     const auto mesh = part.mesh.view();
     WallTree tree;
     std::vector<unsigned char> wall;
-    std::vector<Coordinate> shifts;
+    std::vector<WallImage> shifts;
     std::vector<double> result, periodic_distance;
     world.local([&] {
         wall.resize(mesh.node_count);
@@ -304,12 +337,24 @@ std::vector<double> wall_distances(const MeshPartition &part, const PeriodicPart
         result.resize(nodes);
     });
     const auto boxes = world.size > 1 ? rank_boxes(tree, world) : std::vector<RankBox>();
+    if (search) *search={};
     if (boxes.empty() && tree.faces.empty()) return result;
     world.local([&] {
         if (seam) periodic_distance.resize(mesh.node_count);
         shifts.resize(1);
         std::vector<Coordinate> directions;
         for (const auto &pair : pairs) {
+            if (pair.angle!=0.) {
+                const auto n=static_cast<unsigned>(std::round(360./std::abs(pair.angle)));
+                for (unsigned j=1;j<n;++j) {
+                    const double a=pair.angle*j*(std::acos(-1.)/180.);
+                    WallImage image;
+                    image.shift=pair.center;
+                    image.turn={pair.axis,std::sin(a),std::cos(a)};
+                    shifts.push_back(image);
+                }
+                continue;
+            }
             bool seen = false;
             for (auto t : directions)
                 if (coordinate_length(t - pair.translation) == 0. ||
@@ -320,9 +365,11 @@ std::vector<double> wall_distances(const MeshPartition &part, const PeriodicPart
             directions.push_back(pair.translation);
             const size_t n = shifts.size();
             for (size_t k = 0; k < n; ++k) {
-                const auto s = shifts[k];
-                shifts.push_back(s + pair.translation);
-                shifts.push_back(s - pair.translation);
+                auto plus=shifts[k],minus=shifts[k];
+                plus.shift=plus.shift+pair.translation;
+                minus.shift=minus.shift-pair.translation;
+                shifts.push_back(plus);
+                shifts.push_back(minus);
             }
         }
     });
@@ -345,6 +392,16 @@ std::vector<double> wall_distances(const MeshPartition &part, const PeriodicPart
                 d = inv[i] < 0. ? -1. : std::max(d, inv[i]);
         }
     });
+    if (search) {
+        const auto saved=std::make_shared<WallTree>(std::move(tree));
+        *search=[saved,boxes,shifts,&world](const std::vector<Coordinate>& x,std::vector<double>& best) {
+            best.resize(x.size());
+            if (world.size>1)
+                distributed_distances(WallQueries{x,x.size()},*saved,world,boxes,shifts,
+                                      std::vector<unsigned char>(x.size()),best);
+            else parallel_for(x.size(),[&](MeshIndex i){best[i]=local_distance(*saved,x[i],shifts);});
+        };
+    }
     return result;
 }
 }

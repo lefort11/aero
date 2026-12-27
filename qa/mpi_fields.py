@@ -1,7 +1,7 @@
 """Проверяет параллельную запись общих полей и их чтение по исходным номерам узлов."""
 
 import measurements
-from mpi_common import ROOT, mpi_parser, mpi_workspace
+from mpi_common import ROOT, verify_mpi_cases
 from pathlib import Path
 import shutil
 import struct
@@ -16,9 +16,11 @@ def binary_snapshot(path):
     """Разбирает двоичное описание снимка и значения его полей для независимой сверки."""
     with path.open("rb") as f:
 
+        # Читает целое число из потока, сдвигая позицию чтения.
         def word():
             return struct.unpack("<Q", f.read(8))[0]
 
+        # Читает из потока строку с префиксом длины.
         def string():
             return f.read(word()).decode("utf-8")
 
@@ -75,6 +77,7 @@ def verify(case, aero, meshdec, launcher):
     options = settings(case / "main.txt")
     options.update(time_scheme="ssprk3", reconstruction="weno5", omp_threads=1)
 
+    # Записывает настройки сетки, конечного времени и сохранения контрольных точек.
     def configure(mesh_name, end, recovery=0):
         options.update(mesh=mesh_name, final_time=end, recovery_every_steps=recovery)
         write_settings(case / "main.txt", options)
@@ -102,6 +105,7 @@ def verify(case, aero, meshdec, launcher):
     configure("grid.mesh", 0.003)
     launch(aero, case, ref, launcher, 1)
 
+    # Сравнивает серию снимков из target с эталонной серией.
     def compare_series(target):
         expected = sorted(f.name for f in (ref / "shared").iterdir())
         if measurements.compare(sorted(f.name for f in (target / "shared").iterdir()), "!=", expected):
@@ -168,6 +172,7 @@ def verify(case, aero, meshdec, launcher):
     # Каждый вариант солвера начинает новый расчёт из своего сохранённого снимка.
     zones.write_text(local_zone)
 
+    # Запускает расчёт с начальным состоянием из source.
     def start_from(source):
         init.write_text(
             f"initial_type = file\npath = {source}/shared/latest.fields\n"
@@ -222,12 +227,7 @@ def verify_batches(case, aero, meshdec, launcher):
 
 # Разбирает параметры запуска, выполняет набор QA-проверок и возвращает статус результата.
 def main():
-    parser = mpi_parser(__doc__)
-    args = parser.parse_args()
-    with mpi_workspace("mpi-fields-") as work:
-        programs = (args.aero.resolve(), args.meshdec.resolve(), args.mpiexec)
-        verify(Path(work) / "case", *programs)
-        verify_batches(Path(work) / "sparse", *programs)
+    verify_mpi_cases(__doc__, "mpi-fields-", verify, verify_batches)
 
 
 if __name__ == "__main__":

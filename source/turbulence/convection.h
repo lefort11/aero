@@ -17,6 +17,9 @@ struct SaEdgeConvection {
     double* correction;        // Поправка к потоку первого порядка в направлении begin -> end.
     // Веса противопоточности и гибридной схемы.
     double upwind, hybrid;
+    // Если исполнитель уже выделил массовый расход, берём его в порядке активных
+    // строк k и туда же записываем поправку. Полный вектор газа тогда не копируется.
+    const double* batch_mass;
 
     // Восстанавливает приращение рабочей вязкости на выбранной стороне ребра.
     AERO_HOST_DEVICE double increment(MeshIndex edge, bool right, Mp5Settings mp) const {
@@ -63,7 +66,7 @@ struct SaEdgeConvection {
     AERO_HOST_DEVICE void operator()(MeshIndex k) const {
         const auto edge = computed ? computed[k] : k;
         const auto& face = surfaces[edge];
-        const double mass = gas_flux[edge].flux[0];
+        const double mass = batch_mass ? batch_mass[k] : gas_flux[edge].flux[0];
         const bool right = mass < 0.;
         const unsigned mask = face.use_nodal_traces;
         double flux = 0.;
@@ -74,7 +77,7 @@ struct SaEdgeConvection {
             const double delta = face_increment(edge,right,face);
             flux = mass * ::fmax(-w,::fmin(w,delta));
         }
-        correction[edge] = flux;
+        correction[batch_mass?k:edge] = flux;
     }
 };
 }

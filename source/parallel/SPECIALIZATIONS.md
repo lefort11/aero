@@ -4,6 +4,11 @@
 
 | Операция | Точки входа GPU | Код хоста или общая формула | Различия исполнения |
 |---|---|---|---|
+| Грани подвижной сетки | `rotation_faces` | [compute_rotation_fluxes](../residual/face_execution.h) | Общий обход выбранных граней получает геометрию движения в памяти исполнителя. |
+| Поглощающий слой | `sponge` | [sponge::Update::launch](../sponge/step.h) | Пакет выбирается один раз для активных узлов. Исполнитель задаёт параллельный обход. |
+| Датчики | `history_local` | [LocalSample](../io/history/local.h) | Общий оператор выбирает локальные величины только для нужных узлов. |
+| Силы на стенках | `history_force` | [Force](../io/history/forces.h) | Одинаковый вклад площадки, на GPU выполняется редукция трёх компонент. |
+| Строки системы SA | `scalar_rows` | [ScalarOperation](../turbulence/scalar_solver.h) | Исполнитель распределяет строки общей скалярной операции. |
 | Синтетическая турбулентность | `sem` | [sem::Update](../bc/sem/update.h) | Хост готовит параметры стадии. Общий оператор обновляет только выбранные профили в памяти исполнителя. |
 | CSGS | `pack_csgs`, `csgs_color`, `csgs_image` | [matrix_execution.h](../implicit/matrix_execution.h) | Упаковка и произведение используют общие функции pack и image. CsgsSweep обрабатывает одну строку. GPU распределяет строки одного цвета между потоками, CPU обходит локальные поддомены в порядке зависимостей. |
 | Предобусловливатель Якоби | `jacobi_allocate`, `jacobi_release`, `jacobi_factor`, `jacobi_apply` | [matrix_execution.h](../implicit/matrix_execution.h) | Общие factor и solve. При вырожденном блоке редукция возвращает номер первой ошибки. Размещение и освобождение факторов выполняет владелец памяти. |
@@ -14,7 +19,7 @@
 | Локальная подстановка газа | `local_gas_prediction` | [prediction_execution.h](../implicit/prediction_execution.h) | Одна функция отбирает грани префиксной суммой и вычисляет потоки короткого списка. Список переиспользует поправку Ньютона. |
 | Многосеточная коррекция | `multigrid_transfer`, `multigrid_update` | [CoarseStep::transfer, update](../multigrid/coarse_step.cpp) | Общие Transfer и VectorUpdate. Буферы остаются у владельца. |
 | Характеристические потоки | `faces` | [face_execution.h](../residual/face_execution.h) | Общий диспетчер выбирает линейный поток, расщеплённый поток или реконструкцию следов. Размерность берётся из геометрии сетки. |
-| Нормали граней | `normals` | [euler_unit_direction](../eulersolver/euler.h) | GPU заранее заполняет массив единичных нормалей. Математическая операция нормирования общая. |
+| Нормали граней | `normals` | [euler_unit_direction](../riemannsolver/euler.h) | GPU заранее заполняет массив единичных нормалей. Математическая операция нормирования общая. |
 | Сумма потоков | `gather` | [face_execution.h](../residual/face_execution.h) | gather_flux_batch собирает все уравнения узла по инцидентным граням. Первую ошибку отмечает общая операция. |
 | CFL | `wave_step`, `flux_step` | [MinimumStep, host_min](../timestep/cfl_detail.h) | Редукция общей пары шага и номера узла. На CPU малые задачи проходят последовательно, на GPU сохраняется переданный поток. Для FluxCfl хостовая точка входа находится в residual/residual.cpp. |
 | LTS и связь с невязкой | `stencil_rates`, `local_steps`, `limit_local_steps`, `neighbour_steps` | [LocalSteadySteps, LimitLocalSteps, NeighbourStepSweep, StencilRates](../aero/partition_operator.cpp) | Одни узловые операторы применяются на обеих платформах. step_execution.h объединяет запуск вычисления шага, ограничения и соседнего прохода. |
@@ -37,6 +42,6 @@
 - [partition_gpu.cpp](../aero/partition_gpu.cpp) отвечает за размещение и копирование полей, [reconstruction_gpu.cpp](../reconstruction/reconstruction_gpu.cpp) — за размещение шаблона. Эти расходы зависят от адресного пространства и времени жизни данных.
 - [device_platform.h](device_platform.h) связывает операции с нативными API CUDA и HIP. Типы ошибок, закреплённая память и представление стандартного потока задаются выбранной платформой.
 - [device_cases.cpp](../../tests/device_cases.cpp) содержит точки входа тестовых ядер для сопоставления с результатами хостовой реализации. Они не участвуют в расчётном шаге.
-- [MP5](../reconstruction/mp5.h), [MPWENO5](../reconstruction/mpweno5.h) и [WENO](../reconstruction/weno.h) используют общий код сравнения интервалов и вычисления весов. [Проверка конечности](../eulersolver/euler.h) читает показатель степени binary64, [обратная величина SA](../turbulence/model_math.h) использует две поправки Ньютона в нормальном диапазоне. Эти операции одинаковы на CPU и GPU.
+- [MP5](../reconstruction/mp5.h), [MPWENO5](../reconstruction/mpweno5.h) и [WENO](../reconstruction/weno.h) используют общий код сравнения интервалов и вычисления весов. [Проверка конечности](../riemannsolver/euler.h) читает показатель степени binary64, [обратная величина SA](../turbulence/model_math.h) использует две поправки Ньютона в нормальном диапазоне. Эти операции одинаковы на CPU и GPU.
 
 При проверке состояния Ньютона на полном локальном поле оба исполнителя сохраняют проверенный газ в существующем буфере граней. При разбиении с обменом кэш заполняется после обновления копий соседних узлов. Вязкий оператор осредняет материал по вершинам каждой ячейки.

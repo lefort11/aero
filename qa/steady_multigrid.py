@@ -5,11 +5,12 @@ import re
 from pathlib import Path
 
 from local_step_neighbors import prepare
-from mpi_common import ROOT, backend_parser, mpi_workspace
+from mpi_common import backend_parser, mpi_workspace
 from mpi_fields import binary_snapshot
 from mpi_geometry import run, sparse_line
-from viscosity import max_difference
+from sponge import PROFILE as SPONGE_PROFILE
 from turbulence import configure as prepare_rans
+from viscosity import max_difference
 
 
 def solve(case, args, label, distributed=False, gpu=False, enabled=True, end=6, resume=False,
@@ -19,7 +20,7 @@ def solve(case, args, label, distributed=False, gpu=False, enabled=True, end=6, 
     command = [args.mpiexec, "-n", "2"] if distributed else []
     command += [args.aero, f"--input={case}", f"--output={directory}",
                 "main:time_scheme=steady", f"implicit:local_time_step={local_steps}",
-                "main:backend=" + ("cuda" if gpu else "cpu"),
+                "main:backend=" + ("gpu" if gpu else "cpu"),
                 "main:mesh=" + ("grid.mdec" if distributed else "grid.mesh"),
                 "implicit:steady_multigrid=" + ("on" if enabled else "off"),
                 f"implicit:steady_max_steps={end}", "implicit:steady_tol=1e-14"]
@@ -46,25 +47,42 @@ def solve(case, args, label, distributed=False, gpu=False, enabled=True, end=6, 
     return fields, sum(row[0] == "accepted" for row in trials)
 
 
+def check_rans_gpu(case, args, label, reference):
+    """Для сборки GPU запускает задачу case в каталоге label и сверяет поля с эталоном CPU."""
+    if args.gpu:
+        fields, _ = solve(case, args, label, gpu=True, local_steps="auto")
+        if measurements.compare(max_difference(reference, fields), ">", 1.e-9):
+            raise AssertionError(f"RANS multigrid CPU/GPU mismatch in {label}")
+
+
 def check_rans(case, args):
-    """При локальных шагах сравнивает газ и рабочую вязкость SA после одних и тех же циклов."""
+    """Проверяет RANS на сетке case с исполнителями из args, затем включает Туркеля и слой."""
     case.mkdir()
     prepare_rans(case,args)
-    (case / "cuda.txt").write_text(f"devices={args.device}\n")
+    (case / "gpu.txt").write_text(f"devices={args.device}\n")
     (case / "output.txt").write_text(
         "[state]\nfile=final.fields\nformat=binary\nlayout=global\nevery_steps=6\n"
         "variables=rho,ux,uy,p,nu_tilde,nut\n")
     reference, _ = solve(case,args,"cpu",local_steps="auto")
     if measurements.compare(min(reference["nu_tilde"]), "<", 0.):
         raise AssertionError("Negative working viscosity")
-    if args.gpu:
-        fields, _ = solve(case,args,"gpu",gpu=True,local_steps="auto")
-        if measurements.compare(max_difference(reference,fields), ">", 1.e-9):
-            raise AssertionError("RANS multigrid CPU/GPU mismatch")
+    check_rans_gpu(case, args, "gpu", reference)
     if args.mpi:
         fields, _ = solve(case,args,"mpi",distributed=True,local_steps="auto")
         if measurements.compare(min(fields["nu_tilde"]), "<", 0.):
             raise AssertionError("Negative working viscosity in MPI")
+
+    # Совместная проверка пяти обязательных модулей. Нормаль к плоскости
+    # двумерной сетки даёт одинаковое гашение на обоих концах каждого шва.
+    (case / "sponge.txt").write_text("reference=initial\nshape=flat\naxis=0 0 1\nstart=-.25\n" + SPONGE_PROFILE)
+    with (case / "main.txt").open("a") as main:
+        main.write("turkel=on\nsponge=on\n")
+    combined, accepted = solve(case, args, "turkel-sponge", local_steps="auto")
+    if not accepted:
+        raise AssertionError("No coarse correction accepted with Turkel and sponge")
+    if measurements.compare(max_difference(reference, combined), "==", 0.):
+        raise AssertionError("Turkel and sponge did not change the RANS solution")
+    check_rans_gpu(case, args, "turkel-sponge-gpu", combined)
 
 
 # Разбирает параметры запуска, выполняет набор QA-проверок и возвращает статус результата.
@@ -75,7 +93,7 @@ def main():
         case = Path(work)
         prepare(case)
         if args.gpu:
-            (case / "cuda.txt").write_text(f"devices={args.device}\n")
+            (case / "gpu.txt").write_text(f"devices={args.device}\n")
         # Гладкая начальная неоднородность. Несколько агрегатов пересекают
         # область градиента, а между разделами MPI остаётся ненулевой поток.
         sparse_line(case / "grid.mesh", 33, [i/32 for i in range(33)])
@@ -99,8 +117,7 @@ def main():
             _, accepted = solve(case,args,"mpi",distributed=True)
             if not accepted:
                 raise AssertionError("MPI coarse correction was never applied")
-        if (ROOT / "source/turbulence/sa.h").is_file() and (ROOT / "source/viscosity/transport.h").is_file():
-            check_rans(case / "rans",args)
+        check_rans(case / "rans",args)
     print("Steady multigrid QA passed")
 
 

@@ -28,8 +28,7 @@ struct GasFaces {
     residual_detail::SurfaceTable faces;
     // Ориентированная инцидентность узлов и площадок газа.
     residual_detail::FaceIncidence incidence;
-    // Смещения принадлежат газовому оператору. Его ReconstructionIndex и MeshIndex
-    // могут быть разными 64-битными типами C++ на Linux.
+    // Смещения принадлежат газовому оператору и используют общий тип индекса сетки.
     IndexArray<ReconstructionIndex> offsets;
     // Возвращает диапазон площадок данного узла в CSR-таблице.
     AERO_HOST_DEVICE RowRange row(MeshIndex node) const { return {offsets[node], offsets[node + 1]}; }

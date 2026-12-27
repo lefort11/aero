@@ -13,6 +13,7 @@ struct HistoryReference {
     bool perturbations;   // Для Linear все пять примитивных переменных уже являются пульсациями.
     fwh::HistoryKind kind; // Смысл столбцов, явно записанный в заголовок.
     Coordinate wind{};    // Физическая скорость внешней среды для источников с фиксированным фоном.
+    fwh::Motion motion{}; // Закон движения в исходных осях, общий для всех кадров.
     // Старые истории с полями имеют обычный режим 0 или 1 без дополнительных данных.
     HistoryReference(double density=0.,double pressure=0.,bool linear=false)
         : rho(density),p(pressure),perturbations(linear),kind(fwh::HistoryKind::Primitive) {}

@@ -1,10 +1,14 @@
 #include "settings.h"
+#include "settings_text.h"
 #include "async_output/queue.h"
 #include "../../tests/test_checks.h"
 #include "settings_boundary.h"
 #include "../bc/sem/options.h"
 #include "fields.h"
 #include "scheduled_output.h"
+#include "history/settings.h"
+#include "../parallel/kokkos_host.h"
+#include "history/wall_panels.h"
 #ifdef AERO_TEST_OUTPUT_DEVICE
 #include "../explicit/explicit.h"
 #endif
@@ -41,6 +45,24 @@ template <class F> void rejects(F call, const std::string& fragment) {
         return;
     }
     throw std::runtime_error("expected error containing " + fragment);
+}
+
+// Сверяет правила общих разборщиков на границах токенов, в том числе
+// кавычки вокруг запятой и сохранение абсолютных путей при смене каталога.
+void text_helpers() {
+    using namespace settings_detail;
+    const auto list=comma_list(" a, \"b,c\", ");
+    require(list.size()==3 && list[0]=="a" && label(list[1],"test")=="b,c" && list[2].empty(),
+            "quoted comma and empty final item");
+    require(resolve("case/","grid.mesh")=="case/grid.mesh" &&
+            resolve("case","D:\\grid.mesh")=="D:\\grid.mesh" &&
+            resolve("case/","field",Separator::Included)=="case/field","relative and absolute paths");
+    auto axis=token_vector<Coordinate>("0 0 -2","test",": missing",": extra");
+    require(normalize_axis(axis) && axis[2]==-1.,"signed unit axis");
+    Coordinate zero{};
+    require(!normalize_axis(zero),"zero axis");
+    rejects([] {token_vector<Coordinate>("0 1","test",": missing",": extra");},"test: missing");
+    rejects([] {token_vector<Coordinate>("0 1 2 3","test",": missing",": extra");},"test: extra");
 }
 
 // Удерживает первый кадр в обработке. Проверяет, что занятая им квота защищена
@@ -89,7 +111,7 @@ struct CaseFiles {
     // Удаляет временные файлы и каталоги, созданные объектом.
     ~CaseFiles() {
         for (const char* name :
-             {"main.txt", "bc.txt", "inlet.dat", "init.txt", "cuda.txt", "gpu.txt", "gas.txt", "scheme.txt", "implicit.txt", "linear.txt", "turbulence.txt", "test.fields", "output.txt",
+             {"main.txt", "bc.txt", "inlet.dat", "init.txt", "cuda.txt", "gpu.txt", "gas.txt", "scheme.txt", "implicit.txt", "cfl.txt", "linear.txt", "rotation.txt", "turbulence.txt", "test.fields", "output.txt",
               "p_000001.plt", "p_000001.vtk", "latest.fields", "latest.plt", "latest.vtk", "p_000001.fields", "p_000002.fields", "p_000003.fields"})
             std::remove((dir + "/" + name).c_str());
 #ifdef _WIN32
@@ -150,8 +172,8 @@ void templates_case() {
     require(run.output_zones.size() == 2 && run.output_zones[0].every_steps == 100 &&
                 run.output_zones[1].every_time == 0.05 && run.output_zones[1].numbered(),
             "template output zones");
-    require(!run.use_cuda && run.devices.empty() && run.reconstruction == "ebr3" &&
-                run.euler_solver == "roe" && run.time_scheme == "ssprk3" && run.cfl == 0.5 &&
+    require(!run.use_cuda && run.devices.empty() && run.reconstruction.scheme == ReconstructionScheme::Ebr3 &&
+                run.riemann_solver == "roe" && run.time_scheme == "ssprk3" && run.cfl == 0.5 &&
                 run.final_time == 2 && run.omp_threads == 8 && run.report_every == 100,
             "template settings");
     const Mesh mesh = Mesh::read(run.mesh_path);
@@ -182,6 +204,89 @@ void templates_case() {
     require(grid.node_count < mesh.view().node_count && initial.size() == grid.node_count * 4 &&
                 initial[0] == 1 && std::abs(initial[1] - 0.3) < 1e-12,
             "template initial state");
+}
+
+// Проверяет независимые сроки сил в history и FW-H. Снимок Cp не требует трения,
+// а последний кадр FW-H может понадобиться между обычными сроками обеих зон.
+void wall_load_schedule() {
+    OutputZone history_zone;
+    history_zone.name="body";
+    history_zone.file="body.csv";
+    history_zone.variables={"Cx","Cy"};
+    history_zone.every_steps=2;
+    history_zone.monitor=std::make_shared<history::Settings>();
+    history_zone.monitor->walls={"wing"};
+    history_zone.monitor->area=1.;
+    OutputZone panels;
+    panels.name="sound";
+    panels.file="sound.fields";
+    panels.variables={"fwh_wall"};
+    panels.wall_label="wing";
+    panels.multi=OutputFileMode::Append;
+    panels.every_steps=3;
+    OutputZone cp;
+    cp.name="pressure";
+    cp.file="pressure.fields";
+    cp.variables={"Cp"};
+    cp.wall_label="wing";
+    cp.every_steps=1;
+    OutputSchedule schedule({history_zone,panels,cp},3);
+    require(!schedule.wall_load_due(1,1.),"Cp alone needs no wall force");
+    require(schedule.wall_load_due(2,2.),"history needs wall force");
+    require(schedule.wall_load_due(3,3.),"FW-H needs wall force without history");
+    require(schedule.wall_load_due(5,5.,true),"last FW-H frame needs wall force");
+    // Имитируем завершившуюся запись без файлов, чтобы проверить повторный опрос.
+    schedule.write_due(5,5.,[](const OutputZone&,const std::vector<unsigned>&,bool,bool){},true);
+    require(!schedule.wall_load_due(5,5.,true),"no duplicate final wall force");
+}
+
+// Проверяет индексацию интеграла Д2 при выборе площадок в обратном порядке.
+// Входной поток задаёт силу на газ, давление даёт отдельный вклад с площадью.
+void wall_load_components() {
+    const BoundaryConfig patches[]={BoundaryConfig{},BoundaryConfig::slip_wall()};
+    residual_detail::Surface faces[3]{};
+    faces[1].patch=1;
+    faces[1].area[1]=1.;
+    faces[2].area[0]=2.;
+    const MeshIndex selected[]={2,1};
+    const double state[]={1.,0.,0.,0.,6.}; // При gamma=1.5 давление равно трём.
+    EulerFluxResult wall[2]{};
+    wall[0].flux[1]=17.; // Стенка скольжения не должна читать этот поток.
+    wall[1].flux[1]=1.;
+    wall[1].flux[2]=-2.;
+    wall[1].flux[3]=3.;
+    history::Force force{};
+    force.grid.dim=3;
+    force.grid.edges=1;
+    force.grid.faces=3;
+    force.grid.surfaces=faces;
+    force.grid.patches.by_patch=patches;
+    force.grid.options.gamma=1.5;
+    force.law.inverse_reynolds=1.;
+    force.pressure=1.;
+    force.state=state;
+    force.faces=selected;
+    force.sipg_wall=wall;
+    Coordinate body{},gas[2]{};
+    history::WallPanels panels{force,gas};
+    for (MeshIndex i=0;i<2;++i) {
+        force(i,body);
+        panels(i);
+    }
+    require(body[0]==3. && body[1]==4. && body[2]==-3.,"pressure minus SIPG wall flux");
+    require(gas[1][0]==0. && gas[1][1]==-2. && gas[1][2]==0.,"slip wall pressure only");
+    for (unsigned a=0;a<3;++a)
+        require(gas[0][a]+gas[1][a]==-body[a],"opposite FW-H wall force");
+    // При отключении Д2 нулевой градиент газа в покое оставляет лишь давление.
+    const MeshIndex offsets[]={0,0};
+    const double volume=1.;
+    force.sipg_wall=nullptr;
+    force.grid.offsets=offsets;
+    force.volumes=&volume;
+    force.law.temperature_scale=1.;
+    Coordinate stationary{};
+    force(0,stationary);
+    require(stationary[0]==4. && stationary[1]==0. && stationary[2]==0.,"stationary AES wall");
 }
 
 // Проверяет настройки полей, имён и расписаний зон вывода.
@@ -382,11 +487,9 @@ void output_zones(const CaseFiles& files) {
 
 // Оба закона используют одни опорные величины. Для Сазерленда проверяем и
 // дополнительную константу, включая ноль — предел, совпадающий с законом normal.
-#ifdef AERO_HAS_VISCOSITY
-// Проверяет чтение и валидацию параметров вязкости.
 void viscosity_settings(const CaseFiles& files) {
     files.write("main.txt", "mesh=grid.mesh\nreconstruction=first_order\nreconstruction_variables=characteristic\n"
-                            "time_scheme=euler\ncfl=.5\neuler_solver=roe\nfinal_time=0\nbackend=cpu");
+                            "time_scheme=euler\ncfl=.5\nriemann_solver=roe\nfinal_time=0\nbackend=cpu");
     const std::string gas = "gamma=1.4\n";
     const std::string reference = gas + "mach=0.5\nreynolds=1e6\nprandtl=0.72\nt_amb=273.15\n";
     files.write("gas.txt", gas);
@@ -424,16 +527,18 @@ void viscosity_settings(const CaseFiles& files) {
     rejects([&] { read_run_settings(dirs); }, "viscosity");
 }
 
-#endif
-#ifdef AERO_HAS_TURBULENCE
 // Проверяет чтение и согласованность параметров турбулентности.
 void turbulence_settings(const CaseFiles& files) {
     files.write("main.txt","mesh=grid.mesh\nreconstruction=first_order\nreconstruction_variables=characteristic\n"
-                           "backend=cpu\ntime_scheme=euler\ncfl=.5\neuler_solver=lf\nfinal_time=0\nviscosity=normal");
+                           "backend=cpu\ntime_scheme=euler\ncfl=.5\nriemann_solver=lf\nfinal_time=0\nviscosity=normal");
     files.write("gas.txt","gamma=1.4\nmach=.5\nreynolds=1000\nprandtl=.72\nt_amb=300");
     require(!files.load().turbulence.enabled,"turbulence defaults to Off");
     RunDirectories dirs(files.dir, "./results");
     dirs.overrides["main"]["Turbulence"]="On";
+    // Модели всегда собраны, но для турбулентности в самой задаче нужен закон вязкости.
+    dirs.overrides["main"]["viscosity"]="off";
+    rejects([&]{read_run_settings(dirs);},"viscosity = normal or sutherland");
+    dirs.overrides["main"].erase("viscosity");
     rejects([&]{read_run_settings(dirs);},"turbulence.txt");
     files.write("turbulence.txt","model=RANS\nrans_eq=SA");
     rejects([&]{read_run_settings(dirs);},"nut_nu_amb");
@@ -465,13 +570,300 @@ void turbulence_settings(const CaseFiles& files) {
     dirs.overrides["main"]["Turbulence"]="Off";
     require(!read_run_settings(dirs).turbulence.enabled,"Off ignores turbulence.txt");
 }
+
+#ifdef AERO_HAS_PETROVGALERKIN
+// Проверяет выбор узлового и модального переноса SA на обеих степенях PG.
+// Берёт штатный шаблон implicit, а остальные файлы создаёт в отдельном
+// каталоге. Чтение настроек GPU не требует установленной видеокарты.
+void pg_sa_modes(const std::string& implicit) {
+    CaseFiles files;
+    files.write("main.txt","mesh=grid.mesh\nreconstruction=ebrpg3\nreconstruction_variables=characteristic\n"
+                           "riemann_solver=roe\nbackend=cpu\ntime_scheme=steady\ncfl=.5\nfinal_time=0\n"
+                           "viscosity=normal\nTurbulence=On\n");
+    files.write("gas.txt","gamma=1.4\nmach=.3\nreynolds=6000000\nprandtl=.72\nt_amb=300\n");
+    files.write("turbulence.txt","model=RANS\nrans_eq=SA\nnut_nu_amb=.21\n");
+    files.write("implicit.txt",implicit+"\npg_mode_preconditioner=lf_diagonal\n");
+    files.write("scheme.txt","pg_delta_mode=local\npg_viscosity=sipg\npg_sa=MoDaL\n");
+    files.write("cuda.txt","devices=0\n");
+    RunDirectories input(files.dir,"./results");
+    auto& main=input.overrides["main"];
+    auto& scheme=input.overrides["scheme"];
+    for (const char* degree:{"ebrpg3","ebrpg5"}) {
+        main["reconstruction"]=degree;
+        for (const char* backend:{"cpu","cuda"}) {
+            main["backend"]=backend;
+            const auto run=read_run_settings(input);
+            require(run.pg_sa_modal && run.pg_sipg_mode_block() && run.turbulence.uses_sa() &&
+                    run.use_cuda==(std::string(backend)=="cuda"),"PG modal SA backend");
+        }
+    }
+    main["backend"]="cpu";
+    scheme["pg_sa"]="nodal";
+    require(!read_run_settings(input).pg_sa_modal,"PG nodal SA override");
+    scheme["pg_sa"]="unknown";
+    rejects([&]{read_run_settings(input);},"pg_sa");
+    scheme.erase("pg_sa");
+    scheme["pg_delta_mode"]="global";
+    rejects([&]{read_run_settings(input);},"pg_delta_mode=local");
+    scheme.erase("pg_delta_mode");
+    scheme["pg_viscosity"]="aes";
+    rejects([&]{read_run_settings(input);},"pg_viscosity=sipg");
+    scheme.erase("pg_viscosity");
+    for (const char* mode:{"none","lf_lines","lf_coupled","roe_diagonal"}) {
+        input.overrides["implicit"]["pg_mode_preconditioner"]=mode;
+        rejects([&]{read_run_settings(input);},"pg_mode_preconditioner=lf_diagonal");
+    }
+    input.overrides.erase("implicit");
+    main["time_scheme"]="bdf1";
+    rejects([&]{read_run_settings(input);},"time_scheme=steady");
+    main.erase("time_scheme");
+    main["Turbulence"]="off";
+    rejects([&]{read_run_settings(input);},"Turbulence=On");
+    main.erase("Turbulence");
+    input.overrides["turbulence"]["sa_high_order"]="on";
+    rejects([&]{read_run_settings(input);},"sa_high_order=off");
+    input.overrides["turbulence"]={{"model","DDES"},{"subgridscale","vol"}};
+    rejects([&]{read_run_settings(input);},"model=RANS");
+    input.overrides.erase("turbulence");
+    main["reconstruction"]="ebr5";
+    rejects([&]{read_run_settings(input);},"ebrpg3 or ebrpg5");
+}
+
+// Проверяет предел отношения шагов и отдельную оценку для средних PG.
+// Меняет только переопределения локальной копии постановки input.
+void pg_wall_steps(RunDirectories input) {
+    auto& main=input.overrides["main"];
+    auto& scheme=input.overrides["scheme"];
+    auto& controls=input.overrides["implicit"];
+    const auto defaults=read_run_settings(input);
+    require(!defaults.pg_edge_time,"PG edge time disabled by default");
+    controls["pg_edge_time"]="on";
+    rejects([&]{read_run_settings(input);},"pg_edge_time");
+    controls["pg_edge_time"]="off";
+    require(defaults.pg_stiff_lts_ratio==0. && defaults.pg_wall_lts_ratio==0.,"PG wall LTS defaults");
+    // Указание выключенных параметров сохраняет допустимость старых файлов BDF.
+    controls["pg_stiff_lts_ratio"]="0";
+    controls["pg_wall_lts_ratio"]="0";
+    const auto disabled=read_run_settings(input);
+    require(disabled.pg_wall_lts_ratio==0.,"PG wall LTS disabled");
+    scheme["pg_delta_mode"]="local";
+    controls["pg_stiff_lts_ratio"]="1";
+    rejects([&]{read_run_settings(input);},"steady PG");
+    main["time_scheme"]="steady";
+    scheme["pg_delta_mode"]="global";
+    rejects([&]{read_run_settings(input);},"pg_delta_mode=local");
+    scheme["pg_delta_mode"]="local";
+    controls["local_time_step"]="off";
+    rejects([&]{read_run_settings(input);},"local_time_step=on or auto");
+    controls["local_time_step"]="on";
+    for (const char* bad:{"-1","0.5","nan","inf","on"}) {
+        controls["pg_stiff_lts_ratio"]=bad;
+        rejects([&]{read_run_settings(input);},"pg_stiff_lts_ratio");
+    }
+    controls["pg_stiff_lts_ratio"]="1.5";
+    require(read_run_settings(input).pg_stiff_lts_ratio==1.5,"PG stiff LTS without wall");
+    controls.erase("pg_stiff_lts_ratio");
+    controls["pg_edge_time"]="invalid";
+    rejects([&]{read_run_settings(input);},"pg_edge_time");
+    controls["pg_edge_time"]="ON";
+    for (const char* lts:{"off","on","auto"}) {
+        controls["local_time_step"]=lts;
+        require(read_run_settings(input).pg_edge_time,"PG edge time and LTS");
+    }
+    scheme["pg_delta_mode"]="global";
+    rejects([&]{read_run_settings(input);},"pg_delta_mode=local");
+    scheme["pg_delta_mode"]="local";
+    controls.erase("pg_edge_time");
+    {
+        const char* key="pg_wall_lts_ratio";
+        main["time_scheme"]="BDF1";
+        controls["local_time_step"]="off";
+        controls[key]="1";
+        rejects([&]{read_run_settings(input);},"time_scheme=steady");
+        main["time_scheme"]="steady";
+        scheme["pg_separate_wall_groups"]="off";
+        controls["local_time_step"]="on";
+        rejects([&]{read_run_settings(input);},"pg_separate_wall_groups=on");
+        scheme["pg_separate_wall_groups"]="on";
+        controls["local_time_step"]="off";
+        rejects([&]{read_run_settings(input);},"local_time_step=on or auto");
+        controls.erase(key);
+    }
+    for (const char* mode:{"on","auto"}) {
+        controls["local_time_step"]=mode;
+        controls["pg_wall_lts_ratio"]="1";
+        const auto equal=read_run_settings(input);
+        require(equal.pg_wall_lts_ratio==1.,"PG equal adjacent mode steps");
+        controls["pg_wall_lts_ratio"]="1.5";
+        require(read_run_settings(input).pg_wall_lts_ratio==1.5,"PG wall LTS ratio");
+    }
+    for (const char* bad:{"-1","0.99","nan","inf","off"}) {
+        controls["pg_wall_lts_ratio"]=bad;
+        rejects([&]{read_run_settings(input);},"pg_wall_lts_ratio");
+    }
+    controls["pg_wall_lts_ratio"]="1";
+    main["reconstruction"]="ebr3";
+    rejects([&]{read_run_settings(input);},"ebrpg3 or ebrpg5");
+}
+
+// Проверяет совместимость разделения групп и штатного ограничителя для схемы из input.
+// Создаёт в files настройки CFL и линейного фона. Переопределения
+// остаются в локальной копии постановки и не влияют на последующие тесты.
+void pg_groups_and_limiter(const CaseFiles& files, RunDirectories input) {
+    auto& main=input.overrides["main"];
+    auto& scheme=input.overrides["scheme"];
+    files.write("cfl.txt","cfl_num_steps=25\ncfl_coeff=1.5\ncfl_init=.5\ncfl_min=.001\ncfl_max=4\n");
+    // В BDF доступно разделение групп. Одного low для ограничения мод недостаточно.
+    main["stabilization"]="low";
+    scheme["pg_delta_mode"]="local";
+    scheme["pg_separate_wall_groups"]="ON";
+    const auto bdf=read_run_settings(input);
+    require(bdf.pg_separate_wall_groups && !bdf.pg_limiter_active(),
+            "PG wall groups without steady limiter");
+    main["time_scheme"]="steady";
+    files.write("linear.txt","rho0=1\np0=1\nux0=0\nuy0=0\n");
+    main["Equations"]="Linear";
+    rejects([&]{read_run_settings(input);},"stabilization requires Equations = Euler");
+    main["Equations"]="Euler";
+    scheme["pg_separate_wall_groups"]="wrong";
+    rejects([&]{read_run_settings(input);},"pg_separate_wall_groups");
+    scheme["pg_separate_wall_groups"]="on";
+    const auto both=read_run_settings(input);
+    require(both.pg_limiter_active() && both.pg_separate_wall_groups &&
+            both.stabilization.minimum==.001 && both.stabilization.maximum==4., "PG groups with low limiter");
+    input.recover=true;
+    scheme["pg_delta_mode"]="global";
+    rejects([&]{read_run_settings(input);},"pg_delta_mode=local");
+    scheme["pg_separate_wall_groups"]="off";
+    require(read_run_settings(input).pg_limiter_active(),"PG original limiter remains active");
+}
+
+// Проверяет сочетания диагонали мод, связи со средними, компенсации,
+// энергетического критерия и раздельных масштабов V-цикла на схеме из input.
+// Меняет только локальную копию переопределений. В каталоге files создаёт
+// корректные линейный фон и движение, чтобы проверить именно отказ режима PG.
+void pg_mode_preconditioners(const CaseFiles& files, RunDirectories input) {
+    auto& main=input.overrides["main"];
+    auto& mode=input.overrides["implicit"]["pg_mode_preconditioner"];
+    auto& delta=input.overrides["scheme"]["pg_delta_mode"];
+    // Сверяем флаги, имя для журнала и независимый выбор LF с CSGS для средних.
+    // Параметр key задаёт ввод, expected — каноническое имя, за ним идут признаки
+    // диагонали LF, блока Роу и передачи поправки средних в уравнения мод.
+    const auto check=[&](const char* key,const char* expected,bool lf,bool roe,bool coupled) {
+        mode=key;
+        const auto run=read_run_settings(input);
+        require(run.pg_lf_diagonal==lf && run.pg_mode_roe==roe && run.pg_mode_coupled==coupled &&
+                std::string(run.pg_mode_preconditioner_name())==expected && run.implicit_settings.csgs &&
+                !run.implicit_settings.roe,"PG mode preconditioner selection");
+    };
+    // В исходном BDF1 с глобальным сдвигом оба прежних варианта разрешены.
+    delta="global";
+    check("LF_DIAGONAL","lf_diagonal",true,false,false);
+    require(!read_run_settings(input).pg_sipg_jv_cutoff,"PG default full SIPG Jacobian");
+    auto& cutoff=input.overrides["implicit"]["pg_sipg_jv_cutoff"];
+    cutoff="0.01";
+    rejects([&]{read_run_settings(input);},"pg_sipg_jv_cutoff");
+    cutoff="-1";
+    rejects([&]{read_run_settings(input);},"pg_sipg_jv_cutoff");
+    input.overrides["implicit"].erase("pg_sipg_jv_cutoff");
+    check("none","none",false,false,false);
+    mode="csgs";
+    rejects([&]{read_run_settings(input);},"pg_mode_preconditioner");
+    main["time_scheme"]="steady";
+    main["reconstruction_variables"]="characteristic";
+    main["riemann_solver"]="roe";
+    delta="local";
+    check("LF_LINES","lf_lines",true,false,false);
+    check("LF_COUPLED","lf_coupled",true,false,true);
+    check("Roe_Diagonal","roe_diagonal",false,true,false);
+    check("roe_coupled","roe_coupled",false,true,true);
+    files.write("linear.txt","rho0=1\np0=1\nux0=0\nuy0=0\n");
+#ifdef AERO_HAS_ROTATION
+    files.write("rotation.txt","center=0 0 0\naxis=0 0 1\nomega=1\n");
 #endif
+    // Проверяет общие ограничения для выбранного способа работы с модами.
+    // После каждого отказа возвращает локальные настройки к допустимому варианту.
+    const auto check_restrictions=[&] {
+        delta="global";
+        rejects([&]{read_run_settings(input);},"pg_delta_mode=local");
+        delta="local";
+        main["time_scheme"]="bdf2";
+        rejects([&]{read_run_settings(input);},"time_scheme=steady");
+        main["time_scheme"]="steady";
+        main["Equations"]="Linear";
+        rejects([&]{read_run_settings(input);},"Equations=Euler");
+        main["Equations"]="Euler";
+        main["riemann_solver"]="lf";
+        rejects([&]{read_run_settings(input);},"riemann_solver=roe");
+        main["riemann_solver"]="roe";
+        main["reconstruction_variables"]="flux";
+        rejects([&]{read_run_settings(input);},"reconstruction_variables=characteristic");
+        main["reconstruction_variables"]="characteristic";
+#ifdef AERO_HAS_ROTATION
+        main["rotation"]="on";
+        rejects([&]{read_run_settings(input);},"rotation=off");
+        main["rotation"]="off";
+#endif
+    };
+    for (const char* key:{"lf_lines","lf_coupled","roe_diagonal","roe_coupled"}) {
+        mode=key;
+        check_restrictions();
+    }
+
+    auto& controls=input.overrides["implicit"];
+    mode="none";
+    auto& correction=controls["pg_multigrid_correction"];
+    for (const char* method:{"off","on"}) {
+        controls["steady_multigrid"]=method;
+        for (const char* value:{"means","common","split"}) {
+            correction=value;
+            rejects([&]{read_run_settings(input);},"steady_multigrid=v_cycle");
+        }
+    }
+    controls["steady_multigrid"]="v_cycle";
+    for (const char* invalid:{"off","on","modes","error","invalid"}) {
+        correction=invalid;
+        rejects([&]{read_run_settings(input);},"pg_multigrid_correction");
+    }
+    // Запрещены и старые ключи сами по себе, и смешивание их с новым.
+    correction="means";
+    for (const char* key:{"pg_multigrid_modes","pg_multigrid_energy","pg_multigrid_split"}) {
+        controls[key]="off";
+        rejects([&]{read_run_settings(input);},"pg_multigrid_correction=means|common|split");
+        controls.erase(key);
+    }
+    delta="global";
+    require(!read_run_settings(input).pg_compensates_modes(),"PG means without compensation");
+    delta="local";
+    for (const char* value:{"common","split"}) {
+        correction=value;
+        const auto run=read_run_settings(input);
+        require(run.pg_compensates_modes() && std::string(run.pg_multigrid_correction_name())==value,
+                "PG compensated V-cycle choice");
+        check_restrictions();
+    }
+    // Выбор предобусловливателей BiCGSTAB, шага и группировки остаётся за пользователем.
+    correction="SpLiT";
+    controls["local_time_step"]="auto";
+    input.overrides["scheme"]["pg_separate_wall_groups"]="on";
+    controls["preconditioner"]="BJ";
+    for (const char* key:{"lf_diagonal","lf_lines","lf_coupled","roe_diagonal","roe_coupled"}) {
+        mode=key;
+        const auto combined=read_run_settings(input);
+        require(combined.pg_multigrid_correction==PgMultigridCorrection::Split &&
+                combined.pg_separate_wall_groups && !combined.implicit_settings.csgs &&
+                combined.local_time_step==LocalStepMode::Auto && mode==combined.pg_mode_preconditioner_name(),
+                "PG V-cycle does not change preconditioners or LTS");
+    }
+}
+#endif
+
 // Проверяет общие настройки запуска и выбор CUDA-устройств.
 void main_and_cuda(const CaseFiles& files) {
     const std::string head = "\xef\xbb\xbf# test\r\nmesh = \"path #1/grid.mesh\" # relative\n";
     files.write("gas.txt", "gamma=1.67");
     const std::string common =
-        "time_scheme=euler\ncfl=2e-1\neuler_solver=lf\nfinal_time=0\nreconstruction_variables=flux\n";
+        "time_scheme=euler\ncfl=2e-1\nriemann_solver=lf\nfinal_time=0\nreconstruction_variables=flux\n";
     const std::string base = head + common + "reconstruction=weno5\n";
     auto rejected = base;
     rejected.replace(rejected.find("=flux"), 5, "=conservative");
@@ -482,6 +874,16 @@ void main_and_cuda(const CaseFiles& files) {
     auto override_dirs = parse_run_arguments(2, override_args);
     override_dirs.input = files.dir;
     rejects([&] { read_run_settings(override_dirs); }, "unknown value conservative");
+    // Поток на грани выбирается независимо от схемы шага по времени.
+    // Переопределение из командной строки действует только на этот запуск.
+    const char* flux_args[] = {"aero", "main:riemann_solver=roe"};
+    auto flux_dirs = parse_run_arguments(2, flux_args);
+    flux_dirs.input = files.dir;
+    const auto selected_flux = read_run_settings(flux_dirs);
+    require(selected_flux.riemann_solver == "roe" && selected_flux.time_scheme == "euler" &&
+            files.load().riemann_solver == "lf", "Riemann solver override");
+    flux_dirs.overrides["main"]["riemann_solver"] = "invalid";
+    rejects([&] { read_run_settings(flux_dirs); }, "unknown value invalid");
     require(!files.load().background.active(), "old cases default to Euler");
     files.write("main.txt", base + "backend=cpu\nEquations=Linear\n");
     rejects([&] { files.load(); }, "linear.txt");
@@ -507,6 +909,92 @@ void main_and_cuda(const CaseFiles& files) {
     auto directories = parse_run_arguments(3, args);
     directories.input = files.dir;
     const auto bdf = read_run_settings(directories);
+    // В настройках и шаблонах должен быть один коэффициент даже при переопределении CFL.
+    for (const std::string alias : {"MP5", "mpweno5"}) {
+        auto input = directories;
+        auto& keys = input.overrides["main"];
+        keys["reconstruction"] = alias;
+        keys["cfl"] = ".5";
+        const auto implicit = read_run_settings(input);
+        require(implicit.reconstruction.mp5_alpha == 4., "implicit MP alpha");
+        keys["time_scheme"] = "euler";
+        const auto explicit_run = read_run_settings(input);
+        require(explicit_run.reconstruction.mp5_alpha == 1. && explicit_run.needs_stencil(), "explicit MP alpha");
+        const std::string canonical = alias == "MP5" ? "mp5" : "MPWENO5";
+        require(explicit_run.reconstruction.name() == canonical,
+                "canonical MP scheme name");
+    }
+#ifdef AERO_HAS_PETROVGALERKIN
+    pg_sa_modes(content.str());
+    // Проверяем независимость предобусловливателей мод и средних на обеих степенях.
+    for (const char* name:{"ebrpg3","ebrpg5"}) {
+        auto input=directories;
+        input.overrides["main"]["reconstruction"]=name;
+        pg_wall_steps(input);
+        auto& keys=input.overrides["implicit"];
+        const auto defaults=read_run_settings(input);
+        require(!defaults.pg_lf_diagonal && !defaults.pg_mode_roe && !defaults.pg_mode_coupled &&
+                std::string(defaults.pg_mode_preconditioner_name())=="none","PG default mode preconditioner");
+        require(read_run_settings(input).pg_jv==PgJv::Central,"PG central Jv default");
+        for (auto method:{PgJv::Central,PgJv::Yildirim,PgJv::AdaptiveCentral,PgJv::AdaptiveForward}) {
+            keys["pg_jv"]=pg_jv_name(method);
+            require(read_run_settings(input).pg_jv==method,"PG Jv selection");
+        }
+        keys["pg_jv"]="AdApTiVe_FoRwArD";
+        require(read_run_settings(input).pg_jv==PgJv::AdaptiveForward,"PG Jv case");
+        keys["pg_jv"]="invalid";
+        rejects([&]{read_run_settings(input);},"pg_jv");
+        keys["pg_jv"]="central";
+        require(read_run_settings(input).pg_jv==PgJv::Central,"PG central Jv");
+        keys["jacobian_flux"]="LF";
+        keys["preconditioner"]="CSGS";
+        pg_mode_preconditioners(files,input);
+        pg_groups_and_limiter(files,input);
+    }
+#endif
+    // Старые постановки без ключа sponge не требуют файла слоя. Включение
+    // через командную строку должно приводить к чтению этого файла.
+    require(bdf.sponge.profiles.empty(), "sponge defaults to off");
+    directories.overrides["main"]["sponge"] = "on";
+    rejects([&] { read_run_settings(directories); }, "sponge.txt");
+    directories.overrides["main"].erase("sponge");
+    // Проверяем команды переопределения на старой постановке без ключа turkel.
+    // Отдельная копия не меняет параметры остальных проверок BDF.
+    {
+        auto input=directories;
+        auto& keys=input.overrides["main"];
+        keys["turkel"]="off";
+        read_run_settings(input);
+        keys["turkel"]="unknown";
+        rejects([&] { read_run_settings(input); },"turkel");
+        keys["turkel"]="on";
+        require(!bdf.turkel,"Turkel is opt-in");
+        rejects([&] { read_run_settings(input); },"steady");
+        keys["time_scheme"]="steady";
+        keys["reconstruction_variables"]="characteristic";
+        input.overrides["gas"]["mach_inf"]="0";
+        require(read_run_settings(input).turkel_min_mach==.01,"Turkel at rest");
+        input.overrides["gas"]["mach_inf"]=".003";
+        require(read_run_settings(input).turkel_min_mach==.003,"Turkel freestream Mach");
+        keys["turkel_min_mach"]=".025";
+        require(read_run_settings(input).turkel_min_mach==.025,"explicit Turkel floor");
+        input.overrides["implicit"]["jacobian_update_every"]="2";
+        rejects([&] { read_run_settings(input); },"jacobian_update_every");
+        input.overrides["implicit"]["jacobian_update_every"]="1";
+        require(read_run_settings(input).turkel,"Turkel with a new matrix every step");
+        keys["reconstruction_variables"]="characteristic_flux";
+        for (const char* scheme : {"ebr5","weno3","weno5","mp5","MPWENO5"}) {
+            keys["reconstruction"]=scheme;
+            require(read_run_settings(input).turkel,"Turkel with split reconstruction");
+        }
+        keys["reconstruction"]="ebr3";
+        rejects([&] { read_run_settings(input); },"characteristic_flux requires");
+        keys["reconstruction_variables"]="characteristic";
+        for (const char* bad : {"0","-1","1.1","1e-180","nan"}) {
+            keys["turkel_min_mach"]=bad;
+            rejects([&] { read_run_settings(input); },"turkel_min_mach");
+        }
+    }
     require(bdf.implicit_settings.linear_max_iterations == 200, "default BiCGSTAB limit");
     require(bdf.implicit_settings.sa_max_corrections == 1, "SA correction limit in the template");
     files.write("implicit.txt", content.str() + "\nsolver_max_iter=17\n");
@@ -612,12 +1100,28 @@ void main_and_cuda(const CaseFiles& files) {
             steady.implicit_settings.jacobian_update_every == 3, "steady default controls");
     directories.overrides["implicit"]["steady_criterion"] = "absolute";
     require(!steady.implicit_settings.steady_multigrid,"steady multigrid defaults to off");
-    directories.overrides["implicit"]["steady_multigrid"] = "on";
-#ifdef AERO_HAS_MULTIGRID
-    require(read_run_settings(directories).implicit_settings.steady_multigrid,"enable steady multigrid");
-#else
-    rejects([&]{read_run_settings(directories);},"no source/multigrid");
+#ifdef AERO_HAS_PETROVGALERKIN
+    {
+        auto input=directories;
+        input.overrides["implicit"]["steady_multigrid"]="v_cycle";
+        rejects([&]{read_run_settings(input);},"steady_multigrid");
+        input.overrides["main"]["reconstruction"]="ebrpg3";
+        const auto cycle=read_run_settings(input);
+        require(cycle.implicit_settings.steady_multigrid && cycle.pg_v_cycle &&
+                cycle.pg_multigrid_correction==PgMultigridCorrection::Means && !cycle.pg_compensates_modes(),
+                "PG V-cycle without mode correction or energy check by default");
+        require(!cycle.gpu_workspace_settings().steady_multigrid && std::string(cycle.steady_multigrid_name())=="v_cycle",
+                "PG V-cycle must not reserve GPU aggregates");
+        input.overrides["implicit"]["steady_multigrid"]="on";
+        const auto aggregates=read_run_settings(input);
+        require(!aggregates.pg_v_cycle && aggregates.gpu_workspace_settings().steady_multigrid,"PG aggregates");
+    }
 #endif
+    directories.overrides["implicit"]["steady_multigrid"] = "on";
+    // Грубая коррекция доступна и для невязкого расчёта без модели турбулентности.
+    const auto multilevel = read_run_settings(directories);
+    require(multilevel.implicit_settings.steady_multigrid && multilevel.viscosity.law == "off" &&
+            !multilevel.turbulence.enabled, "steady multigrid for inviscid flow");
     directories.overrides["implicit"].erase("steady_multigrid");
     directories.overrides["implicit"]["steady_multigrid"] = "sometimes";
     rejects([&]{read_run_settings(directories);},"steady_multigrid");
@@ -640,18 +1144,76 @@ void main_and_cuda(const CaseFiles& files) {
         directories.overrides["implicit"].erase(bad.first);
     }
     files.write("implicit.txt", "invalid file ignored for explicit schemes");
+    // Проверяем выбор обеих схем в main.txt и запрет их подмены обычной EBR
+    // при сборке без модуля. Все параметры PG в scheme.txt необязательны.
+    for (const char* scheme : {"ebrpg3", "ebrpg5"}) {
+        files.write("main.txt", head + "time_scheme=dopri5\ncfl=.2\nriemann_solver=roe\nfinal_time=0\n"
+                    "reconstruction_variables=characteristic\nbackend=cpu\nreconstruction=" + scheme);
+#ifdef AERO_HAS_PETROVGALERKIN
+        const auto run = files.load();
+        require(run.reconstruction.name() == std::string(scheme) && !run.pg_delta && run.time_scheme=="dopri5" && !run.needs_stencil()
+                && !run.pg_max_addresses && !run.pg_local_delta && !run.pg_delta_directional &&
+                !run.pg_separate_wall_groups && !run.pg_sipg && !run.pg_sa_modal,"PG defaults");
+        files.write("scheme.txt","pg_viscosity=aes\n");
+        require(!files.load().pg_sipg,"PG AES explicit selection");
+        files.write("scheme.txt","pg_viscosity=sipg\n");
+        rejects([&]{files.load();},"pg_viscosity=sipg");
+        files.write("scheme.txt","pg_viscosity=invalid\n");
+        rejects([&]{files.load();},"pg_viscosity");
+        files.write("scheme.txt","pg_delta_mode=local\npg_separate_wall_groups=on\n");
+        const auto wall=files.load();
+        require(wall.pg_separate_wall_groups && wall.input_warnings.empty(),
+                "PG separate wall groups in explicit time scheme");
+        files.write("scheme.txt","pg_delta_mode=local\npg_delta_directional=on\n");
+        require(files.load().pg_delta_directional,"PG projected lengths");
+        files.write("scheme.txt","pg_delta_mode=global\npg_delta_directional=on\n");
+        rejects([&]{files.load();},"pg_delta_directional");
+        files.write("scheme.txt","pg_delta_mode=local\npg_delta_directional=wrong\n");
+        rejects([&]{files.load();},"pg_delta_directional");
+        files.write("scheme.txt","pg_delta_mode=local\npg_delta=.025\npg_max_addresses=12\nstencil_max_angle=35\n");
+        const auto configured = files.load();
+        require(configured.pg_local_delta && configured.pg_delta==.025 && configured.pg_max_addresses==12 &&
+                configured.reconstruction.max_turn_degrees==35 && configured.input_warnings.empty(),"PG in scheme.txt");
+        const char* pg_args[]={"aero","scheme:pg_max_addresses=0","scheme:pg_delta=.05","scheme:pg_delta_mode=global"};
+        auto pg_dirs=parse_run_arguments(4,pg_args);
+        pg_dirs.input=files.dir;
+        const auto overridden = read_run_settings(pg_dirs);
+        require(!overridden.pg_local_delta && !overridden.pg_max_addresses && overridden.pg_delta==.05,"PG command line overrides");
+        files.write("scheme.txt","pg_delta_mode=node\n");
+        rejects([&]{files.load();},"pg_delta_mode");
+        for (const char* value:{"0","-1","nan","invalid"}) {
+            files.write("scheme.txt",std::string("pg_delta=")+value);
+            rejects([&]{files.load();},"pg_delta");
+        }
+        for (const char* value:{"-1","1.5","1234567890123456789012345"}) {
+            files.write("scheme.txt",std::string("pg_max_addresses=")+value);
+            rejects([&]{files.load();},"pg_max_addresses");
+        }
+        files.write("scheme.txt","");
+        require(read_run_settings(pg_dirs).pg_delta==.05,"PG command line without file entries");
+#else
+        rejects([&] { files.load(); }, std::string("unknown value ") + scheme);
+#endif
+    }
     for (const char* scheme : {"first_order", "ebr3", "ebr5", "weno3", "weno5", "mp5", "MPWENO5"}) {
         files.write("main.txt", head + common + "backend=cpu\nreconstruction=" + scheme);
         const auto run = files.load();
-        require(run.reconstruction == scheme && run.euler_solver == "lf" && run.time_scheme == "euler" &&
+        require(run.reconstruction.name() == std::string(scheme) && run.riemann_solver == "lf" && run.time_scheme == "euler" &&
                     run.cfl == 0.2 && run.final_time == 0 && run.devices.empty() &&
                     run.mesh_path == files.dir + "/path #1/grid.mesh",
                 "CPU main.txt");
     }
-    require(files.load().mpweno_ad_corr && files.load().mp6_hybrid == 0, "optional scheme defaults");
+    const auto mp = files.load();
+    require(mp.reconstruction.mpweno_ad_corr && mp.mp6_hybrid == 0 &&
+            mp.reconstruction.geometry == StencilGeometry::Straight &&
+            mp.reconstruction.max_turn_degrees == 36., "optional scheme defaults");
+    for (auto geometry : {StencilGeometry::Straight, StencilGeometry::Ijk, StencilGeometry::Pl, StencilGeometry::Auto}) {
+        files.write("scheme.txt", std::string("stencil_geometry=") + stencil_geometry_name(geometry));
+        require(files.load().reconstruction.geometry == geometry, "stencil geometry");
+    }
     files.write("scheme.txt", "mpweno_ad_corr=off\nmp6_hybrid=0.4");
-    require(!files.load().mpweno_ad_corr && files.load().mp6_hybrid == .4, "MP options");
-    for (const char* bad : {"mpweno_ad_corr=2", "mp6_hybrid=-0.1", "mp6_hybrid=1.1"}) {
+    require(!files.load().reconstruction.mpweno_ad_corr && files.load().mp6_hybrid == .4, "MP options");
+    for (const char* bad : {"stencil_geometry=bad", "stencil_max_angle=90", "mpweno_ad_corr=2", "mp6_hybrid=-0.1", "mp6_hybrid=1.1"}) {
         files.write("scheme.txt",bad);
         rejects([&] { files.load(); }, "scheme.txt");
     }
@@ -746,6 +1308,37 @@ void boundaries(const CaseFiles& files) {
                 bc.periodic_pairs[0].patch == "bottom #1" && bc.periodic_pairs[0].pair == "top #2" &&
                 bc.periodic_pairs[0].translation[1] == 1,
             "patch order and labels");
+    // До загрузки сеток известна только размерность. Полные имена и индексы
+    // общей таблицы free сохраняются даже у групп из разных блоков.
+    MeshData pending_mesh;
+    pending_mesh.dimension=data.dimension;
+    RunSettings run;
+    run.boundary_path=path;
+    NamedBoundaryConfigs named;
+    files.write("bc.txt","[rotor:blade, stator:body]\nbc_type novisc_wall\n"+physical);
+    const auto pending=read_case_boundaries(run,pending_mesh,nullptr,&named);
+    const auto* free_rule=named.at("left").rules(pending.patches.free_rules.data());
+    require(pending.patches.by_patch.empty() && named.size()==4 &&
+            named.at("rotor:blade").type()==BoundaryType::SlipWall &&
+            named.at("stator:body").type()==BoundaryType::SlipWall &&
+            free_rule && free_rule->superin.primitive[1]==2,"named boundaries before block load");
+    named.clear();
+    // Разбор с предупреждениями не должен отбрасывать строку T как неизвестную.
+    // Сначала проверяем запрет на невязкую постановку для обоих способов привязки.
+    files.write("bc.txt","[ROTOR]\nbc_type isothermal_wall\nT 1\n");
+    MeshData blade;
+    blade.dimension=3;
+    blade.patch_names={"ROTOR"};
+    rejects([&] {read_case_boundaries(run,blade);},"requires viscosity");
+    rejects([&] {read_case_boundaries(run,pending_mesh,nullptr,&named);},"requires viscosity");
+    named.clear();
+    run.viscosity.law="sutherland";
+    std::vector<std::string> warnings;
+    const auto thermal=read_case_boundaries(run,blade,&warnings);
+    require(warnings.empty() && thermal.patches.by_patch.front().wall_temperature()==1.,"ROTOR wall temperature");
+    run.viscosity.law="off";
+    files.write("bc.txt",physical+physical);
+    rejects([&] {read_case_boundaries(run,pending_mesh,nullptr,&named);},"already assigned");
     for (const std::string& invalid :
          std::vector<std::string>{physical, physical + seam + "[\"top #2\"]\nbc_type wall",
                                   physical + seam + "[wing]\nbc_type wall", physical + physical,
@@ -800,7 +1393,7 @@ void synthetic_boundaries(const CaseFiles& files) {
 void ambient_boundaries() {
     CaseFiles files;
     files.write("main.txt","mesh=grid.mesh\nreconstruction=first_order\nreconstruction_variables=characteristic\n"
-                           "time_scheme=euler\neuler_solver=lf\ncfl=1\nbackend=cpu\nfinal_time=1\n");
+                           "time_scheme=euler\nriemann_solver=lf\ncfl=1\nbackend=cpu\nfinal_time=1\n");
     MeshData mesh;
     mesh.dimension=2;
     mesh.patch_names={"outer"};
@@ -840,7 +1433,7 @@ void ambient_boundaries() {
 // Проверяем начальные поля из снимка вместе с привязкой к сетке.
 void initial_snapshot(const CaseFiles& files) {
     files.write("main.txt", "mesh=../../qa/cases/pulse_1d/grid.mesh\nreconstruction=first_order\n"
-                            "time_scheme=euler\ncfl=1\nbackend=cpu\neuler_solver=lf\nfinal_time="
+                            "time_scheme=euler\ncfl=1\nbackend=cpu\nriemann_solver=lf\nfinal_time="
                             "1\nreconstruction_variables=characteristic");
     files.write("init.txt", "initial_type file\npath test.fields\nfield U");
     const auto run = files.load();
@@ -868,17 +1461,14 @@ int main() {
 #ifdef _OPENMP
         const int original_threads = omp_get_max_threads();
 #endif
+        text_helpers();
         arguments();
         bounded_output(1, 128);
         bounded_output(8, 24);
         templates_case();
         CaseFiles files;
-#ifdef AERO_HAS_VISCOSITY
         viscosity_settings(files);
-#endif
-#ifdef AERO_HAS_TURBULENCE
         turbulence_settings(files);
-#endif
         main_and_cuda(files);
 #ifdef _OPENMP
         require(omp_get_max_threads() == original_threads, "restore OpenMP runtime default");
@@ -887,6 +1477,8 @@ int main() {
         synthetic_boundaries(files);
         ambient_boundaries();
         initial_snapshot(files);
+        wall_load_schedule();
+        wall_load_components();
         output_zones(files);
         std::cout
             << "Settings tests passed (CLI, templates, boundaries, initial snapshot and scheduled output).\n";

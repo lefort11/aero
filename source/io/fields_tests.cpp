@@ -1,6 +1,8 @@
 #include "../../tests/mesh_fixture.h"
 #include "../../tests/test_files.h"
 #include "fields.h"
+#include "field_history.h"
+#include "../../utils/fwh/kernel.h"
 #include "../../tests/test_suite.h"
 #include "sha256.h"
 #include "../mesh/mesh.h"
@@ -560,6 +562,58 @@ void register_binary_layout() {
 
 // Формирует набор проверок модуля и выполняемых тестовых сценариев.
 void register_tests() {
+    // Проверяем чтение прежнего давления и векторной силы без повторного
+    // умножения на площадь для неподвижной и вращающейся стенок.
+    add("FW-H wall series",[] {
+        using namespace fwh;
+        for (auto kind:{HistoryKind::Wall,HistoryKind::WallForce}) {
+            for (auto format:{FieldFormat::Binary,FieldFormat::Lzma,FieldFormat::Zstd}) {
+                TempFile file;
+                HistoryReference ref(1.,1.);
+                ref.kind=kind;
+                if (format!=FieldFormat::Binary) {
+                    ref.motion.axis[2]=1.;
+                    ref.motion.omega=-.4;
+                }
+                FieldSnapshot s(mesh(2),7,.03);
+                const size_t count=kind==HistoryKind::Wall?1:3;
+                require(wall_history(kind) && source_columns(kind)==count,"wall layout");
+                for (size_t j=0;j<count;++j) {
+                    Field f;
+                    f.name=source_name(kind,j);
+                    f.components={"value"};
+                    f.location=FieldLocation::Node;
+                    f.values.assign(s.entity_count(f.location),double(j)-.25);
+                    s.fields.push_back(f);
+                }
+                FieldHistoryWriter().append(file.path,s,ref,nullptr,format);
+                FieldHistoryReader reader(file.path);
+                require(reader.reference().kind==kind && reader.reference().motion==ref.motion,"wall mode");
+                require(reader.frames()==1 && !reader.incomplete_tail() && same(s,reader.read(0)),"wall frame");
+            }
+        }
+        HistoryReference invalid(1.,1.,true);
+        invalid.kind=HistoryKind::WallForce;
+        rejects([&]{invalid.validate();});
+    });
+    // Один и тот же полином на неравномерных временах должен точно воспроизводить
+    // как значение ближнего члена, так и производную потенциала по времени приёма.
+    add("FW-H cubic arrival",[] {
+        // Возвращает контрольные значения потенциала и остатка при времени приёма t.
+        const auto sample_at=[](double t) -> fwh::Sample { return {t,t*t*t-2.*t,t*t+1.}; };
+        const auto w=fwh::spacing(-.2,.1,.4,.9);
+        for (double t:{-.2,.05,.22,.4,.85,.9}) {
+            const double p=fwh::Cursor<true>::cubic(sample_at(-.2),sample_at(.1),sample_at(.4),sample_at(.9),w,t);
+            require(std::abs(p-(4.*t*t-1.))<1.e-13,"cubic value and derivative");
+        }
+    });
+    // На однородном фоне проницаемая панель произвольного направления не излучает.
+    add("FW-H moving uniform gas",[] {
+        const Coordinate a={{1.,-2.,.4}},v={{.42,.3,-.17}},wind={{.2,.5,-.4}};
+        const auto flux=fwh::moving_flux(1.3,wind,1.,a,dot3(v,a),1.);
+        const auto src=fwh::moving_sources(flux,a,v,wind,1.3);
+        require(std::abs(src.q)+coordinate_length(src.b)<1.e-14,"relative wind and swept area");
+    });
     register_mesh_identity();
     register_formats();
     register_validation();

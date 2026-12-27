@@ -6,11 +6,39 @@
 #include "../io/diagnostic_fields.h"
 #include "diffusion_geometry.h"
 #include "face_geometry.h"
+#include "../bc/sector_image.h"
+#include "../mesh/turn.h"
+#ifdef AERO_HAS_ROTATION
+#include "../rotation/sa_contact.h"
+#endif
 
 namespace aero {
 namespace turbulence {
+// Определяет рабочую вязкость на входящей физической полуграни для узловой
+// и модальной SA. При отсутствии profile записывает в inlet внешнее значение
+// ambient. Для начального поля отрицательный inverse_distance отмечает стенку.
+// Возвращает false при продолжении изнутри. Тогда разность и её производная
+// равны нулю, поэтому в перенос и его диагональ не входит даже расход.
+AERO_HOST_DEVICE inline bool inlet_value(const ProfileState* profile,double ambient,
+                                          double inverse_distance,double& inlet) {
+    inlet=ambient;
+    if (!profile || !profile->present()) return true;
+    if (!profile->columns || (profile->columns & NuTilde)) inlet=profile->nutilde;
+    else if (profile->fallback==ProfileFallback::Interior) return false;
+    else if (profile->fallback==ProfileFallback::Initial && inverse_distance<0.) inlet=0.;
+    return true;
+}
+
 // Все индексы и указатели относятся к одной подобласти и одному исполнителю.
 struct Transport {
+    const SectorNode* seam=nullptr; // Только узлы, принадлежащие текущему рангу.
+    double* moments=nullptr; // Две интегральные суммы, градиент SA и тензор скорости по узлам среза.
+    MeshIndex seam_count=0; // Число локальных узлов среза.
+    unsigned copies=0; // Порядок циклической группы для осевых узлов.
+    rotation::Turn rotation{}; // Переход от первого среза ко второму в базисе скорости.
+#ifdef AERO_HAS_ROTATION
+    rotation::SaFaces sliding{}; // Расходы газа и данные стыков только для многоблочной задачи.
+#endif
     bool collect_cfl=true; // Внутренней явной стадии нужен только остаток при известном dt.
     bool tiled_diffusion=false; // Явная стадия уже собрала диффузию в rate и diagonal на плитках AES.
     const double* node_frequency=nullptr; // Частота из узлового фильтра текущей явной стадии DDES.
@@ -43,7 +71,12 @@ struct Transport {
     AERO_HOST_DEVICE MeshIndex node(MeshIndex k) const { return owned ? owned[k] : k; }
     // В уравнении переноса разность с соседним значением нужна только при втекании.
     AERO_HOST_DEVICE double incoming_speed(residual_detail::OrientedFace side, double inverse_density) const {
-        const double inward = -side.outward_flux(flux[side.face()].flux[0]) * inverse_density;
+        const double mass =
+#ifdef AERO_HAS_ROTATION
+            sliding.mass ? sliding.mass[side.face()] :
+#endif
+            flux[side.face()].flux[0];
+        const double inward = -side.outward_flux(mass) * inverse_density;
         return inward > 0. ? inward : 0.;
     }
     // На CPU одна разность nu_tilde и один коэффициент обслуживают обе вершины
@@ -171,10 +204,63 @@ struct Transport {
             add_diffusion(term,sa.diffusion.element_mean[e],collect_cfl,rate,diagonal);
         }
     }
+    // Суммирует ориентированные интегралы для рабочего скаляра и тензора скорости.
+    // На оси усредняем циклическую группу. Для двух секторов в поперечной
+    // плоскости сохраняется весь блок тензора, включая его анизотропную часть.
+    AERO_HOST_DEVICE void sector_gradients(MeshIndex slot,double* dw,VelocityGradient& du) const {
+        const auto row=seam[slot];
+        const unsigned n=row.step()?2:copies;
+        for (unsigned k=0;k<n;++k) {
+            const auto* src=moments+SectorNode::moments(dim)*(k?row.mate:slot)+2;
+            auto turn=rotation;
+            if (!k) {turn.sine=0.;turn.cosine=1.;}
+            else if (row.step()) turn.sine*=-row.step();
+            else {
+                const double angle=::atan2(rotation.sine,rotation.cosine)*k;
+                turn.sine=::sin(angle);
+                turn.cosine=::cos(angle);
+            }
+            double vector[3]{},tensor[3][3]{};
+            for (unsigned a=0;a<dim;++a) {
+                vector[a]=src[a];
+                for (unsigned b=0;b<dim;++b) tensor[a][b]=src[dim+a*dim+b];
+                turn.apply(dim,tensor[a]);
+            }
+            turn.apply(dim,vector);
+            const double scale=row.step()?1.:1./copies;
+            for (unsigned a=0;a<dim;++a) {
+                dw[a]+=scale*vector[a];
+                double column[3]{};
+                for (unsigned b=0;b<dim;++b) column[b]=tensor[b][a];
+                turn.apply(dim,column);
+                for (unsigned b=0;b<dim;++b) du(b,a)+=scale*column[b];
+            }
+        }
+    }
+
+    // Завершает строку шва после обмена интегралами. У источника одна
+    // физическая частота и один объём на обе записи пары.
+    AERO_HOST_DEVICE void finish_sector(MeshIndex slot,bool frozen,bool save) const {
+        const auto row=seam[slot];
+        const auto i=row.node;
+        if (sa.zero_working_viscosity(i)) return;
+        const auto stride=SectorNode::moments(dim);
+        const auto* own=moments+slot*stride;
+        const auto* mate=moments+row.mate*stride;
+        double dw[3]{};
+        VelocityGradient du{};
+        sector_gradients(slot,dw,du);
+        const double inv=reciprocal(volume[i]);
+        const double frequency=frozen?sa.frequency[i]:production_frequency(dim,du,inv);
+        if (!frozen && save) sa.frequency[i]=frequency;
+        finish_transport(i,own[0]+(row.step()?mate[0]:0.),own[1]+(row.step()?mate[1]:0.),dw,frequency,inv,
+                         !frozen && !save);
+    }
     // Схема первого порядка по потоку массы сохраняет постоянное nu_tilde и при
     // переменной плотности. На втекании используем набегающий поток, на вытекании — значение узла.
     template <bool reuse_gas, bool host, bool axial,bool shared=false,bool from_node_filter=false,
               bool staged=false>
+    // Записывает коэффициенты строки k для переноса рабочей переменной модели SA.
     AERO_HOST_DEVICE void assemble_sa_row(MeshIndex k, bool save_rotation) const {
         const auto i = node(k);
         // Первый обход на новом газе собирает длину DDES в том же узле, где
@@ -185,8 +271,9 @@ struct Transport {
             return;
         }
         const auto &gas = gas_nodes[i];
-        const double w = sa.w[i], nu = sa.nodal_material[i].nu;
+        const double w = sa.w[i];
         double advection = 0., diffusion = 0., diagonal = 0., dw[3]{};
+        double* partial=nullptr;
         VelocityGradient velocity_gradient{};
         const double inverse_density = reciprocal(gas.density);
         const auto faces = shared ? gas_faces.row(i) : sa.face_rows[i];
@@ -198,22 +285,36 @@ struct Transport {
             const FaceTerm* face=&general;
             const residual_detail::OrientedFace orientation{axial ? compact.side_axis/4 : face->encoded};
             const bool edge = orientation.face() < edges;
+            // Запись газовой невязки на шве не является потоком через вход.
+            if (!edge && moments) {
+                const auto s=gas_faces.faces[orientation.face()];
+                if (s.sector) {
+                    if (s.sector<=2) partial=moments+s.end*SectorNode::moments(dim);
+                    continue;
+                }
+            }
             const auto j = axial ? compact.neighbour : face->neighbour;
             // В серии скалярных итераций поток газа на ребре один и тот же.
             const double incoming = reuse_gas && sa.incoming ? sa.incoming[pos] : incoming_speed(orientation, inverse_density);
             if (!reuse_gas && save_rotation && sa.incoming)
                 sa.incoming[pos] = incoming;
             double jump = 0.;
+#ifdef AERO_HAS_ROTATION
+            if (sliding.auxiliary(orientation.face(),j)) continue;
+            const auto* contact=sliding.at(orientation.face(),edges);
+            if (contact) {
+                jump=contact->working-w;
+                const double coefficient=contact->conductance(gas.density,w);
+                diffusion+=coefficient*jump;
+                if (collect_cfl) diagonal+=coefficient*inverse_density;
+            } else
+#endif
             if (edge) jump = sa.w[j] - w;
             else if (incoming > 0.) {
                 const auto index = orientation.face()-edges;
-                double inlet = sa.ambient;
-                if (profiles && profiles[index].present()) {
-                    const auto& sample = profiles[index];
-                    if (!sample.columns || (sample.columns & NuTilde)) inlet = sample.nutilde;
-                    else if (sample.fallback == ProfileFallback::Interior) continue; // inlet=w: и разность, и её производная равны нулю.
-                    else if (sample.fallback == ProfileFallback::Initial && sa.inverse_distance[i] < 0.) inlet = 0.;
-                }
+                double inlet;
+                if (!inlet_value(profiles ? profiles+index : nullptr,sa.ambient,sa.inverse_distance[i],inlet))
+                    continue;
                 jump = inlet-w;
             }
             advection += incoming * jump;
@@ -229,57 +330,82 @@ struct Transport {
                     diagonal += outward / w;
             }
             double jump_u[3]{};
-            if (!reuse_gas && !from_node_filter && edge)
-                for (unsigned n=0;n<dim;++n) jump_u[n]=gas_nodes[j].velocity[n]-gas.velocity[n];
+            if (!reuse_gas && (!from_node_filter || moments) && edge)
+                for (unsigned n=0;n<dim;++n) {
+                    const double adjacent=
+#ifdef AERO_HAS_ROTATION
+                        contact ? contact->velocity[n] :
+#endif
+                        gas_nodes[j].velocity[n];
+                    jump_u[n]=adjacent-gas.velocity[n];
+                }
             // На осевой площадке ненулевая только одна колонка градиента.
             // Индексы трёх мест постоянны. Активный диапазон задаёт геометрия грани.
             for (unsigned m=0;m<3;++m) {
                 if (axial ? m != compact.side_axis%4 : m >= dim) continue;
                 const double area=axial ? compact.area : face->area[m];
                 dw[m]+=area*jump;
-                if (!reuse_gas && !from_node_filter && edge)
+                if (!reuse_gas && (!from_node_filter || moments) && edge)
                     for (unsigned n=0;n<dim;++n) velocity_gradient(n,m)+=area*jump_u[n];
             }
         }
         const double inv_volume = reciprocal(volume[i]);
-        double grad2 = 0.;
-        for (unsigned m=0;m<3;++m) if (m<dim) {
-            const double derivative = dw[m] * inv_volume;
-            grad2 += derivative * derivative;
-        }
         // Динамический коэффициент находится под дивергенцией (А.3).
         // На плотность узла делятся только диффузионная строка и её оценка CFL.
         double diffusion_diagonal=0.;
         // В явном DDES при наличии плиток сначала читаем промежуточную
         // сумму. Ниже эта же строка получит полную невязку и оценку шага.
         if (staged) {
-            diffusion=sa.rate[i];
+            // На плитках собрана объёмная часть, потоки через стыки уже в diffusion.
+            diffusion+=sa.rate[i];
             diffusion_diagonal=sa.diagonal[i];
         } else add_volume_diffusion<host>(i,w,diffusion,diffusion_diagonal);
         diffusion*=inverse_density;
         diagonal+=diffusion_diagonal*inverse_density;
+        if (partial) {
+            partial[0]=advection+diffusion;
+            partial[1]=diagonal;
+            for (unsigned a=0;a<dim;++a) {
+                partial[2+a]=dw[a];
+                for (unsigned b=0;b<dim;++b) partial[2+dim+a*dim+b]=velocity_gradient(a,b);
+            }
+            return;
+        }
         // Пока Ньютон уточняет только рабочую вязкость, поле скорости неизменно.
         const double frequency=reuse_gas ? sa.frequency[i] : from_node_filter ? node_frequency[i] :
             production_frequency(dim,velocity_gradient,inv_volume);
         if (!reuse_gas && save_rotation)
             sa.frequency[i] = frequency;
+        finish_transport(i,advection+diffusion,diagonal,dw,frequency,inv_volume,!reuse_gas && !save_rotation);
+    }
+
+    // Единый узловой источник для локальной строки и суммы частей шва.
+    // flux и diagonal интегральные, dw — интеграл градиента до деления на объём.
+    AERO_HOST_DEVICE void finish_transport(MeshIndex i,double flux_sum,double diagonal,const double* dw,
+                                           double frequency,double inv_volume,bool cached) const {
+        const double w=sa.w[i],nu=sa.nodal_material[i].nu;
+        double grad2=0.;
+        for (unsigned m=0;m<dim;++m) {
+            const double derivative=dw[m]*inv_volume;
+            grad2+=derivative*derivative;
+        }
         // В DDES меняется длина во всех членах источника SA. Скорость фиксирована
         // на внутренних итерациях BDF, но ν_t пересчитываем по текущему nu_tilde.
         double inverse=sa.inverse_distance[i];
         const double chi=w/nu;
         // В явной стадии fv1 уже использовалась в вязком потоке газа.
         // При уточнении BDF рабочая вязкость меняется и демпфирование считаем заново.
-        const double damp=!reuse_gas && !save_rotation ? sa.nodal_material[i].damping :
+        const double damp=cached ? sa.nodal_material[i].damping :
                           (inverse!=0. || sa.ddes ? fv1(chi) : 0.);
         const double source=source_rate_from_chi(w,nu,chi,damp,frequency,inverse,sa.ddes ? sa.ddes+i : nullptr);
-        sa.rate[i] = (advection + diffusion) * inv_volume + cb2 / sigma * grad2 + source * w;
+        sa.rate[i] = flux_sum * inv_volume + cb2 / sigma * grad2 + source * w;
         sa.diagonal[i]=collect_cfl ? diagonal*inv_volume+::fabs(source) : 0.;
     }
     // Геометрия площадок едина для всей подобласти. У осевой площадки
     // нужна одна компонента площади, у произвольной — все компоненты.
     template<bool reuse_gas,bool host=false,bool from_node_filter=false>
     AERO_HOST_DEVICE void residual(MeshIndex k,bool save_rotation) const {
-        if (!host && !sa.face_rows) assemble_sa_row<reuse_gas,host,false,true,from_node_filter>(k,save_rotation);
+        if (!sa.face_rows) assemble_sa_row<reuse_gas,host,false,true,from_node_filter>(k,save_rotation);
         else if (sa.axis_faces) assemble_sa_row<reuse_gas,host,true,false,false>(k,save_rotation);
         else assemble_sa_row<reuse_gas,host,false,false,from_node_filter>(k,save_rotation);
     }
@@ -298,6 +424,8 @@ enum class Operation {
     StartFiltered, // Первая демпфированная поправка без чтения истории.
     Filtered,      // Демпфирует диагональную поправку по последнему принятому изменению.
     StartDeferred, // Сохраняет начало резервной итерации и выполняет первый диагональный проход.
+    JoinSector, // Завершает перенос после получения интегралов парной стороны.
+    JoinFrozenSector, // То же на внутренних итерациях SA с сохранённой частотой.
     FrozenRows,    // Обновляет строки на промежуточном поле при прежней добавке к потоку.
     FinishDeferred // Завершает второй проход и принимает долю суммарного изменения.
 };
@@ -416,6 +544,8 @@ struct Step {
         switch (op) {
         case Operation::StartDeferred: deferred_update<true>(i); break;
         case Operation::FinishDeferred: deferred_update<false>(i); break;
+        case Operation::JoinSector:
+        case Operation::JoinFrozenSector:
         case Operation::FrozenRows: break; // Исполнитель обновляет элементы и строки отдельными обходами.
         case Operation::Relax:
         case Operation::Extrapolate:

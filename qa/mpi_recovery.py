@@ -1,7 +1,7 @@
 """Проверяет продолжение вычислений из контрольной точки при смене числа процессов и повреждении файлов."""
 
 import measurements
-from mpi_common import ROOT, mpi_parser, mpi_workspace
+from mpi_common import ROOT, verify_mpi_cases
 import re
 from pathlib import Path
 import shutil
@@ -45,10 +45,12 @@ def verify(case, aero, meshdec, launcher):
     options = settings(case / "main.txt")
     options.update(reconstruction="weno5", time_scheme="ssprk3", omp_threads=1)
 
+    # Настраивает сетку, конец расчёта и период сохранения состояния.
     def configure(mesh_name, end, interval):
         options.update(mesh=mesh_name, final_time=end, recovery_every_steps=interval)
         write_settings(case / "main.txt", options)
 
+    # Формирует секцию выходной зоны с заданным расписанием и форматом.
     def zone(name, timing, fmt="text", multi=1):
         return (
             f"[{name}]\nfile = {name}.fields\n{timing}\nformat = {fmt}\nmulti = {multi}\n"
@@ -75,6 +77,7 @@ def verify(case, aero, meshdec, launcher):
     launch(aero, case, seed, launcher, 1)
     run([meshdec, mesh, case / "grid.mdec", "--compress", "--target-ranks=4"])
 
+    # Готовит начальное состояние в указанном формате.
     def initial(fmt):
         init.write_text(f"initial_type file\npath seed/{fmt}.fields\n" "rho rho\nux ux\nuy uy\np p\n")
 
@@ -84,6 +87,7 @@ def verify(case, aero, meshdec, launcher):
     ref = case / "reference"
     launch(aero, case, ref, launcher, 1)
 
+    # Выбирает эталонные снимки за заданный диапазон шагов.
     def reference_slice(directory, start, end):
         directory.mkdir()
         for f in ref.glob("*.fields"):
@@ -137,6 +141,7 @@ def verify(case, aero, meshdec, launcher):
     if measurements.compare(len(slots), "!=", 2):
         raise AssertionError("Expected two shared recovery files")
 
+    # Извлекает номер сохранённого шага из файла.
     def saved_step(file):
         with file.open("rb") as f:
             f.seek(32)
@@ -146,6 +151,7 @@ def verify(case, aero, meshdec, launcher):
     if measurements.compare([saved_step(f) for f in slots], "!=", [last - 1, last]):
         raise AssertionError("Recovery slots did not alternate")
 
+    # Копирует состояние для независимого продолжения в каталоге target.
     def clone(target):
         target.mkdir()
         for f in slots:
@@ -337,12 +343,7 @@ def verify_sparse_batches(case, aero, meshdec, launcher):
 
 # Разбирает параметры запуска, выполняет набор QA-проверок и возвращает статус результата.
 def main():
-    parser = mpi_parser(__doc__)
-    args = parser.parse_args()
-    with mpi_workspace("mpi-recovery-") as work:
-        programs = (args.aero.resolve(), args.meshdec.resolve(), args.mpiexec)
-        verify(Path(work) / "case", *programs)
-        verify_sparse_batches(Path(work) / "sparse", *programs)
+    verify_mpi_cases(__doc__, "mpi-recovery-", verify, verify_sparse_batches)
 
 
 if __name__ == "__main__":

@@ -1,3 +1,4 @@
+#include "../cv/mesh_geometry.h"
 #include "cfl_detail.h"
 #include "../bc/periodic.h"
 #include <algorithm>
@@ -110,9 +111,7 @@ struct CflTimestep::Impl {
 
 // Подготавливает геометрию ограничения CFL на CPU или GPU.
 CflTimestep::CflTimestep(const MeshView& mesh, const CvView& cv, int device) : impl_(new Impl) {
-    if (mesh.node_count != cv.node_count || mesh.edge_count != cv.edge_count ||
-        mesh.dimension != cv.dimension ||
-        (cv.edge_count && (!mesh.edge_begin || !mesh.edge_end || !cv.edge_areas)))
+    if (!compatible_geometry(mesh,cv))
         throw std::invalid_argument("incompatible mesh and CV geometry");
     impl_->prepare(
         extent(cv.node_count), extent(cv.edge_count), extent(cv.boundary_count), cv.volumes, cv.boundary,

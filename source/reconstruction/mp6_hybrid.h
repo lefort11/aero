@@ -31,6 +31,7 @@ AERO_HOST_DEVICE inline double mean_weight(double ds, double low, double high, d
     const double allowed = ::fmax(0., ::fmin(magnitude, ds > 0. ? limit : -limit));
     return 1. - (magnitude - allowed) / scale;
 }
+// Ограничение пары поправок одной компоненты с общим коэффициентом смешивания.
 struct LimitedCorrection {
     double left, right;  // Допустимые поправки s+d и s−d до блендинга.
     double keep;         // Доля поправки, разрешённая датчиком этой компоненты.
@@ -192,10 +193,9 @@ KOKKOS_FORCEINLINE_FUNCTION double prepare_wave(double fl, double l, double c, d
 // минимальный MP-вес по всем компонентам, затем применяем его к каждой по её назначению.
 // Обычно left и right получают полные приращения. При anchored=true они уже
 // содержат исходные приращения в осях грани и на выходе получают только поправки.
-template <bool weno, bool anchored = false, unsigned rows, unsigned capacity, unsigned fixed_dimension = 0>
-AERO_HOST_DEVICE inline void reconstruct(const FixedMatrix<double,rows,capacity>& slopes, unsigned components, Mp5Settings settings,
+template <bool weno, bool anchored = false, unsigned rows, unsigned capacity>
+AERO_HOST_DEVICE inline void reconstruct(const FixedMatrix<double,rows,capacity>& slopes, unsigned width, Mp5Settings settings,
                                          double h, double *left, double *right) {
-    const unsigned width = fixed_dimension ? fixed_dimension + 2 : components;
     WaveCorrection<Mp6Modes> corrections[capacity];
     double weight = 1;
     double shared_scale = mean_tolerance;

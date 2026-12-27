@@ -2,7 +2,7 @@
 #define AERO_FLOW_VALUES_H
 #include "fields.h"
 #include "diagnostic_fields.h"
-#include "../eulersolver/linear_euler.h"
+#include "../riemannsolver/linear_euler.h"
 #include <array>
 
 namespace aero {
@@ -89,10 +89,19 @@ struct FieldRows {
                 store(k, diagnostics.averaged[slot * columns.size() + k] / diagnostics.average_count);
             return;
         }
+        visit_instant(slot,id,first,end,store,[&](const std::array<double,6>& gas,unsigned column) {
+            return field_column(gas,column,diagnostics,slot,gamma,background);
+        });
+    }
+
+    // Декодирует состояние один раз. Функция value разрешает дополнительные
+    // величины датчика, а store выбирает размещение в локальном или MPI-буфере.
+    template<class Store,class Value>
+    void visit_instant(std::size_t slot, std::uint64_t id, std::size_t first, std::size_t end,
+                       const Store& store, const Value& value) const {
         const auto* u = state + slot * (dimension + 2);
         const auto gas = output_values(dimension, u, gamma, id, background);
-        for (std::size_t k = first; k < end; ++k)
-            store(k, field_column(gas, columns[k], diagnostics, slot, gamma, background));
+        for (std::size_t k=first;k<end;++k) store(k,value(gas,columns[k]));
     }
 };
 }

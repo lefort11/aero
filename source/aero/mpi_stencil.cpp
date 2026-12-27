@@ -1,4 +1,5 @@
 #include "mpi_stencil.h"
+#include "../reconstruction/stencil_builder.h"
 #include "../parallel/parallel_for.h"
 #include <limits>
 #include "../reconstruction/curved_stencil.h"
@@ -77,7 +78,7 @@ struct BoundarySupport {
 };
 // Определяет опоры шаблонов возле периодических и проточных границ.
 BoundarySupport boundary_support(const PartitionInput::NodeOwners& centers, const Copies& copies,
-                                 const std::set<Id>& inlet_nodes, const Processes& w) {
+                                 const std::set<Id>& inlet_nodes, const Processes& w, Copies* found=nullptr) {
     BoundarySupport result;
     Messages replies;
     exchange(
@@ -95,6 +96,7 @@ BoundarySupport boundary_support(const PartitionInput::NodeOwners& centers, cons
                 const auto it = copies.find(id);
                 if (it != copies.end()) {
                     result.paired.insert(id);
+                    if (found) (*found)[id]=it->second;
                     result.originals.insert(it->second.begin(), it->second.end());
                 }
             }
@@ -119,8 +121,11 @@ BoundarySupport boundary_support(const PartitionInput::NodeOwners& centers, cons
             const Id count = r.id();
             if (count)
                 result.paired.insert(id);
-            for (Id k = 0; k < count; ++k)
-                result.originals.insert(r.id());
+            for (Id k = 0; k < count; ++k) {
+                const auto copy=r.id();
+                result.originals.insert(copy);
+                if (found) (*found)[id].push_back(copy);
+            }
         });
     return result;
 }
@@ -316,10 +321,11 @@ namespace {
 // эти данные требуются лишь на этапе подготовки. Владельцы удалённых узлов позже пришлют значения поля.
 MeshPartition build_stencil_support(const MeshPartition& part, const PeriodicPartition* seam,
                                     PartitionInput& input, const StencilRequests& requests, bool fifth,
-                                    const Processes& w, std::set<Id>& nodal) {
+                                    const Processes& w, std::set<Id>& nodal, Copies& sector_copies) {
     const auto& ids = seam ? seam->ids : part.nodes;
     const auto& owners = seam ? seam->owners : part.node_owners;
-    const Copies copies = seam ? periodic_copies(part, *seam, w) : Copies();
+    const bool paired=seam || requests.sector;
+    const Copies copies = seam ? periodic_copies(part,*seam,w) : sector_copies;
     PartitionInput::NodeOwners centers;
     w.local([&] {
         std::set<Id> ends;
@@ -338,21 +344,27 @@ MeshPartition build_stencil_support(const MeshPartition& part, const PeriodicPar
                 boundary.originals.insert(e.original.first);
                 boundary.originals.insert(e.original.second);
             }
-        input.prepare_stencil(boundary.originals, fifth, seam && fifth ? &near_vertices : nullptr);
+        input.prepare_stencil(boundary.originals, fifth, paired && fifth ? &near_vertices : nullptr);
     });
     std::set<Id> far_copies;
-    if (seam && fifth)
+    if (paired && fifth)
         far_copies = boundary_support(near_vertices, copies, {}, w).originals;
     w.local([&] { input.add_stars(far_copies); });
     // В одном измерении единственная вершина слоя уже задаёт всю грань.
     if (part.mesh.view().dimension > 1) {
-        const bool crosses_seam = seam && add_periodic_context(input, copies, w, true, false);
+        const bool crosses_seam = paired && add_periodic_context(input, copies, w, true, false);
         w.local([&] { input.complete_layer_faces(); });
-        if (seam) {
+        if (paired) {
             if (fifth)
                 add_periodic_context(input, copies, w, crosses_seam, true);
             add_periodic_context(input, copies, w, crosses_seam, false);
         }
+    }
+    if (requests.sector) {
+        // Спрашиваем владельцев только об узлах границы готового ореола.
+        PartitionInput::NodeOwners boundary_nodes;
+        w.local([&] { boundary_nodes=input.boundary_nodes(nullptr); });
+        boundary_support(boundary_nodes,copies,{},w,&sector_copies);
     }
     nodal.swap(boundary.nodal);
     MeshPartition support;
@@ -407,12 +419,17 @@ public:
 
 // Каждый используемый узел получает один номер на подобласть. Удалённые
 // узлы, не вошедшие ни в один шаблон, не увеличивают объём обмена MPI.
-void assign_import_slots(PartitionStencil& result, const std::vector<Ref>& states, const Ids& ids, int rank) {
+void assign_import_slots(PartitionStencil& result, const std::vector<Ref>& states, const Ids& ids, int rank,
+                         const SectorMap* sector,const std::vector<SectorDonor>& donors) {
     const Id unused = std::numeric_limits<Id>::max();
-    Ids slots(states.size(), unused);
+    Ids slots(states.size()+donors.size(), unused);
     for (auto* rows : {&result.linear, &result.slopes})
         for (const auto state : rows->nodes)
             slots[state] = 0;
+    // Сначала заказываем исходные значения у владельцев, затем за ними
+    // помещаем только образы, на которые указывают готовые строки.
+    for (Id i=0;i<donors.size();++i)
+        if (slots[states.size()+i]!=unused) slots[donors[i].node]=0;
     for (Id i = 0; i < states.size(); ++i) {
         if (slots[i] == unused) continue;
         const auto& node = states[i];
@@ -424,6 +441,13 @@ void assign_import_slots(PartitionStencil& result, const std::vector<Ref>& state
             slots[i] = ids.size() + result.extra_nodes.size();
             result.extra_nodes.emplace_back(node.key.first, node.rank);
         }
+    }
+    for (Id i=0;i<donors.size();++i) {
+        auto& dst=slots[states.size()+i];
+        if (dst==unused) continue;
+        dst=ids.size()+result.extra_nodes.size()+result.images.size();
+        const auto turn=sector->turn(donors[i].step);
+        result.images.push_back({slots[donors[i].node],turn.sine,turn.cosine});
     }
     for (auto* rows : {&result.linear, &result.slopes})
         parallel_for(rows->nodes.size(), [&](std::size_t k) {
@@ -479,7 +503,7 @@ void allocate_stencil_rows(PartitionStencil& result, Id surfaces, bool weno) {
 PartitionStencil prepare_partition_stencil(const MeshPartition& part, const PeriodicPartition* seam,
                                            const std::vector<PeriodicPair>& pairs, PartitionInput* input,
                                            const StencilRequests& requests, Id surfaces,
-                                           const ReconstructionOptions& options, const Processes& w) {
+                                           const ReconstructionOptions& options, const Processes& w,detail::EdgeRays* rays) {
     const auto& computed = requests.edges;
     const auto& ids = seam ? seam->ids : part.nodes;
     const auto scheme = reconstruction_scheme(options.scheme);
@@ -487,13 +511,20 @@ PartitionStencil prepare_partition_stencil(const MeshPartition& part, const Peri
     const bool weno = uses_slope_rows(scheme.family);
     MeshPartition support;
     std::set<Id> nodal;
+    const auto* sector=requests.sector;
+    Copies copies;
+    if (sector) for (const auto& entry:sector->nodes) {
+        const auto id=entry.first;
+        const auto mate=entry.second;
+        copies[id]=mate.step<0 ? Ids{mate.id,id} : Ids{id,mate.id};
+    }
     if (input) {
-        support = build_stencil_support(part, seam, *input, requests, fifth, w, nodal);
+        support = build_stencil_support(part, seam, *input, requests, fifth, w, nodal,copies);
     } else
         nodal = requests.inlet_nodes;
     const MeshPartition& halo = input ? support : part;
-    const auto native_states = input ? support_states(part, seam, halo, w) : std::vector<Ref>();
-    const bool pl = options.geometry == StencilGeometry::Pl || options.geometry == StencilGeometry::Auto;
+    const auto native_states = (input || sector) ? support_states(part, seam, halo, w) : std::vector<Ref>();
+    const bool pl=uses_prism_layers(options);
     std::vector<int> depth;
     if (pl && w.sum(options.wall_labels.size()))
         depth = partition_layer_depths(part, halo, options, w);
@@ -517,7 +548,24 @@ PartitionStencil prepare_partition_stencil(const MeshPartition& part, const Peri
             field.push_back(it.first->second);
         }
         Mesh lifted;
-        if (seam) {
+        std::vector<SectorDonor> donors;
+        if (sector) {
+            // В сетке подготовки не склеиваем состояния двух срезов. Только
+            // геометрические вершины виртуальных ячеек должны совпадать.
+            std::vector<Key> pairs_local;
+            for (const auto& entry:copies) {
+                const auto& row=entry.second;
+                if (entry.first!=row[0]) continue;
+                if (!std::binary_search(originals.begin(),originals.end(),row[0]) ||
+                    !std::binary_search(originals.begin(),originals.end(),row[1])) continue;
+                pairs_local.emplace_back(index_of(originals,row[0]),index_of(originals,row[1]));
+            }
+            lifted=sector_stencil_cover(halo.mesh,*sector,pairs_local,scheme.layers,donors);
+            for (const auto& donor:donors) {
+                field.push_back(field.size());
+                if (pl && !depth.empty()) depth.push_back(depth[donor.node]);
+            }
+        } else if (seam) {
             const double tol = periodic_detail::match_tolerance(pairs);
             Ids image_field;
             const auto& dofs = input ? field : seam->node_dof;
@@ -525,7 +573,7 @@ PartitionStencil prepare_partition_stencil(const MeshPartition& part, const Peri
                                             scheme.layers, image_field);
             field.swap(image_field);
         }
-        const Mesh& geometry = seam ? lifted : halo.mesh;
+        const Mesh& geometry = (seam || sector) ? lifted : halo.mesh;
         auto local_options = options;
         local_options.solver_rows_only = true;
         if (!depth.empty() && seam) {
@@ -542,13 +590,14 @@ PartitionStencil prepare_partition_stencil(const MeshPartition& part, const Peri
                 local_options.node_layers.push_back(compact[slot]);
         } else
             local_options.node_layers.swap(depth);
-        auto prepared = prepare_reconstruction(geometry, local_options);
-        if (w.size == 1 && !input && !seam) {
-            take_native_stencil(result, std::move(prepared).release_data(), requests, ids, surfaces, weno);
+        detail::EdgeRays raw;
+        auto src = detail::prepare_data(geometry,local_options,rays?&raw:nullptr);
+        if (w.size == 1 && !input && !seam && !sector) {
+            if (rays) rays->swap(raw);
+            take_native_stencil(result, std::move(src), requests, ids, surfaces, weno);
             return;
         }
         allocate_stencil_rows(result, surfaces, weno);
-        const auto& src = prepared.data();
         // Строки геометрии используют номера вершин вспомогательной сетки. Солверу нужны смещения в массиве состояний.
         RowTransfer linear(result.linear, src.offsets, src.nodes, src.weights);
         RowTransfer slopes(result.slopes, src.slope_offsets, src.slope_nodes, src.slope_weights);
@@ -556,7 +605,7 @@ PartitionStencil prepare_partition_stencil(const MeshPartition& part, const Peri
         parallel_for(computed.size(), [&](std::size_t k) {
             const auto& e = computed[k];
             // Для целой сетки без склейки номера исходных рёбер уже известны.
-            const Id edge = !input && !seam ? e.surface : find_edge(geometry.view(),
+            const Id edge = !input && !seam && !sector ? e.surface : find_edge(geometry.view(),
                     index_of(originals, e.original.first), index_of(originals, e.original.second));
             const bool first = nodal.count(ids[e.begin]) || nodal.count(ids[e.end]);
             result.nodal_traces[e.surface] = first;
@@ -584,7 +633,39 @@ PartitionStencil prepare_partition_stencil(const MeshPartition& part, const Peri
         result.incomplete = std::accumulate(missing.begin(), missing.end(), Id(0));
         linear.copy(field);
         slopes.copy(field);
-        if (input) assign_import_slots(result, states, ids, w.rank);
+        if (input || sector) assign_import_slots(result, states, ids, w.rank,sector,donors);
+        if (!rays) return;
+        // Шаблон мог понизить порядок и потерять часть доступных точек.
+        // Переносим их номера из ореола meshdec в ту же таблицу импорта.
+        std::map<Id,Id> slots;
+        for (Id i=0;i<result.extra_nodes.size();++i) slots.emplace(result.extra_nodes[i].first,ids.size()+i);
+        for (const auto& e:computed) {
+            const auto edge=input?find_edge(geometry.view(),index_of(originals,e.original.first),
+                                             index_of(originals,e.original.second)):e.surface;
+            const auto it=raw.find(edge);
+            if (it==raw.end()) continue;
+            const auto directions=raw.steps.find(edge);
+            if (directions!=raw.steps.end()) rays->steps.emplace(e.surface,directions->second);
+            auto& points=(*rays)[e.surface];
+            points=it->second;
+            if (!input) continue;
+            for (unsigned k=0;k<2;++k) for (auto p:{&points.near[k],&points.far[k]}) {
+                detail::SparseRow row;
+                for (auto term:p->weights) {
+                    const auto& ref=states[field[term.first]];
+                    const auto id=ref.key.first;
+                    const auto found=std::lower_bound(ids.begin(),ids.end(),id);
+                    Id local=found-ids.begin();
+                    if (found==ids.end() || *found!=id) {
+                        auto inserted=slots.emplace(id,ids.size()+result.extra_nodes.size());
+                        if (inserted.second) result.extra_nodes.emplace_back(id,ref.rank);
+                        local=inserted.first->second;
+                    }
+                    row[local]+=term.second;
+                }
+                p->weights=std::move(row);
+            }
+        }
     });
     return result;
 }

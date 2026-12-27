@@ -10,7 +10,7 @@ import re
 import shutil
 
 from mdec_header import read_mdec_header
-from mpi_geometry import geometry, run
+from mpi_geometry import QUAD_CONNECTIVITY, geometry, run
 from mpi_euler import (
     free_patch,
     check_output,
@@ -25,19 +25,14 @@ from run import nodes, read_snapshot, reconstruction_variables, settings, write_
 
 def square(mesh):
     """Строит квадратную сетку для проверки периодических швов."""
-    mesh.write_text("""AEROMESH 2 TEXT
+    mesh.write_text(f"""AEROMESH 2 TEXT
 DIMENSION 2
 COUNTS 4 4 8 1 4 4 4
 LENGTH_SCALE_TO_METERS 1
 X 0 1 1 0
 Y 0 0 1 1
 Z 0 0 0 0
-FACE_OFFSETS 0 2 4 6 8
-FACE_NODES 0 1 1 2 2 3 3 0
-CELL_OFFSETS 0 4
-CELL_FACES 0 1 2 3
-CELL_ORIENTATIONS 1 1 1 1
-BOUNDARY_FACES 0 1 2 3
+{QUAD_CONNECTIVITY}
 BOUNDARY_PATCH 2 1 3 0
 PATCH_NAMES "xmin" "xmax" "ymin" "ymax"
 END
@@ -74,6 +69,7 @@ def contact_trace(scheme, values, h, cfl):
             return trace
         # Проверяем MP5 в значениях узлов независимо от упаковки наклонов в солвере.
         alpha = min(4, max(0, 1 / cfl - 1))
+        # Вычисляет эталонное значение ограничителя для заданных аргументов.
         def minmod(*x):
             return max(0, min(x)) + min(0, max(x))
         delta = 2 * (trace - c)
@@ -109,6 +105,7 @@ def contact_trace(scheme, values, h, cfl):
             acceptable = delta * (delta - bound) < 1e-10
         if acceptable:
             return trace
+        # Возвращает эталонную кривизну в точке с координатами x и y.
         def curvature(x, y):
             return minmod(x, y, 4*x-y, 4*y-x)
         prev, mid, nxt = a-2*b+c, b-2*c+d, c-2*d+e
@@ -236,6 +233,7 @@ def check_partition_report(log, serial, ranks, archive, out, logical, axes, dim,
     if measurements.compare([int(p["rank"]) for p in parts], "!=", list(range(ranks))):
         raise AssertionError("Missing or duplicate MPI rank in partition report")
 
+    # Суммирует значения выбранной величины по разделам.
     def total(key):
         return sum(int(p[key]) for p in parts)
 
@@ -379,13 +377,14 @@ def verify(
     options.update(
         mesh="grid.mesh",
         reconstruction=reconstruction,
-        euler_solver="lf" if tilted else "roe",
+        riemann_solver="lf" if tilted else "roe",
         reconstruction_variables="flux" if dim == 2 and "flux" in reconstruction_variables(reconstruction) else "characteristic",
         report_every=1,
         final_time=final,
         omp_threads=2,
     )
 
+    # Записывает параметры выбранной схемы реконструкции.
     def configure(scheme):
         options["time_scheme"] = scheme
         write_settings(case / "main.txt", options)
@@ -494,6 +493,33 @@ END
     print(f"OK concave star on seven ranks max field difference={error:.3g}")
 
 
+def verify_seam_checks(work, aero, meshdec, launcher):
+    """Проверяет порядок диагностики шва на исходной сетке и в архиве на двух рангах."""
+    for label, heights, expected in (
+        # У вырожденной ячейки неоднозначны пары вершин. Сначала проверяется шов.
+        ("ambiguous", "0 0", "ambiguous node"),
+        # Узлы совпадают в допуске поиска, а длины тонких срезов различаются.
+        ("areas", "0.00100000005 0.001", "incompatible face areas"),
+    ):
+        case = work / label
+        shutil.copytree(ROOT / "qa/cases/momentum_2d", case)
+        mesh = case / "grid.mesh"
+        square(mesh)
+        mesh.write_text(mesh.read_text().replace("Y 0 0 1 1", "Y 0 0 " + heights))
+        (case / "bc.txt").write_text(
+            "[xmin]\nbc_type periodic\npair xmax\ntranslation 1 0 0\n"
+            "[ymin]\nbc_type symmetry\n[ymax]\nbc_type symmetry\n")
+        command = [aero, f"--input={case}", f"--output={case/'out'}", "main:reconstruction=first_order"]
+        log = run(command, success=False)
+        if expected not in log:
+            raise AssertionError(log)
+        run([meshdec, mesh, case / "grid.mdec", "--target-ranks=2"])
+        mesh_setting(case, "grid.mdec")
+        log = run([launcher, "-n", 2, *command], success=False)
+        if expected not in log:
+            raise AssertionError(log)
+
+
 def verify_unmatched_faces(work, aero, meshdec, launcher):
     """Проверяет отказ при несовпадающих гранях периодической пары."""
     # Восемь углов совпадают после сдвига. На двух периодических сторонах выбраны разные диагонали,
@@ -580,6 +606,7 @@ def main():
         verify(work, "loops", "shear_jump_2d", 2, {0, 1}, *programs, tiny=True)
         verify(work, "one-leaf", "shear_jump_2d", 2, {0, 1}, *programs, tiny=True, empty=True)
         verify_unmatched_faces(work, *programs)
+        verify_seam_checks(work, *programs)
 
 
 if __name__ == "__main__":

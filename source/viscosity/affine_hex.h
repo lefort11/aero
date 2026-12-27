@@ -14,11 +14,16 @@ struct AffineHex {
     double volume; // Объём элемента.
     double stress[78]; // Верхний треугольник матрицы поправок размером 12 на 12.
 
-    // Один индекс для обеих ориентаций связи.
-    AERO_HOST_DEVICE static unsigned upper_index(unsigned i, unsigned j, unsigned n) {
-        const unsigned row = i < j ? i : j;
-        const unsigned column = i < j ? j : i;
+    // Возвращает адрес коэффициента в упакованном верхнем треугольнике
+    // порядка n. Вызывающий код уже упорядочил индексы строки и столбца.
+    AERO_HOST_DEVICE static unsigned upper_slot(unsigned row, unsigned column, unsigned n) {
         return row * (2 * n - 1 - row) / 2 + column;
+    }
+
+    // Выбор ориентации снаружи позволяет вынести смещение фиксированной
+    // строки из внутреннего цикла по компонентам блока напряжений.
+    AERO_HOST_DEVICE static unsigned upper_index(unsigned i, unsigned j, unsigned n) {
+        return i < j ? upper_slot(i,j,n) : upper_slot(j,i,n);
     }
 
     // Читает коэффициент геометрии в локальной нумерации.
@@ -77,19 +82,30 @@ AERO_HOST_DEVICE inline PairMetric affine_pair(const Geometry& g, unsigned dim, 
     const unsigned r0 = i < anchors ? 0 : i - anchors, r1 = i < anchors ? extra : r0 + 1;
     const unsigned s0 = j < anchors ? 0 : j - anchors, s1 = j < anchors ? extra : s0 + 1;
     double trace = 0.;
-    for (unsigned d = 0; d < dim; ++d) trace += g.basis(d,i) * g.basis(d,j);
+    for (unsigned d = 0; d < 3; ++d) if (d < dim)
+        trace += g.basis(d,i) * g.basis(d,j);
     PairMetric pair{};
     pair.heat = heat;
-    for (unsigned m = 0; m < dim; ++m)
-        for (unsigned k = 0; k < dim; ++k) {
-            double value = g.measure() * PairMetric::stress_entry(m,k,trace,g.basis(m,i)*g.basis(k,j),
-                                                                  g.basis(k,i)*g.basis(m,j));
-            for (unsigned r = r0; r < r1; ++r)
-                for (unsigned s = s0; s < s1; ++s) {
+    // У блока до девяти компонент. Постоянные границы внутренних циклов
+    // позволяют компилятору GPU держать их в регистрах. Размерность читаем
+    // из сетки, у младших размерностей отсутствующие строки базиса не читаем.
+    for (unsigned m = 0; m < 3; ++m) if (m < dim)
+        for (unsigned k = 0; k < 3; ++k) if (k < dim)
+            pair.stress(m,k) = g.measure() * PairMetric::stress_entry(
+                m,k,trace,g.basis(m,i)*g.basis(k,j),g.basis(k,i)*g.basis(m,j));
+
+    // Одни и те же веса действуют на весь блок напряжений. Для каждого
+    // коэффициента сохраняем порядок суммирования по r, затем по s.
+    // У симплекса нет дополнительных вершин, оба диапазона пусты.
+    for (unsigned r = r0; r < r1; ++r)
+        for (unsigned s = s0; s < s1; ++s) {
+            const double left = departure_weight(g,anchors,r,i);
+            const double right = departure_weight(g,anchors,s,j);
+            for (unsigned m = 0; m < 3; ++m) if (m < dim)
+                for (unsigned k = 0; k < 3; ++k) if (k < dim) {
                     const auto entry = AffineHex::upper_index(dim*r+m, dim*s+k, dim*extra);
-                    value += departure_weight(g,anchors,r,i) * g.correction(entry) * departure_weight(g,anchors,s,j);
+                    pair.stress(m,k) += left * g.correction(entry) * right;
                 }
-            pair.stress(m,k) = value;
         }
     return pair;
 }
@@ -101,12 +117,16 @@ AERO_HOST_DEVICE inline PairMetric AffineHex::metric(unsigned i, unsigned j, dou
 
 // За последним скалярным весом формы хранится смещение компактных коэффициентов.
 // Само поле весов остаётся доступным диффузии без чтения матриц напряжений.
-AERO_HOST_DEVICE inline PairMetric GradientStencil::metric(unsigned dim, const CellView& cell,
-                                                           unsigned i, unsigned j) const {
+AERO_HOST_DEVICE inline AffineView GradientStencil::shape(unsigned dim,const CellView& cell) const {
     const auto end = cell.first_pair + cell.count*(cell.count-1)/2;
     const auto start = static_cast<MeshIndex>(pair_heat[end]);
-    const AffineView g{coefficients + start, dim, cell.count};
-    return affine_pair(g, dim, cell.count, i, j, heat(cell,i,j));
+    return {coefficients + start, dim, cell.count};
+}
+
+// Вычисляет матрицу пары вершин i,j по общей форме элемента.
+AERO_HOST_DEVICE inline PairMetric GradientStencil::metric(unsigned dim, const CellView& cell,
+                                                           unsigned i, unsigned j) const {
+    return affine_pair(shape(dim,cell), dim, cell.count, i, j, heat(cell,i,j));
 }
 
 // Строит одну компактную форму из локальных интегралов элемента.

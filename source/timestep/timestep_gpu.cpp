@@ -8,6 +8,7 @@ namespace {
 using aero::gpu::checked;
 // Владеет устройством и массивами геометрии для оценки CFL на GPU.
 struct Storage {
+    // Владелец рабочих массивов расчёта шага на текущем устройстве.
     gpu::DeviceArrays arrays;
     // Количество узлов в расчёте шага.
     std::size_t nodes;

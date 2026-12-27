@@ -182,20 +182,24 @@ void CurvedStencil::prepare_ijk(const NodeIncidence& incident) {
 // обход, что и для IJK: пересечения с плоскостью нужны только для PL в 3D.
 template <class Next>
 bool CurvedStencil::follow_line(Id edge, bool fifth, bool limit_each_turn, Next next,
-                                CurvedPoints& points) const {
+                                CurvedPoints& points,bool partial) const {
     const auto m = mesh_;
     for (unsigned side = 0; side < 2; ++side) {
         const Id node = side ? m.edge_end[edge] : m.edge_begin[edge];
         const Id first_edge = next(edge, node);
-        if (first_edge == m.edge_count)
+        if (first_edge == m.edge_count) {
+            if (partial) continue;
             return false;
+        }
         const Id first = other(m, first_edge, node);
         const auto origin = m.coordinate(node);
         const auto forward = unit(origin - m.coordinate(other(m, edge, node)));
         const auto step = m.coordinate(first) - origin;
         const double length = coordinate_length(step);
-        if (!(length > 0.) || dot3(step, forward) < cosine_ * length)
+        if (!(length > 0.) || dot3(step, forward) < cosine_ * length) {
+            if (partial) continue;
             return false;
+        }
         points.near[side].distance = length;
         points.near[side].weights[first] = 1.;
         if (!fifth)
@@ -215,7 +219,7 @@ bool CurvedStencil::follow_line(Id edge, bool fifth, bool limit_each_turn, Next 
         points.far[side].distance = length + spacing;
         points.far[side].weights[second] = 1.;
     }
-    return true;
+    return !partial || !points.near[0].weights.empty() || !points.near[1].weights.empty();
 }
 
 // Подготавливает линии реконструкции по призматическим слоям.
@@ -299,7 +303,7 @@ void CurvedStencil::prepare_pl(const Mesh& mesh, const ReconstructionOptions& o)
 }
 
 // Выбирает опорные точки вдоль призматической линии.
-bool CurvedStencil::pl_points(Id e, bool fifth, CurvedPoints& p) const {
+bool CurvedStencil::pl_points(Id e, bool fifth, CurvedPoints& p,bool partial) const {
     const auto m = mesh_;
     if (layer_.empty() || layer_[m.edge_begin[e]] < 0 || layer_[m.edge_begin[e]] != layer_[m.edge_end[e]])
         return false;
@@ -315,7 +319,7 @@ bool CurvedStencil::pl_points(Id e, bool fifth, CurvedPoints& p) const {
             }
             return m.edge_count;
         };
-        return follow_line(e, fifth, false, continuation, p);
+        return follow_line(e, fifth, false, continuation, p,partial);
     }
     if (coordinate_length(normal_[e]) == 0.)
         return false;
@@ -380,8 +384,10 @@ bool CurvedStencil::pl_points(Id e, bool fifth, CurvedPoints& p) const {
                 }
             }
             if (!level) {
-                if (best.weights.empty())
+                if (best.weights.empty()) {
+                    if (partial) break;
                     return false;
+                }
                 p.near[side] = best;
             } else if (!best.weights.empty() && best_distance > p.near[side].distance) {
                 best.distance =
@@ -391,21 +397,30 @@ bool CurvedStencil::pl_points(Id e, bool fifth, CurvedPoints& p) const {
             ring.swap(next);
         }
     }
-    return true;
+    return !partial || !p.near[0].weights.empty() || !p.near[1].weights.empty();
 }
 
 // Возвращает обе ближние опоры и доступные дальние; false включает прямой шаблон.
-bool CurvedStencil::points(Id edge, bool fifth, CurvedPoints& out) const {
+bool CurvedStencil::points(Id edge, bool fifth, CurvedPoints& out,bool partial) const {
     if (!next_.empty()) {
         // Ищет допустимое продолжение геометрической линии шаблона.
         const auto continuation = [&](Id e, Id n) { return next_(e,mesh_.edge_end[e] == n); };
-        if (follow_line(edge, fifth, true, continuation, out))
+        if (follow_line(edge, fifth, true, continuation, out,partial))
             return true;
     }
     if (layer_.empty())
         return false;
     out = CurvedPoints{};
-    return pl_points(edge, fifth, out);
+    return pl_points(edge, fifth, out,partial);
+}
+
+// Для PL опора может лежать между узлами удалённого ребра. Координаты
+// всех этих узлов доступны здесь, пока существует геометрия ореола.
+std::array<Coordinate,2> CurvedStencil::steps(Id edge,const CurvedPoints& points) const {
+    std::array<Coordinate,2> out{};
+    for (unsigned k=0;k<2;++k) if (!points.near[k].weights.empty())
+        out[k]=position(mesh_,points.near[k])-mesh_.coordinate(k?mesh_.edge_end[edge]:mesh_.edge_begin[edge]);
+    return out;
 }
 } // namespace detail
 } // namespace aero

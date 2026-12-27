@@ -13,16 +13,7 @@ using namespace settings_detail;
 // Читает три конечные компоненты. Пробел и запятая равноправны между компонентами.
 Coordinate vector3(std::string text,const std::string& where) {
     std::replace(text.begin(),text.end(),',',' ');
-    std::istringstream input(text);
-    Coordinate v{};
-    for (double& value:v) {
-        std::string word;
-        if (!(input>>word)) throw std::invalid_argument(where+": expected three components");
-        value=finite_real(word,where);
-    }
-    std::string extra;
-    if (input>>extra) throw std::invalid_argument(where+": too many components");
-    return v;
+    return token_vector<Coordinate>(text,where,": expected three components",": too many components");
 }
 
 // Читает целочисленный параметр без отрицательных значений и дробной части.
@@ -37,6 +28,7 @@ int integer(const std::string& text,const std::string& where) {
 }
 }
 
+// Загружает и проверяет настройки FW-H из файла path, сохраняя порядок поверхностей и микрофонов.
 Settings read_settings(const std::string& path) {
     using namespace settings_detail;
     Settings s;
@@ -73,6 +65,14 @@ Settings read_settings(const std::string& path) {
             auto& surface=s.surfaces.back();
             if (key=="mesh") surface.mesh=input_path(s.directory,value,where);
             else if (key=="history") surface.history.push_back(input_path(s.directory,value,where));
+            else if (key=="sources") {
+                surface.sources.clear();
+                visit_comma_list(value,[&](const std::string& name) {
+                    if (name!="thickness" && name!="loading" && name!="total")
+                        throw std::invalid_argument(where+": expected thickness, loading or total");
+                    surface.sources.push_back(name);
+                });
+            }
             else if ((key=="normals" || key=="inside") && surface.normals.empty()) {
                 if (key=="inside") {
                     surface.inside=vector3(value,where);
@@ -87,10 +87,7 @@ Settings read_settings(const std::string& path) {
             else if (key=="direction") direction=vector3(value,where);
             else if (key=="terms") {
                 s.terms.clear();
-                size_t start=0;
-                do {
-                    const auto comma=value.find(',',start);
-                    const auto name=trim(value.substr(start,comma-start));
+                visit_comma_list(value,[&](const std::string& name) {
                     Term term;
                     if (name=="total") term=Term::Total;
                     else if (name=="1/r") term=Term::Far;
@@ -99,9 +96,7 @@ Settings read_settings(const std::string& path) {
                     if (std::find(s.terms.begin(),s.terms.end(),term)!=s.terms.end())
                         throw std::invalid_argument(where+": duplicate term "+name);
                     s.terms.push_back(term);
-                    if (comma==std::string::npos) break;
-                    start=comma+1;
-                } while (start<=value.size());
+                });
             }
             else if (key=="dt") s.dt=finite_real(value,where);
             else if (key=="tmin") s.tmin=finite_real(value,where);
@@ -114,17 +109,14 @@ Settings read_settings(const std::string& path) {
                         throw std::invalid_argument(where+": block_mib must be auto or a positive MiB count");
                 }
             }
-            else if (key=="backend" && (value=="cpu" || value=="cuda")) s.cuda=value=="cuda";
+            else if (key=="backend" && (value=="cpu" || value=="cuda" || value=="gpu" || value=="hip")) {
+#ifndef AERO_WITH_HIP
+                if (value=="hip") throw std::invalid_argument(where+": backend=hip requires a HIP build");
+#endif
+                s.cuda=value!="cpu";
+            }
             else if ((key=="device" || key=="devices") && s.devices.empty()) {
-                std::string list=value,word;
-                std::replace(list.begin(),list.end(),',',' ');
-                std::istringstream input(list);
-                std::set<int> unique;
-                while (input>>word) {
-                    const auto id=integer(word,where);
-                    if (!unique.insert(id).second) throw std::invalid_argument(where+": duplicate device");
-                    s.devices.push_back(id);
-                }
+                s.devices=device_ids(value,where,true);
                 if (s.devices.empty() || (key=="device" && s.devices.size()!=1))
                     throw std::invalid_argument(where+": invalid device list");
             } else throw std::invalid_argument(where+": invalid FW-H option "+key);
@@ -134,12 +126,14 @@ Settings read_settings(const std::string& path) {
         throw std::invalid_argument(path+": require c0, dt > 0, 0 <= mach < 1 and tmin <= tmax");
     if (s.surfaces.empty() || s.names.empty()) throw std::invalid_argument(path+": expected surfaces and microphones");
     std::set<std::string> files;
-    for (const auto& surface:s.surfaces) for (Term term:s.terms)
-        if (!files.insert(lower_value(table_name(surface,term))).second)
-            throw std::invalid_argument(path+": output table names overlap: "+table_name(surface,term));
-    for (const auto& item:s.surfaces)
+    for (const auto& surface:s.surfaces) for (const auto& source:surface.sources) for (Term term:s.terms)
+        if (!files.insert(lower_value(table_name(surface,term,source))).second)
+            throw std::invalid_argument(path+": output table names overlap: "+table_name(surface,term,source));
+    for (auto& item:s.surfaces) {
+        if (!item.sources.front().empty() && item.normals.empty()) item.normals="mesh";
         if (item.mesh.empty() || item.history.empty() || item.normals.empty())
             throw std::invalid_argument(item.label+": expected mesh, history and inside or normals");
+    }
     const double length=coordinate_length(direction);
     if (mach>0. && !(length>0. && std::isfinite(length))) throw std::invalid_argument(path+": expected nonzero direction");
     if (mach>0.) s.medium.mach=(direction*(1./length))*mach;

@@ -1,7 +1,6 @@
 #ifndef AERO_PARALLEL_DEVICE_API_H
 #define AERO_PARALLEL_DEVICE_API_H
 #include "../mesh/mesh_index.h"
-#include "modules.h"
 #include <cstdlib>
 #include <stdexcept>
 
@@ -17,29 +16,25 @@
 # define AERO_DEVICE_ENTRY
 #endif
 namespace aero {
-#ifdef AERO_HAS_MULTIGRID
 namespace multigrid { struct Transfer; struct VectorUpdate; }
-#endif
-#ifdef AERO_HAS_VISCOSITY
 namespace viscosity { struct Jacobian; }
-#endif
-namespace implicit { struct CsgsSweep; struct CsgsPacking; struct JacobiBlocks; struct SpatialBlocks; struct KrylovUpdate; struct NewtonUpdate; struct TimePrediction; }
+namespace implicit { struct CsgsSweep; struct CsgsPacking; struct JacobiBlocks; struct SpatialBlocks; struct KrylovUpdate; struct NewtonUpdate; struct TimePrediction; struct ColumnPlan; }
 struct SteadyReport;
 struct EulerFluxResult;
 namespace sem { struct Update; }
 namespace residual_detail { struct FaceBatch; }
 namespace device_work {
 extern "C" {
+// Число кандидатов, их объединение и нумерация блоков на карте device.
+AERO_DEVICE_ENTRY const char* aero_device_columns(int device,const implicit::ColumnPlan&,unsigned pass);
 // Обновляет только активные площадки входа перед потоком той же стадии.
 AERO_DEVICE_ENTRY const char* aero_device_sem(const sem::Update&, MeshIndex count, void* stream);
 // Завершает среду выполнения вычислительных ядер GPU.
 AERO_DEVICE_ENTRY void aero_device_shutdown();
-#ifdef AERO_HAS_MULTIGRID
 // Выполняет ограничение или продление многосеточного вектора на GPU.
 AERO_DEVICE_ENTRY const char* aero_device_multigrid_transfer(int device, MeshIndex count, const multigrid::Transfer&);
 // Обновляет рабочие векторы грубосеточной коррекции на GPU.
 AERO_DEVICE_ENTRY const char* aero_device_multigrid_update(int device, MeshIndex count, const multigrid::VectorUpdate&);
-#endif
 // Рабочая память принадлежит исполнителю на указанной карте. При каждом
 // вызове он сам выбирает её и восстанавливает прежнее устройство вызывающего потока.
 AERO_DEVICE_ENTRY const char* aero_device_jacobi_allocate(int device, implicit::JacobiBlocks&);
@@ -58,10 +53,8 @@ AERO_DEVICE_ENTRY const char* aero_device_csgs_image(int device,const implicit::
 // Обновляет независимые строки одного цвета CSGS на GPU.
 AERO_DEVICE_ENTRY const char* aero_device_csgs_color(int device, const implicit::CsgsSweep&,
                                                     MeshIndex first, MeshIndex count);
-#ifdef AERO_HAS_VISCOSITY
 // Собирает вязкие производные в блоки пространственной матрицы на GPU.
 AERO_DEVICE_ENTRY const char* aero_device_viscous_matrix(int device, const viscosity::Jacobian&, const double* state);
-#endif
 // Вычисляет производные потоков площадок на GPU.
 AERO_DEVICE_ENTRY const char* aero_device_spatial_faces(int device, const implicit::SpatialBlocks&,
                                                const double* state, const double* initial, MeshIndex* bad);

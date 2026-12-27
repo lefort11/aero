@@ -12,9 +12,7 @@ inline std::string identifier(const std::string& value,const std::string& where)
 
 // Разрешает путь относительно каталога инпутника. Кавычки допускают пробелы и знак комментария.
 inline std::string input_path(const std::string& directory,const std::string& text,const std::string& where) {
-    const auto path=settings_detail::label(text,where);
-    if (path[0]=='/' || path[0]=='\\' || (path.size()>1 && path[1]==':')) return path;
-    return directory+path;
+    return settings_detail::resolve(directory,settings_detail::label(text,where),settings_detail::Separator::Included);
 }
 }
 }

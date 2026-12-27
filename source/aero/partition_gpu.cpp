@@ -1,22 +1,30 @@
 #include "../parallel/backend.h"
 #include "../parallel/device_check.h"
 #include "partition_gpu.h"
+#include "mpi_calibration.h"
+#include "partition_transfers.h"
 #include "../bc/sem/inlets.h"
 #include "../residual/boundary_flux_failure.h"
 #include "../reconstruction/device_stencil.h"
-#include "../parallel/upload_compact.h"
-#ifdef AERO_HAS_VISCOSITY
+#include "../parallel/update_compact.h"
 #include "../parallel/device_work.h"
-#endif
 #include "rank_gpu.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <iostream>
 #include <set>
 
 namespace aero {
+// Оба прохода раскладки используют один план. При проверке лимита памяти
+// storage_ только считает байты и не выделяет массивы на карте.
+void PartitionGpu::layout_transfers(PartitionTransfers& plan) {
+    plan.layout_gpu(storage_);
+}
+
 namespace {
 // Преобразует ошибку GPU в исключение с контекстом MPI-подобласти.
 void gpu_check(aero::gpu::Status status) {
@@ -27,22 +35,12 @@ void gpu_check(aero::gpu::Status status) {
 // Геометрия и данные уже на устройстве, поэтому время обменов в замер не входит.
 double PartitionGpu::measure_flux_rate(ResidualOptions options, std::size_t count, MeshIndex budget) {
     PartitionGpu sample;
-    std::vector<residual_detail::Surface> faces(count);
-    std::vector<double> state(5 * count);
-    for (std::size_t i = 0; i < count; ++i) {
-        faces[i] = {i, (i + 1) % count, 0, {1, 0, 0}, 1, true, 0};
-        state[5 * i] = 1 + .001 * static_cast<double>(i % 31);
-        state[5 * i + 1] = .125;
-        state[5 * i + 4] = 2.5;
-    }
-    residual_detail::FaceBatch batch{};
-    batch.geometry.dim = 3;
-    batch.geometry.options = options;
-    batch.geometry.nodes = batch.geometry.edges = batch.geometry.faces = batch.count = count;
+    FluxProbe probe(options,count);
+    auto& batch=probe.batch;
     // Размечает очередной набор массивов в общем буфере GPU.
     const auto layout = [&] {
-        batch.geometry.surfaces = sample.storage_.upload(faces);
-        batch.state = sample.storage_.upload(state);
+        batch.geometry.surfaces = sample.storage_.upload(probe.faces);
+        batch.state = sample.storage_.upload(probe.state);
         batch.flux = sample.storage_.allocate<EulerFluxResult>(count);
         sample.grid_.bad = sample.storage_.allocate<residual_detail::Index>(1);
     };
@@ -54,57 +52,10 @@ double PartitionGpu::measure_flux_rate(ResidualOptions options, std::size_t coun
     layout();
     check(aero::gpu::fill_async(sample.grid_.bad, 0xff, sizeof(*sample.grid_.bad), nullptr));
     // Запускает измеряемое вычислительное ядро на выбранном GPU.
-    const auto launch = [&] { residual_detail::gpu_face_fluxes(batch, sample.grid_.bad, nullptr); };
-    launch();
-    gpu_check(aero::gpu::wait(nullptr));
-    std::array<double, 5> seconds;
-    constexpr unsigned repeats = 8;
-    for (double& elapsed : seconds) {
-        const auto start = std::chrono::steady_clock::now();
-        for (unsigned i = 0; i < repeats; ++i)
-            launch();
-        gpu_check(aero::gpu::wait(nullptr));
-        elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    }
+    const auto launch = [&] { device_work::check(device_work::aero_device_flux_probe(batch,sample.grid_.bad)); };
+    const auto rate=probe.speed(launch,[]{gpu_check(aero::gpu::wait(nullptr));});
     sample.check_kernel("calibration");
-    std::sort(seconds.begin(), seconds.end());
-    const double rate = static_cast<double>(count * repeats) / seconds[seconds.size() / 2];
-    if (!(rate > 0 && std::isfinite(rate)))
-        throw std::runtime_error("GPU calibration: invalid elapsed time");
     return rate;
-}
-// Измеряет скорость вычисления потоков для балансировки работы GPU.
-std::vector<double> PartitionGpu::measure_weights(const Processes& world, ResidualOptions options,
-                                                  MeshIndex budget) {
-    std::vector<double> rates;
-    double rate = 0;
-    world.local([&] { rates.resize(world.size, 1); });
-    // Сравниваем одинаковые объёмы работы, даже если на одном процессе доступно мало памяти.
-    constexpr MeshIndex bytes_per_face =
-        sizeof(residual_detail::Surface) + 5 * sizeof(double) + sizeof(EulerFluxResult);
-    const MeshIndex capacity = budget > 1024 ? (budget - 1024) / bytes_per_face : 0;
-    auto count =
-        static_cast<std::size_t>(world.minimum(static_cast<double>(std::min<MeshIndex>(32768, capacity))));
-    for (; count; count /= 2) {
-        world.local([&] { rate = measure_flux_rate(options, count, budget); });
-        if (world.minimum(rate) > 0)
-            break;
-    }
-    if (!count) {
-        if (!world.rank)
-            std::cout << "MPI GPU calibration: insufficient workspace, using equal weights\n";
-        return rates;
-    }
-    world.allgather(&rate, 1, rates.data());
-    const double fastest = *std::max_element(rates.begin(), rates.end());
-    for (int rank = 0; rank < world.size; ++rank) {
-        const double weight = rates[rank] / fastest;
-        if (!world.rank)
-            std::cout << "MPI GPU calibration: rank " << rank << " faces_per_s " << rates[rank] << " weight "
-                      << weight << " sample_faces " << count << '\n';
-        rates[rank] = weight;
-    }
-    return rates;
 }
 // Раскладка карт общая для солвера и постпроцессора FW-H.
 void select_partition_gpu(const Processes& world, const std::vector<int>& devices) {
@@ -145,9 +96,7 @@ void PartitionGpu::layout(residual_detail::Geometry g,
                           const double* volumes, std::size_t state_nodes, bool compact_buffer,
                           bool whole_mesh, sem::Inlets& inlets) {
     const auto cache_start=storage_.used;
-#ifdef AERO_HAS_TURBULENCE
     grid_.filtered_gas=nullptr;
-#endif
     const bool cache_normals=g.packed.state_nodes!=0;
     if (compact_gas_cache_) g.packed.state_nodes=state_nodes;
     g.packed.gas = storage_.allocate<EulerState>(g.packed.state_nodes);
@@ -177,7 +126,6 @@ void PartitionGpu::layout(residual_detail::Geometry g,
         g.options.variables==ResidualVariables::CharacteristicFlux);
     reconstruction_bytes_=storage_.used-reconstruction_start;
     if (storage_.base) compact_slopes_=CompactSlopes{};
-#ifdef AERO_HAS_VISCOSITY
     if (aes_) {
         viscosity::FlowScratch fields{};
         if (aes_->uses_implicit_coordinates()) {
@@ -188,7 +136,7 @@ void PartitionGpu::layout(residual_detail::Geometry g,
         viscous_grid_ = aes_->upload(storage_,state_nodes,aes_->uses_implicit_coordinates() ? &fields : nullptr);
         g.options.diffusion = viscous_grid_.rows;
         g.options.wall = storage_.upload(aes_->wall);
-#ifdef AERO_HAS_TURBULENCE
+        g.options.motion.thermal=storage_.upload(aes_->thermal);
         viscous_grid_.no_slip=g.options.wall;
         viscous_grid_.node_scale.graph={g.surfaces,g.incidence,g.offsets};
         viscous_grid_.node_scale.volume=grid_.volumes;
@@ -196,17 +144,13 @@ void PartitionGpu::layout(residual_detail::Geometry g,
         // измениться при обмене, поэтому там материал готовится после обмена.
         if (whole_mesh && g.packed.state_nodes && g.packed.state_nodes==owned.size())
             grid_.filtered_gas=storage_.allocate(1,&viscous_grid_);
-#endif
     }
-#endif
     grid_.geometry = g;
     grid_.computed = whole_mesh ? nullptr : storage_.upload(computed);
     grid_.owned = whole_mesh ? nullptr : storage_.upload(owned);
     grid_.computed_count = computed.size();
     grid_.owned_count = owned.size();
-#ifdef AERO_HAS_VISCOSITY
     if (!aes_ || !aes_->uses_implicit_coordinates())
-#endif
         grid_.flux = storage_.allocate<EulerFluxResult>(g.faces);
     const unsigned width = g.dim + 2;
     if (state_nodes > std::numeric_limits<std::size_t>::max() / width)
@@ -233,7 +177,7 @@ bool PartitionGpu::reserve(GpuMemoryFit& fit, MeshIndex implicit_bytes, MeshInde
     fit.cache_bytes=cache_bytes_;
     fit.implicit_bytes=implicit_bytes;
     fit.coarse_bytes=coarse_bytes;
-    fit.required = partition_bytes(partition_bytes(storage_.used, 1, implicit_bytes),1,coarse_bytes);
+    fit.required = fit.total_bytes();
     if (fit.required > fit.budget)
         return false;
     void* memory = nullptr;
@@ -267,13 +211,11 @@ void PartitionGpu::upload_state(const std::vector<double>& state, const std::vec
         throw std::logic_error("GPU layout changed after reservation");
     if (grid_.geometry.packed.normals)
         residual_detail::gpu_prepare_face_normals(grid_.geometry);
-#ifdef AERO_HAS_VISCOSITY
     if (viscous_grid_.affine_cells && viscous_grid_.tetra.cells)
         std::cout << "GPU AES: affine cells " << viscous_grid_.affine_cells
                   << " of " << viscous_grid_.cell_count << std::endl;
     if (viscous_grid_.tetra.cached_cells)
         device_work::check(device_work::aero_device_prepare_tetra_volumes(viscous_grid_));
-#endif
     if (!state.empty()) {
         check(aero::gpu::copy(grid_.state, state.data(), state.size() * sizeof(double), aero::gpu::Copy::ToDevice));
         upload_boundary_initial(initial);
@@ -304,6 +246,22 @@ void PartitionGpu::check_kernel(const char* phase, bool checking_flux) {
     } else {
         check(aero::gpu::copy(&bad, grid_.bad, sizeof(bad), aero::gpu::Copy::ToHost));
     }
+#ifdef AERO_HAS_ROTATION
+    // В одной очереди минимальный код соответствует первому отказавшему ядру,
+    // а внутри него — наименьшему индексу. Порядок диапазонов повторяет порядок
+    // запуска SSPRK3 после проверки первых потоков, до принятия шага.
+    if (grid_.stage_offset) {
+        grid_.stage_offset=0;
+        if (bad!=~partition_detail::Index(0)) {
+            bad%=grid_.owned_count+grid_.geometry.faces;
+            if (bad>=grid_.owned_count) {
+                bad-=grid_.owned_count;
+                checking_flux=true;
+                phase="flux";
+            }
+        }
+    }
+#endif
     if (bad != ~partition_detail::Index(0)) {
         // Пробное поле предиктора может быть отклонено. Следующая проверка
         // должна видеть ошибки нового запуска, поэтому сбрасываем отметку после чтения.
@@ -316,19 +274,7 @@ void PartitionGpu::check_kernel(const char* phase, bool checking_flux) {
 }
 // Обновляет геометрию площадок в памяти GPU.
 void PartitionGpu::update_surfaces(const std::vector<residual_detail::Surface>& surfaces) {
-    if (surfaces.empty()) return;
-    const auto& target=grid_.geometry.surfaces;
-    if (target.narrow) {
-        std::vector<residual_detail::Surface32> packed(surfaces.size());
-        parallel_for(surfaces.size(),[&](std::size_t i) {
-            if (!residual_detail::Surface32::fits(surfaces[i]))
-                throw std::logic_error("Updated surface exceeds compact index range");
-            packed[i]=residual_detail::Surface32::pack(surfaces[i]);
-        });
-        check(gpu::copy(const_cast<residual_detail::Surface32*>(target.narrow),packed.data(),
-                       packed.size()*sizeof(packed[0]),gpu::Copy::ToDevice));
-    } else check(gpu::copy(const_cast<residual_detail::Surface*>(target.wide),
-                          surfaces.data(),surfaces.size()*sizeof(surfaces[0]),gpu::Copy::ToDevice));
+    check(update_records(grid_.geometry.surfaces,0,surfaces.size(),surfaces.data()));
 }
 // Собирает представление данных для обработки площадок на GPU.
 residual_detail::FaceBatch PartitionGpu::face_batch() const {
@@ -350,24 +296,32 @@ void PartitionGpu::set_flux_options(const ResidualOptions& options) {
 void PartitionGpu::fluxes(const residual_detail::FaceBatch& batch) {
     residual_detail::gpu_face_fluxes(batch, grid_.bad, nullptr);
 }
-#ifdef AERO_HAS_VISCOSITY
+// Вычисляет вязкую часть потоков выбранной стадии и при необходимости собирает ограничение CFL.
 void PartitionGpu::viscous_fluxes(viscosity::Evaluation phase,bool collect_cfl) {
-#ifdef AERO_HAS_TURBULENCE
     if (phase == viscosity::Evaluation::Full && stage_material_current())
         phase = viscosity::Evaluation::CurrentMaterial;
-#endif
     auto stage=viscous_grid_;
     stage.collect_cfl=collect_cfl;
     device_work::check(device_work::aero_device_viscosity(stage,grid_.state,grid_.geometry.packed.gas,phase));
 }
-#endif
 // Выполняет явную стадию собственных узлов и проверяет допустимость результата.
-void PartitionGpu::update(explicit_detail::Stage stage, double dt, bool save_original, bool backup_ready) {
+void PartitionGpu::update(explicit_detail::Stage stage, double dt, bool save_original, bool backup_ready, bool last) {
     if (grid_.failed_count) reset_failed_count();
     const auto save = partition_detail::stage_save(save_original, grid_.original, backup_ready ? accepted_state_ : nullptr);
     partition_detail::update(grid_, stage, dt, save);
-    check_kernel("invalid stage state");
     gas_current_ = !grid_.owned;
+#ifdef AERO_HAS_ROTATION
+    // К моменту чтения итогового статуса стандартная очередь уже выполнила
+    // все пять ядер (три обновления и два пакета потоков). На MPI-разделе
+    // статус нужен до halo, при стабилизации — до решения об откате.
+    if (!last && grid_.spin.omega!=0. && !grid_.owned && !grid_.failed_count) {
+        grid_.stage_offset+=grid_.owned_count+grid_.geometry.faces;
+        return;
+    }
+#else
+    (void)last;
+#endif
+    check_kernel("invalid stage state");
 }
 // Сохраняет поле перед попыткой шага или восстанавливает его после отказа.
 void PartitionGpu::copy_backup(std::size_t count, bool restore) {
@@ -409,17 +363,27 @@ void PartitionGpu::download_owned(std::vector<double>& compact) const {
     }
     check(gpu::copy(compact.data(), source, compact.size()*sizeof(double), gpu::Copy::ToHost));
 }
-// Раскладывает компактный вектор собственных узлов в полную нумерацию подобласти.
-double* PartitionGpu::expand_owned(const double* compact) const {
-    partition_detail::transfer({grid_.geometry.components(), krylov_input_, nullptr}, grid_.owned,
-                               grid_.owned_count, compact, nullptr);
-    return krylov_input_;
-}
 // Копирует текущее поле с GPU в CPU-вектор.
 void PartitionGpu::download(std::vector<double>& state) const {
     if (!state.empty())
         check(aero::gpu::copy(state.data(), grid_.state, state.size() * sizeof(double), aero::gpu::Copy::ToHost));
 }
+// Не пишем в stderr в момент первой выборки датчиков. При перенаправлении потока
+// приёмник может задержать следующий шаг. За весь срок жизни раздела нужен один итог.
+PartitionGpu::~PartitionGpu() {
+    if (late_bytes_ && std::getenv("AERO_GPU_MEMORY_TRACE"))
+        std::fprintf(stderr, "GPU partition extra: %zu bytes\n", late_bytes_);
+}
+
+// Добавляет историю невязки при включении адаптации через control.txt.
+double* PartitionGpu::allocate_rate_history(MeshIndex count) {
+    gpu::checked(gpu::current(&late_arrays_.device));
+    auto* history = late_arrays_.allocate<double>(count);
+    record_late_allocation(count * sizeof(double));
+    return history;
+}
+
+// Размещает индексы и один буфер, общий для всех расписаний.
 void PartitionGpu::prepare_surface_readback(std::vector<MeshIndex> slots) {
     if (slots.empty()) return;
     check(gpu::current(&late_arrays_.device));
@@ -435,48 +399,22 @@ void PartitionGpu::prepare_surface_readback(std::vector<MeshIndex> slots) {
         return; // Рабочее поле решателя уже размещено. Для вывода используем штатную выгрузку.
     }
     check(status);
+    record_late_allocation(count*record);
     auto* indices=static_cast<MeshIndex*>(storage);
     check(gpu::copy(indices,surface_slots_.data(),count*sizeof(*indices),gpu::Copy::ToDevice));
     surface_indices_=indices;
     surface_buffer_=reinterpret_cast<double*>(indices+count);
     surface_host_.resize(width*count);
 }
-void PartitionGpu::download_surface(std::vector<double>& state) {
-    if (surface_slots_.empty()) return;
+// Для шага с одними датчиками достаточно короткого префикса списка.
+void PartitionGpu::download_surface(std::vector<double>& state, std::size_t limit) {
+    const auto count=std::min(limit,surface_slots_.size());
+    if (!count) return;
     if (!surface_indices_) { download(state); return; }
     const unsigned width=grid_.geometry.components();
-    partition_detail::transfer({width,grid_.state,nullptr},surface_indices_,surface_slots_.size(),nullptr,surface_buffer_);
-    check(gpu::copy(surface_host_.data(),surface_buffer_,surface_host_.size()*sizeof(double),gpu::Copy::ToHost));
-    for (size_t i=0;i<surface_slots_.size();++i)
+    partition_detail::transfer({width,grid_.state,nullptr},surface_indices_,count,nullptr,surface_buffer_);
+    check(gpu::copy(surface_host_.data(),surface_buffer_,count*width*sizeof(double),gpu::Copy::ToHost));
+    for (size_t i=0;i<count;++i)
         std::copy_n(surface_host_.data()+i*width,width,state.data()+surface_slots_[i]*width);
-}
-// Загружает индексы отправки и приёма и готовит буферы одного соседа.
-PartitionGpu::Peer PartitionGpu::prepare(const std::vector<MeshIndex>& out, const std::vector<MeshIndex>& in,
-                                         unsigned stride) {
-    Peer peer;
-    peer.out = storage_.upload(out);
-    peer.in = storage_.upload(in);
-    peer.buffer = storage_.allocate<double>(std::max(out.size(), in.size()) * stride);
-    return peer;
-}
-// Упаковывает или распаковывает записи поля для обмена с соседом.
-void PartitionGpu::exchange(const Peer& peer, DoubleExchange::Buffer records, double* mapped, partition_detail::RecordField field,
-                            bool pack) {
-    if (!records.count)
-        return;
-    const auto count = records.count / field.stride();
-    const auto bytes = records.count * sizeof(double);
-    // Для короткого сообщения ядро упаковки может напрямую обратиться к закреплённой памяти.
-    if (mapped && bytes <= 128) {
-        partition_detail::transfer(field, pack ? peer.out : peer.in, count, pack ? nullptr : mapped, pack ? mapped : nullptr);
-        return;
-    }
-    if (pack) {
-        partition_detail::transfer(field, peer.out, count, nullptr, peer.buffer);
-        check(aero::gpu::copy_async(records.data, peer.buffer, bytes, aero::gpu::Copy::ToHost, nullptr));
-    } else {
-        check(aero::gpu::copy_async(peer.buffer, records.data, bytes, aero::gpu::Copy::ToDevice, nullptr));
-        partition_detail::transfer(field, peer.in, count, peer.buffer, nullptr);
-    }
 }
 }

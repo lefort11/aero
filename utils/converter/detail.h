@@ -1,11 +1,26 @@
 #ifndef AERO_CONVERTER_DETAIL_H
 #define AERO_CONVERTER_DETAIL_H
 #include "converter.h"
+#include <cstdint>
+#include <limits>
 #include <map>
 #include <vector>
 namespace aero {
 namespace converter {
 namespace detail {
+// Преобразует непустой десятичный токен text в n. Возвращает false при
+// переполнении или постороннем знаке. Формат файла определяет диагностику.
+inline bool decimal_id(const std::string& text,std::uint64_t& n) {
+    n=0;
+    for (char c:text) {
+        if (c<'0' || c>'9' ||
+            n>(std::numeric_limits<std::uint64_t>::max()-static_cast<unsigned>(c-'0'))/10)
+            return false;
+        n=n*10+static_cast<unsigned>(c-'0');
+    }
+    return !text.empty();
+}
+
 typedef std::vector<MeshIndex> Nodes;
 typedef std::vector<Nodes> Faces;
 // Промежуточная запись элемента из файла, до перевода ссылок в нумерацию выходной сетки.

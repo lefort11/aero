@@ -33,6 +33,31 @@ void table_example() {
     auto previous = current;
     previous[3] = 4.49;
     previous[7] = 10.02;
+    // У модального решателя уже есть оба слоя. Поузловая сводка без снимка
+    // всего поля должна давать те же интегралы и изменения, что и Report.
+    FlowSummary direct;
+    for (std::size_t i=0;i<2;++i) {
+        direct.add_node(2,current.data()+4*i,1.4,i,{},volumes[i],previous[4*i+3]);
+        direct.volume+=volumes[i];
+    }
+    Report standard(1,1.4,2,2,volumes);
+    standard.capture(1,previous);
+    const auto reference=standard.measure(1,current);
+    require(direct.volume==reference.volume && direct.rate_scale==reference.rate_scale &&
+            direct.scaled_squares==reference.scaled_squares,"direct report energy");
+    // После отдельного шага SA допуск может остаться недостигнутым при 2 из 4 поправок.
+    ReportDetails details;
+    details.iterations=2;
+    details.max_iterations=4;
+    details.newton_residual=.01;
+    details.newton_tol=.001;
+    std::ostringstream stopped;
+    write_flow_summary(direct,1,.1,.5,.1,2,stopped,details);
+    require(stopped.str().find("[TOLERANCE NOT MET]")!=std::string::npos,"early Newton stop");
+    for (unsigned k=0;k<5;++k)
+        require(direct.field[k].integral==reference.field[k].integral &&
+                direct.field[k].low==reference.field[k].low && direct.field[k].high==reference.field[k].high,
+                "direct report fields");
     std::ostringstream out;
     Report report(100, 1.4, 2, 2, volumes);
     for (unsigned step = 0; step < 100; ++step) {

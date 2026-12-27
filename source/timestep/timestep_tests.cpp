@@ -3,7 +3,7 @@
 #include "../../tests/test_checks.h"
 #include "../bc/periodic.h"
 #include "../explicit/explicit.h"
-#include "../eulersolver/lax_friedrichs.h"
+#include "../riemannsolver/lax_friedrichs.h"
 
 #include <cmath>
 #include <iostream>

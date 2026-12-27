@@ -7,9 +7,37 @@
 #include "../parallel/device_api.h"
 #endif
 
+// Сопоставляет локальное обновление с полной раскраской трёх блоков.
+// Меняются оба стыка, включая удаление последней зависимости от раннего
+// блока и появление новых внешних узлов. Проверяем также каскад вдоль цепочки.
+static void check_sliding_colors() {
+    using namespace aero;
+    using namespace implicit;
+    const std::vector<MeshIndex> limits{0,6,6,13,22};
+    CsgsColors cache;
+    cache.blocks=&limits;
+    for (unsigned phase=0;phase<32;++phase) {
+        std::vector<MeshIndex> rows{0},columns;
+        for (MeshIndex node=0;node<22;++node) {
+            if (node==4 || node==12) continue; // Столбцы MPI без своих строк.
+            columns.push_back(node);
+            if (node==6 && phase%3) columns.push_back(phase%5);
+            if (node==15 && phase%4) columns.push_back(6+phase%6);
+            if (node!=0 && node!=6 && node!=13) columns.push_back(node-1);
+            if (node!=5 && node!=12 && node!=21) columns.push_back(node+1);
+            if (node==1 || node==10) columns.push_back(22+phase%2);
+            rows.push_back(columns.size());
+        }
+        CsgsOrder fresh(24,rows,columns,true,1),updated(24,rows,columns,true,1,&cache);
+        aero_test::require(fresh.offsets==updated.offsets && fresh.sequence==updated.sequence &&
+                           fresh.position==updated.position,"incremental CSGS differs from full coloring");
+    }
+}
+
 // Перестановка внутри цвета сокращает заполнители, сохраняя все зависимости
 // и 32-полосное чтение коэффициентов. Степени чередуются в исходной нумерации.
 void test_csgs_padding() {
+    check_sliding_colors();
     using namespace aero;
     using namespace implicit;
     const MeshIndex centers=256;

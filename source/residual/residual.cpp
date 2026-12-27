@@ -1,4 +1,8 @@
+#include "../cv/mesh_geometry.h"
 #include "face_execution.h"
+#ifdef AERO_HAS_ROTATION
+#include "../rotation/execution.h"
+#endif
 #include "flux_cfl.h"
 #include "boundary_flux_failure.h"
 #include "../bc/profile.h"
@@ -15,6 +19,7 @@
 
 namespace aero {
 using namespace residual_detail;
+// Возвращает шаг по ограничению CFL, полученному при вычислении потоков.
 double residual_detail::flux_cfl_result(CflStep limit, const MeshIndex* global_ids) {
     if (limit.dt < 0)
         throw std::domain_error("Invalid CFL at node " +
@@ -52,7 +57,7 @@ void residual_detail::validate_linear_walls(const Geometry& g) {
     const double tolerance = 64 * std::numeric_limits<double>::epsilon() * speed_scale;
     for (Index f = g.edges; f < g.faces; ++f) {
         const auto& wall = g.surfaces[f];
-        if (!solid_wall(g.patches.by_patch[wall.patch].type())) continue;
+        if (!impermeable(g.patches.by_patch[wall.patch].type())) continue;
         const double un = euler_detail::dot(g.dim, background.velocity, wall.area) / wall.measure;
         if (std::fabs(un) > tolerance)
             throw std::invalid_argument("linear.txt: background velocity must be tangent to a stationary wall");
@@ -121,10 +126,16 @@ void launch_residual(Geometry, const double*, const double*, EulerFluxResult*, d
 
 // Вычисляет тот же пакет, что и точка входа GPU. Для отчёта об ошибке
 // локальную площадку MPI связываем с глобальным номером узла на хосте.
-void residual_detail::cpu_face_fluxes(const FaceBatch& batch, const MeshIndex* global_nodes) {
+void residual_detail::cpu_face_fluxes(const FaceBatch& batch, const MeshIndex* global_nodes, const rotation::Faces* motion) {
     host_parallel::ensure_runtime();
     Index bad = ~Index(0);
-    compute_flux_batch(host_parallel::Execution(), batch, &bad);
+#ifdef AERO_HAS_ROTATION
+    if (motion) rotation::compute_fluxes(host_parallel::Execution(),batch,*motion,&bad);
+    else
+#else
+    (void)motion;
+#endif
+        compute_flux_batch(host_parallel::Execution(), batch, &bad);
     if (bad == ~Index(0)) return;
     if (batch.is_boundary(bad)) throw BoundaryFluxFailure(bad);
     if (global_nodes)
@@ -283,9 +294,7 @@ SpatialResidual::SpatialResidual(MeshView mesh, CvView cv, ReconstructionStencil
                                  const BoundaryPatches& patches, ResidualOptions options, int device,
                                  const ResidualFrame& frame)
     : p_(new Impl(std::move(stencil), device)) {
-    if (cv.dimension != mesh.dimension || cv.edge_count != mesh.edge_count ||
-        cv.node_count != mesh.node_count ||
-        (cv.edge_count && (!mesh.edge_begin || !mesh.edge_end || !cv.edge_areas)))
+    if (!compatible_geometry(mesh,cv))
         throw std::invalid_argument("residual: incompatible mesh and control volumes");
     p_->prepare(
         cv.dimension, cv.node_count, cv.edge_count, cv.boundary_count, cv.boundary,

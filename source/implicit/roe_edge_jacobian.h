@@ -1,7 +1,7 @@
 #ifndef AERO_IMPLICIT_ROE_EDGE_JACOBIAN_H
 #define AERO_IMPLICIT_ROE_EDGE_JACOBIAN_H
 #include "edge_jacobian.h"
-#include "../eulersolver/characteristic.h"
+#include "../riemannsolver/characteristic.h"
 
 namespace aero {
 namespace implicit {
@@ -21,9 +21,9 @@ AERO_HOST_DEVICE inline double modulus_derivative(double lambda,double width,dou
 AERO_HOST_DEVICE inline bool differentiate_side(const euler_detail::FaceStates& face, const EulerState& side,
                                                 const euler_detail::RoeAverage& mean, const double* n,
                                                 const double* jump, const double* wave, double weight,
-                                                double jump_sign, double area, bool frozen, double* block,double entropy_fix) {
+                                                double jump_sign, double area, bool frozen, double* block,double entropy_fix,double wn) {
     const unsigned d = face.dimension, energy = d + 1, width = d + 2;
-    const double c = mean.sound_speed, un = mean.normal_speed, ic = 1. / c;
+    const double c = mean.sound_speed, un = mean.normal_speed-wn, ic = 1. / c;
     const double side_un = euler_detail::dot(d, side.velocity, n);
     const double entropy_width = entropy_fix * c;
     const double transport = euler_detail::harten_modulus(un, entropy_width);
@@ -35,7 +35,7 @@ AERO_HOST_DEVICE inline bool differentiate_side(const euler_detail::FaceStates& 
         if (face.upw_coeff == 0.) {
             // Центральный поток состоит только из полусуммы физических потоков.
             for (unsigned row = 0; row < width; ++row) {
-                block[row * width + col] = .5 * area * column.flux(row, side, n, side_un);
+                block[row * width + col] = .5 * area * (column.flux(row, side, n, side_un) - (row == col ? wn : 0.));
                 if (!euler_detail::finite(block[row * width + col])) return false;
             }
             continue;
@@ -76,14 +76,14 @@ AERO_HOST_DEVICE inline bool differentiate_side(const euler_detail::FaceStates& 
             double minus, plus;
             mean.acoustic_row(row, d, n, minus, plus);
             const double center = row == 0 ? 0. : row == energy ? dh : dv[row - 1];
-            const double shift = row == 0 ? 0. : row == energy ? dc * un + c * dun : dc * n[row - 1];
+            const double shift = row == 0 ? 0. : row == energy ? dc * mean.normal_speed + c * dun : dc * n[row - 1];
             const double derivative = transport * unit[row] + dt * jump[row] +
                                       minus * (acoustic[0] * strength[0] + dminus * wave[0]) +
                                       plus * (acoustic[1] * strength[energy] + dplus * wave[energy]) +
                                       (center - shift) * acoustic[0] * wave[0] +
                                       (center + shift) * acoustic[1] * wave[energy];
             double& entry = block[row * width + col];
-            entry = .5 * area * (column.flux(row, side, n, side_un) - face.upw_coeff * derivative);
+            entry = .5 * area * (column.flux(row, side, n, side_un) - (row == col ? wn : 0.) - face.upw_coeff * derivative);
             if (!euler_detail::finite(entry)) return false;
         }
     }
@@ -91,10 +91,12 @@ AERO_HOST_DEVICE inline bool differentiate_side(const euler_detail::FaceStates& 
 }
 }
 
+// В ALE скорость сетки wn сдвигает только собственные значения. В собственных
+// векторах, включая строку энергии и её производную, скорость остаётся абсолютной.
 // Оба блока относятся к одному ориентированному потоку через ребро.
 // Сборщик распределит их между двумя строками матрицы с противоположными знаками.
 AERO_HOST_DEVICE inline bool roe_edge_jacobian(const euler_detail::FaceStates& face, double area,
-                                               EdgeFluxJacobian& result, bool frozen = false,double entropy_fix=0.) {
+                                               EdgeFluxJacobian& result, bool frozen = false,double entropy_fix=0., double wn=0.) {
     euler_detail::InterfaceGas gas;
     if (!edge_detail::read_states(face, area, gas)) return false;
     euler_detail::RoeAverage mean;
@@ -113,7 +115,7 @@ AERO_HOST_DEVICE inline bool roe_edge_jacobian(const euler_detail::FaceStates& f
         double* block = k ? blocks.right : blocks.left;
         const double weight = side.density_root / (gas.left.density_root + gas.right.density_root);
         if (!roe_jacobian_detail::differentiate_side(face, side, mean, gas.normal, jump, wave, weight,
-                                                     k ? 1. : -1., area, frozen, block,entropy_fix))
+                                                     k ? 1. : -1., area, frozen, block,entropy_fix,wn))
             return false;
     }
     result = blocks;

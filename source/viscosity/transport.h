@@ -3,13 +3,10 @@
 #include "affine_hex.h"
 #include "volume_coordinates.h"
 #include "mean_area.h"
-#include "../parallel/modules.h"
-#ifdef AERO_HAS_TURBULENCE
 #include "../turbulence/sa.h"
 #include "../turbulence/nodal_filter.h"
 #include "../turbulence/hex_filter.h"
 #include "../turbulence/subgrid/node_scale.h"
-#endif
 
 namespace aero {
 namespace viscosity {
@@ -27,14 +24,12 @@ struct EvaluationPlan {
 
     // Выбирает нужные стадии вязкого вычисления по запрошенному режиму.
     explicit EvaluationPlan(Evaluation phase) {
-#ifdef AERO_HAS_TURBULENCE
         if (phase==Evaluation::DdesGasOnly) return;
         if (phase==Evaluation::LesClosure || phase==Evaluation::FilterOnly) {
             filter=true;
             return;
         }
         sa_material=phase==Evaluation::AfterSaUpdate || phase==Evaluation::AfterSaFixedGas;
-#endif
         cell_material=phase!=Evaluation::RowsOnly;
         rows=phase!=Evaluation::BeforeSaIterations;
         reuse_gradients=phase==Evaluation::AfterSaFixedGas;
@@ -44,12 +39,8 @@ struct EvaluationPlan {
     void execute(const Grid& grid, bool update_gas, const Gas& gas, const Filter& evaluate_filter,
                  const Sa& update_sa, const Material& material, const Rows& assemble_rows) const {
         if (update_gas) gas();
-#ifdef AERO_HAS_TURBULENCE
         if (filter && !grid.skip_ddes_filter) evaluate_filter();
         if (sa_material) update_sa();
-#else
-        (void)grid; (void)evaluate_filter; (void)update_sa;
-#endif
         if (cell_material) material();
         if (rows) assemble_rows(reuse_gradients);
     }
@@ -63,9 +54,7 @@ struct Gas {
 // Осреднённые коэффициенты переноса и взвешенная вязкостью скорость элемента.
 struct Material {
     double mu, mu_velocity[3]; // Средние по вершинам исходного элемента, формула (48).
-#ifdef AERO_HAS_TURBULENCE
     double extra_heat; // Разность коэффициентов тепла и импульса при разных Pr и Pr_t.
-#endif
     // Напряжения дают поток импульса, а их работа и теплопроводность — поток энергии.
     AERO_HOST_DEVICE void add_flux(unsigned dim, const Gradient& gradient, double* flux) const {
         add_components(dim,gradient,flux+1,flux[dim+1]);
@@ -75,9 +64,7 @@ struct Material {
     AERO_HOST_DEVICE void add_components(unsigned dim,const Gradient& gradient,
                                          double* momentum,double& energy) const {
         double heat = mu;
-#ifdef AERO_HAS_TURBULENCE
         heat += extra_heat;
-#endif
         energy += heat * gradient.heat;
         // Три места соответствуют вместимости вектора. Число активных
         // компонент всегда читается из сетки, один и тот же цикл для всех задач.
@@ -92,7 +79,6 @@ struct Row {
     // Вязкие вклады в уравнения газа и оценка ограничения CFL.
     double residual[5], cfl_rate;
 
-#ifdef AERO_HAS_TURBULENCE
     // До сборки невязки строка свободна. Кладём рядом шесть исходных множителей
     // для осреднения по элементам. Порядок операций с ними остаётся прежним.
     AERO_HOST_DEVICE void store_material(unsigned dim,const Gas& point,double eddy_mu) {
@@ -111,7 +97,6 @@ struct Row {
     }
     // Временное значение до записи оценки шага в эту же строку.
     AERO_HOST_DEVICE double material_eddy_mu() const { return cfl_rate; }
-#endif
 };
 // В компактном неявном расчёте газ и вязкие строки занимают соседние части
 // буфера потоков. Между сборками этот же участок используется решателем СЛАУ.
@@ -125,6 +110,13 @@ struct FlowScratch {
 struct Law {
     // Показатель адиабаты, температурный масштаб, обратное число Рейнольдса, число Прандтля и параметр Сазерленда.
     double gamma, temperature_scale, inverse_reynolds, prandtl, sutherland_ratio;
+    // Заполняет данные переноса из раскодированного состояния объёма или следа на грани.
+    AERO_HOST_DEVICE void fill(unsigned dim,const EulerState& primitive,Gas& value) const {
+        value.density = primitive.density;
+        value.pressure_over_density = primitive.pressure / primitive.density;
+        value.mu = dynamic_viscosity(value.pressure_over_density);
+        for (unsigned k = 0; k < dim; ++k) value.velocity[k] = primitive.velocity[k];
+    }
     // Масштабы: rho_inf = U_inf = 1. При T = T_inf получаем mu = 1/Re для обоих законов.
     AERO_HOST_DEVICE double dynamic_viscosity(double p_over_rho) const {
         const double theta = temperature_scale * p_over_rho;
@@ -164,7 +156,6 @@ struct Operator {
     unsigned dim;
     // Параметры молекулярного переноса.
     Law law;
-#ifdef AERO_HAS_TURBULENCE
     // Состояние рабочего уравнения SA.
     turbulence::View sa;
     // Параметры подсеточной модели.
@@ -402,7 +393,6 @@ struct Operator {
         return {offsets,incidence,les_volumes,cell_gradient_norm,samples,no_slip,
                 eddy_nu,(skip_ddes_filter || node_scale.active) ? nullptr : sa.ddes,les,c_des,fixed_ddes_length};
     }
-#endif
     // Размеры узловых, элементных и рабочих таблиц оператора.
     MeshIndex node_count, cell_count, row_count, vertex_count, neighbour_count;
     // Представление геометрии ячеек.
@@ -426,7 +416,6 @@ struct Operator {
     // Рабочие строки невязки и оценки CFL.
     Row* rows;
 
-#ifdef AERO_HAS_TURBULENCE
     // На вершину приходится несколько элементов. Функцию демпфирования вычисляем
     // один раз по текущему полю SA. Материал всех соседних элементов читает результат.
     AERO_HOST_DEVICE void cache_material(MeshIndex node,double turbulent_mu,double pr_ratio,double scalar) const {
@@ -511,13 +500,10 @@ struct Operator {
         sa.nodal_material[node]=properties;
         if (material_nodes) cache_material(node,properties.eddy_mu,sa.pr_ratio,g.mu+rho_w);
     }
-#endif
     // Определяет, требуется ли подготовка узлового газа для выбранной фазы.
     AERO_HOST_DEVICE bool needs_gas(Evaluation phase) const {
-#ifdef AERO_HAS_TURBULENCE
         // Перед вязким потоком LES уже декодировала это состояние для расчёта ν_t.
         if (computes_les()) return phase==Evaluation::LesClosure || phase==Evaluation::DdesGasOnly;
-#endif
         return phase==Evaluation::Full || phase==Evaluation::BeforeSaIterations;
     }
     // При наличии готового газа используем давление и скорости, уже вычисленные для
@@ -533,13 +519,8 @@ struct Operator {
             value.mu = HUGE_VAL;
             return;
         }
-        value.density = primitive.density;
-        value.pressure_over_density = primitive.pressure / primitive.density;
-        value.mu = law.dynamic_viscosity(value.pressure_over_density);
-        for (unsigned k = 0; k < dim; ++k) value.velocity[k] = primitive.velocity[k];
-#ifdef AERO_HAS_TURBULENCE
+        law.fill(dim,primitive,value);
         if (sa.active) prepare_sa_material(node);
-#endif
     }
     // Для работы напряжений в уравнении энергии усредняем именно произведение mu*u.
     // В режиме staged меняются только адреса чтения. Произведения по-прежнему
@@ -549,22 +530,15 @@ struct Operator {
         const auto& cell = cells[index];
         const unsigned vertices=cell.count;
         Material average{};
-#ifdef AERO_HAS_TURBULENCE
         double molecular_sum=0., working_sum=0.;
-#endif
         for (unsigned k = 0; k < vertices; ++k) {
             const auto node=cell.node[k];
-#ifdef AERO_HAS_TURBULENCE
             // Обе ветви возвращают ссылку. На прямом пути избегаем временной
             // копии Gas и чтения неиспользуемых компонент в 1D и 2D.
             Gas stored;
             if (staged) stored=rows[node].material_gas(dim);
             const auto& point = staged ? stored : gas[node];
-#else
-            const auto& point = gas[node];
-#endif
             double mu = point.mu;
-#ifdef AERO_HAS_TURBULENCE
             if (sa.active) {
                 const double working=sa.w[node];
                 molecular_sum+=point.mu;
@@ -584,11 +558,9 @@ struct Operator {
                 mu+=turbulent_mu;
                 average.extra_heat+=turbulent_mu*(les_pr_ratio-1.);
             }
-#endif
             average.mu += mu;
             for (unsigned m=0;m<3;++m) if (m<dim) average.mu_velocity[m] += mu * point.velocity[m];
         }
-#ifdef AERO_HAS_TURBULENCE
         if (sa.active) {
             // Газ и SA используют одни вершины. Средние для диффузии SA готовим
             // при том же чтении узлов, что и напряжения и тепловой поток газа.
@@ -597,12 +569,10 @@ struct Operator {
             sa.diffusion.element_mean[index]=molecular+working_sum*cell.inverse_count;
         }
         average.extra_heat *= cell.inverse_count;
-#endif
         average.mu *= cell.inverse_count;
         for (unsigned m=0;m<3;++m) if (m<dim) average.mu_velocity[m] *= cell.inverse_count;
         material[index] = average;
     }
-#ifdef AERO_HAS_TURBULENCE
     // Среднее берём в исходном порядке вершин. Произведения mu*u уже
     // вычислены при подготовке узла и одинаковы у всех прилегающих элементов.
     template<bool scalar>
@@ -627,7 +597,6 @@ struct Operator {
         if (scalar) sa.diffusion.element_mean[e]=weight*diffusivity;
         material[e]=mean;
     }
-#endif
     // Каждую строку записывает только владелец узла. Номер вхождения хранит
     // номер элемента и местный номер его вершины (не больше семи).
     enum class Gradients { Direct, Save, Reuse, Element, MixedElement };
@@ -667,9 +636,7 @@ struct Operator {
             average.add_components(dim,gradient,momentum,energy);
             if (collect_cfl) {
                 double diffusion_mu=average.mu;
-#ifdef AERO_HAS_TURBULENCE
                 diffusion_mu+=::fmax(0.,average.extra_heat);
-#endif
                 result.cfl_rate+=diffusion_mu*cells[e].diffusion[i];
             }
         }
@@ -685,7 +652,7 @@ struct Operator {
         Row result{};
         if (partial && first!=offsets[node]) result=rows[node];
         add_row_range<mode>(result,first,end,first_vertex);
-        if (collect_cfl && (!partial || end==offsets[node+1])) result.cfl_rate*=2./gas[node].density;
+        if (collect_cfl && end!=offsets[node] && (!partial || end==offsets[node+1])) result.cfl_rate*=2./gas[node].density;
         rows[node]=result;
     }
     // Собирает вязкую невязку и диффузионное ограничение CFL одного узла.

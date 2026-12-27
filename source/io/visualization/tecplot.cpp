@@ -85,6 +85,16 @@ struct Variable {
     std::size_t count;
     // Диапазон значений для заголовка Tecplot.
     double minimum, maximum;
+    const DisplayFrame* frame; // Непустой указатель только у поворачиваемых столбцов в памяти.
+    const double* const* xyz; // Три исходные координаты, для скорости не нужны.
+    unsigned axis; // Компонента результата в лабораторных осях.
+
+    // Получает значение в нумерации исходной сетки для записи и для диапазона.
+    double get(std::size_t i) const {
+        if (!frame) return values[i];
+        if (field) return frame->speed(axis,i);
+        return frame->point({{xyz[0][i],xyz[1][i],xyz[2][i]}})[axis];
+    }
     // Координаты хранятся в double, а физическая переменная наследует точность поля снимка.
     FieldPrecision precision() const { return field ? field->precision : FieldPrecision::Float64; }
 };
@@ -122,11 +132,13 @@ struct Zone {
     }
     // Получает значение переменной с учётом перенумерации узлов зоны.
     double value(const Variable& v, std::size_t i) const {
-        return v.values[contiguous(v) ? i : static_cast<std::size_t>(node_ids[i])];
+        return v.get(contiguous(v) ? i : static_cast<std::size_t>(node_ids[i]));
     }
 };
 // Владеет переменными и зонами экспорта, сохраняющими ссылки на исходные поля.
 struct Plan {
+    DisplayFrame frame; // Одинаковый поворот для геометрии, скоростей и диапазонов.
+    const double* xyz[3]{}; // Координаты исходных узлов сетки или точек стенки.
     BinaryColumns* disk = nullptr; // Для общей зоны MPI значения читаются из завершённых столбцов файла.
     // Число потоков подготовки файла.
     int threads;
@@ -145,7 +157,7 @@ struct Plan {
     // Подготавливает переменные, зоны и связи для записи Tecplot.
     Plan(const Mesh& mesh, const FieldSnapshot* snapshot, const Options& options, bool verify_mesh = true,
          BinaryColumns* columns = nullptr)
-        : disk(columns), threads(workers(options)), time_strands(options.time_strands) {
+        : frame(snapshot,options.motion), disk(columns), threads(workers(options)), time_strands(options.time_strands) {
         if (snapshot) {
             if (verify_mesh) snapshot->check_mesh(mesh);
             mesh_sha256 = snapshot->mesh_sha256;
@@ -172,7 +184,7 @@ struct Plan {
     }
 
     // Стеночный снимок хранит исходный номер, три координаты и Cp в пяти узловых столбцах.
-    explicit Plan(const FieldSnapshot& wall) : threads(workers(Options())), time_strands(true), mesh_sha256(wall.mesh_sha256) {
+    explicit Plan(const FieldSnapshot& wall,const fwh::Motion* motion) : frame(&wall,motion), threads(workers(Options())), time_strands(true), mesh_sha256(wall.mesh_sha256) {
         Zone zone;
         zone.name = "Wall";
         zone.source = FieldLocation::Node;
@@ -181,12 +193,13 @@ struct Plan {
 
         for (unsigned axis = 0; axis < 3; ++axis) {
             const auto& field = wall.fields.at(axis + 1);
+            xyz[axis]=field.values.data();
             variables.push_back({std::string(1, "XYZ"[axis]), nullptr, 0, field.values.data(),
-                                 field.values.size(), 0, 0});
+                                 field.values.size(), 0, 0,frame.active()?&frame:nullptr,xyz,axis});
         }
         for (unsigned index : {0u, 4u}) {
             const auto& field = wall.fields.at(index);
-            variables.push_back({field.name, &field, 0, field.values.data(), field.values.size(), 0, 0});
+            variables.push_back({field.name, &field, 0, field.values.data(), field.values.size(), 0, 0,nullptr,nullptr,0});
         }
         if (!zone.nodes) return; // Пустой раздел сохраняет заголовок и список переменных.
         measure_variables(zone.nodes);
@@ -201,7 +214,9 @@ private:
         const char* names[] = {"X", "Y", "Z"};
         const double* coordinates[] = {d.x.data(), d.y.data(), d.z.data()};
         for (unsigned axis = 0; axis < 3; ++axis) {
-            Variable v = {names[axis], nullptr, 0, coordinates[axis], static_cast<std::size_t>(nodes), 0, 0};
+            xyz[axis]=coordinates[axis];
+            Variable v = {names[axis], nullptr, 0, coordinates[axis], static_cast<std::size_t>(nodes), 0, 0,
+                          frame.active()?&frame:nullptr,xyz,axis};
             variables.push_back(v);
         }
     }
@@ -234,8 +249,9 @@ private:
                         name.resize(end);
                         name += "...";
                     }
+                    const auto axis=frame.component(field);
                     Variable v = {name,  &field, component, disk ? nullptr : field.values.data() + component * count,
-                                  count, 0,      0};
+                                  count, 0, 0, axis>=0?&frame:nullptr,nullptr,static_cast<unsigned>(axis)};
                     variables.push_back(v);
                 }
             }
@@ -255,7 +271,7 @@ private:
             double lo = std::numeric_limits<double>::max(), hi = -lo;
             if (disk && v.field) continue; // Общий входной поток обслуживается после параллельного цикла.
             for (std::size_t j = 0; j < v.count; ++j) {
-                const double value = v.values[j];
+                const double value = v.get(j);
                 if (!std::isfinite(value))
                     invalid = 1;
                 else {
@@ -560,7 +576,7 @@ void write_variable_values(Writer& writer, const Zone& z, const Variable& v, std
     for (std::size_t first = 0; first < count;) {
         const I64 batch =
             static_cast<I64>(std::min<std::size_t>(count - first, bytes.size()/width));
-        if (number_codec::native_little_endian && v.precision()==FieldPrecision::Float64 && z.contiguous(v)) {
+        if (number_codec::native_little_endian && v.precision()==FieldPrecision::Float64 && z.contiguous(v) && !v.frame) {
             // В этой зоне порядок значений совпадает с порядком в снимке.
             writer.raw(reinterpret_cast<const char*>(v.values + first),
                        static_cast<std::size_t>(batch) * sizeof(double));
@@ -656,9 +672,11 @@ void write_file(const std::string& path, const Mesh& mesh, const FieldSnapshot* 
 }
 } // namespace
 // Расписание уже привязало поля к сетке. Повторный обход сетки ради SHA-256 здесь не требуется.
-void write_snapshot(std::ostream& out, const Mesh* mesh, const FieldSnapshot& snapshot, BinaryColumns* columns) {
-    if (mesh) write_plan(out, Plan(*mesh, &snapshot, Options(), false, columns), &snapshot);
-    else write_plan(out, Plan(snapshot), &snapshot);
+void write_snapshot(std::ostream& out, const Mesh* mesh, const FieldSnapshot& snapshot, BinaryColumns* columns,const fwh::Motion* motion) {
+    Options options;
+    options.motion=motion;
+    if (mesh) write_plan(out, Plan(*mesh, &snapshot, options, false, columns), &snapshot);
+    else write_plan(out, Plan(snapshot,motion), &snapshot);
 }
 // Проверяет входные данные и экспортирует сетку или снимок в Tecplot.
 void write(std::ostream& output, const Mesh& mesh, const FieldSnapshot& snapshot, const Options& options) {

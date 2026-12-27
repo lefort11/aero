@@ -1,4 +1,5 @@
 #include "fields.h"
+#include "checked_file.h"
 #include "utf8_label.h"
 #include "../parallel/parallel_for.h"
 #include "native_format.h"
@@ -687,12 +688,7 @@ FieldSnapshot FieldSnapshot::read(std::istream& input, const FieldReadLimits& li
 }
 // Для полной загрузки и выборки узлов выполняем одинаковую проверку пути и открытия.
 static std::ifstream open_field_input(const std::string& path) {
-    if (path.find('\0') != std::string::npos)
-        fail("NUL in field path");
-    std::ifstream input(path.c_str(), std::ios::binary);
-    if (!input)
-        fail("Cannot open fields for reading: " + path);
-    return input;
+    return io_detail::open_input(path, "field", "fields", fail);
 }
 // Читает значения узловых полей в порядке запрошенных исходных номеров.
 std::vector<Field> FieldSnapshot::read_nodes(const std::string& path, const FieldNodeSelection& selection) {
@@ -709,28 +705,26 @@ FieldSnapshot FieldSnapshot::read(const std::string& path, const FieldReadLimits
     auto input = open_field_input(path);
     return read(input, limits);
 }
-// Проверяет снимок до открытия файла. Ошибка самой записи может оставить файл частично заполненным.
-void FieldSnapshot::write(std::ostream& output, FieldFormat format, bool zip) const try {
-    validate();
-    check_format(format);
-    write_encoded(*this, output, format, zip);
+// Кодирует уже проверенный снимок и переводит ошибки потока и сжатия в FieldError.
+static void write_field_payload(const FieldSnapshot& snapshot, std::ostream& output, FieldFormat format, bool zip) try {
+    write_encoded(snapshot, output, format, zip);
 } catch (const io::CompressionError& error) {
     throw FieldError(error.what());
 } catch (const std::ios_base::failure& error) {
     throw FieldError(std::string("Field output failed: ") + error.what());
 }
+// Проверяет данные перед записью в предоставленный поток, оставляя его открытым.
+void FieldSnapshot::write(std::ostream& output, FieldFormat format, bool zip) const {
+    validate();
+    check_format(format);
+    write_field_payload(*this, output, format, zip);
+}
 // Проверяет снимок до открытия файла. Ошибка самой записи может оставить файл частично заполненным.
 void FieldSnapshot::write(const std::string& path, FieldFormat format, bool zip) const {
     validate();
     check_format(format);
-    if (path.find('\0') != std::string::npos)
-        fail("NUL in field path");
-    std::ofstream output(path.c_str(), std::ios::binary | std::ios::trunc);
-    if (!output)
-        fail("Cannot open fields for writing: " + path);
-    write(output, format, zip);
-    output.close();
-    if (!output)
-        fail("Cannot finish writing fields: " + path);
+    io_detail::write_file(path, "field", "fields", fail, [&](std::ostream& output) {
+        write_field_payload(*this, output, format, zip);
+    });
 }
 } // namespace aero

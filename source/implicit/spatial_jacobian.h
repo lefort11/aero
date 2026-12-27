@@ -16,8 +16,9 @@ class BlockJacobi;
 // включая промежуточный вектор CSGS; вектора Ньютона и BiCGSTAB считаются отдельно.
 std::shared_ptr<GpuMatrixPlan> gpu_matrix_plan(const residual_detail::Geometry& grid, MeshIndex owned_rows,
                                                const Partition& partition);
-// Оценивает память GPU для запланированной структуры матрицы.
-MeshIndex gpu_matrix_bytes(const GpuMatrixPlan& plan);
+// Возвращает размер матриц plan на GPU в байтах. При scalar учитывает также
+// значения SA в общей структуре CSR либо в выровненной раскладке CSGS.
+MeshIndex gpu_matrix_bytes(const GpuMatrixPlan& plan,bool scalar=false);
 // Пространственная часть якобиана первого порядка с потоком LF или Роу. Структуру
 // блочной разреженной матрицы строим один раз по связям явной невязки.
 class SpatialJacobian {
@@ -40,6 +41,11 @@ public:
 private:
     // Линейная система управляет внутренними данными якобиана.
     friend class BdfLinearSystem;
+    // Заменяет сетку и обмены на том же исполнителе. Старые столбцы и раскраску освобождает сразу.
+    void rebind_graph(const residual_detail::Geometry& host, const residual_detail::Geometry& active,
+                      const Partition& partition);
+    // Выделяет структуру переменного графа при первом запросе матрицы газа или SA.
+    void ensure_blocks();
     // Возвращает число узлов в текущем представлении.
     MeshIndex node_count() const;
     // Возвращает пространственную размерность обрабатываемой сущности.
@@ -50,7 +56,8 @@ private:
     const Partition& partition() const;
     // Собирает пространственные производные и временной вклад матрицы шага.
     void assemble_matrix(const double* state, const double* initial, const double* volumes, double dt,
-                         bool simplified = false, bool roe = false, const PhaseTiming& timing = {});
+                         bool simplified = false, bool roe = false, const PhaseTiming& timing = {},
+                         TimeOrigin time_start = {});
     // Сохраняет пространственную диагональ для обновления временного вклада.
     void reserve_diagonal();
     // Обновляет временной вклад диагонали при повторном использовании пространственной матрицы.

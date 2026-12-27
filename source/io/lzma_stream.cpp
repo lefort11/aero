@@ -68,6 +68,7 @@ std::uint32_t crc32(const char* data, std::size_t size) {
     return c ^ 0xffffffffU;
 }
 
+// Освобождает кодировщик тем же распределителем, которым он создавался.
 void LzmaOutputBuffer::FreeEncoder::operator()(CLzmaEnc* encoder) const noexcept {
     LzmaEnc_Destroy(encoder, &allocator, &allocator);
 }

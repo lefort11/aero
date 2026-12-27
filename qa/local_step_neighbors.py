@@ -5,7 +5,7 @@ import math
 import shutil
 from pathlib import Path
 
-from mpi_common import ROOT, backend_parser, mpi_workspace, report_rows
+from mpi_common import prepare_backends, ROOT, backend_parser, mpi_workspace, report_rows
 from mpi_fields import binary_snapshot
 from mpi_geometry import run, sparse_line
 from viscosity import max_difference
@@ -19,7 +19,7 @@ def prepare(case):
     (case / "main.txt").write_text(
         "mesh=grid.mesh\nbackend=cpu\nomp_threads=2\ntime_scheme=steady\n"
         "cfl_method=height\ncfl=.05\nreconstruction=first_order\nreconstruction_variables=characteristic\n"
-        "euler_solver=lf\nreport_every=1\n"
+        "riemann_solver=lf\nreport_every=1\n"
     )
     (case / "gas.txt").write_text("gamma=1.4\n")
     # Градиент давления запускает движение. При постоянном p/rho первый шаг
@@ -32,6 +32,7 @@ def prepare(case):
     shutil.copyfile(ROOT / "templates/implicit.txt", case / "implicit.txt")
 
 
+# Запускает сценарий с выбранными ограничителями шага и проверяет причину останова.
 def solve(case, args, label, *, limit=None, global_limit=None, mpi=False, gpu=False, residual_limit=False):
     steps = 68 if residual_limit else 3
     command = [args.mpiexec, "-n", "2"] if mpi else []
@@ -47,7 +48,7 @@ def solve(case, args, label, *, limit=None, global_limit=None, mpi=False, gpu=Fa
     if mpi:
         command.append("main:mesh=grid.mdec")
     if gpu:
-        command.append("main:backend=cuda")
+        command.append("main:backend=gpu")
     log = run(command, success=False)
     if "Steady: pseudo-step limit reached before convergence" not in log:
         raise AssertionError(log)
@@ -106,7 +107,7 @@ def check_stencil(case, args):
             "implicit:local_time_step_probe_node=2",
             "implicit:steady_max_steps=96", "implicit:steady_tol=1e-14",
             "main:mesh=grid.mdec" if mpi else "main:mesh=grid.mesh",
-            "main:backend=cuda" if gpu else "main:backend=cpu"]
+            "main:backend=gpu" if gpu else "main:backend=cpu"]
         log = run(command, success=False)
         if "pseudo-step limit reached before convergence" not in log:
             raise AssertionError(log)
@@ -154,7 +155,7 @@ def check_cfl_after_limit(case, args, label="cpu", mpi=False, gpu=False):
         "implicit:steady_max_steps=4", "implicit:steady_tol=1e-14",
         "implicit:local_time_step_probe_node=7", "main:control_every=1",
         "main:mesh=grid.mdec" if mpi else "main:mesh=grid.mesh",
-        "main:backend=cuda" if gpu else "main:backend=cpu"]
+        "main:backend=gpu" if gpu else "main:backend=cpu"]
     for mode in ("work", "cfl"):
         out = case / f"scale-{mode}-{label}"
         out.mkdir()
@@ -199,10 +200,7 @@ def check_spread_restart(case, args, mode):
     (case / "bc.txt").write_text("[xmin]\nbc_type periodic\npair xmax\ntranslation 1 0 0\n")
     (case / "init.txt").write_text("initial_type=formula\nrho=1+.04*sin(4*pi*x)\nux=1\np=1\n")
     shutil.copyfile(ROOT / "templates/scheme.txt", case / "scheme.txt")
-    if args.mpi:
-        run([args.meshdec, case / "grid.mesh", case / "grid.mdec", "--target-ranks=2"])
-    if args.gpu:
-        (case / "cuda.txt").write_text(f"devices={args.device}\n")
+    prepare_backends(case, args, run)
     # После 40 шагов LO регулятор уже вышел из первого блока. В точке 91
     # у EBR5 завершён один блок и накоплено 19 наблюдений следующего.
     switch, split, end = 40, 91, 106
@@ -212,7 +210,7 @@ def check_spread_restart(case, args, mode):
         common = [*solver, f"--input={case}", "main:cfl=1", "implicit:local_time_step=auto",
                   f"implicit:local_time_step_residual_limit={mode}", "implicit:steady_tol=1e-14",
                   "main:mesh=grid.mdec" if parallel else "main:mesh=grid.mesh",
-                  "main:backend=cuda" if label == "gpu" else "main:backend=cpu"]
+                  "main:backend=gpu" if label == "gpu" else "main:backend=cpu"]
         whole, out = case / ("whole-" + label), case / ("continued-" + label)
 
         # Продвигает тестовый расчёт на следующий интервал проверки.
@@ -262,14 +260,12 @@ def check_recovery_and_probe(case, args):
     case.mkdir()
     prepare(case)
     shutil.copyfile(ROOT / "templates/scheme.txt", case / "scheme.txt")
-    if args.mpi:
-        run([args.meshdec, case / "grid.mesh", case / "grid.mdec", "--target-ranks=2"])
-    (case / "cuda.txt").write_text(f"devices={args.device}\n")
+    prepare_backends(case, args, run, always_device=True)
     for label in ["cpu"] + (["mpi"] if args.mpi else []) + (["gpu"] if args.gpu else []):
         command = ([args.mpiexec, "-n", "2"] if label == "mpi" else []) + [
             args.aero, f"--input={case}", "implicit:local_time_step=auto",
             "main:mesh=grid.mdec" if label == "mpi" else "main:mesh=grid.mesh",
-            "main:backend=cuda" if label == "gpu" else "main:backend=cpu"]
+            "main:backend=gpu" if label == "gpu" else "main:backend=cpu"]
         for mode in ("work", "stencil"):
             out = case / (label + "-" + mode)
             (case / "init.txt").write_text("initial_type=formula\nrho=1\np=1\nux=0\n")
@@ -297,6 +293,7 @@ def check_recovery_and_probe(case, args):
         print(f"PASS recovery BC change and LO transition probe ({label})")
 
 
+# Разбирает параметры запуска и выполняет проверки соседних шагов.
 def main():
     parser = backend_parser(__doc__, single_device=True)
     args = parser.parse_args()
@@ -316,10 +313,7 @@ def main():
             raise AssertionError("При отношении 1 не воспроизведён единый шаг")
         combined = solve(case, args, "combined", limit=2, global_limit=5)
         feedback = solve(case, args, "feedback", limit=2, residual_limit=True)
-        if args.mpi:
-            run([args.meshdec, case / "grid.mesh", case / "grid.mdec", "--target-ranks=2"])
-        if args.gpu:
-            (case / "cuda.txt").write_text(f"devices={args.device}\n")
+        prepare_backends(case, args, run)
         for label, use_mpi, use_gpu in (("MPI", args.mpi, False), ("GPU", False, args.gpu)):
             if use_mpi or use_gpu:
                 check_cfl_after_limit(case, args, label, use_mpi, use_gpu)

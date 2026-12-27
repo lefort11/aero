@@ -10,15 +10,7 @@ namespace aero {
 namespace settings_detail {
 // Читает три компоненты оси, положения, скорости или масштаба по одному правилу.
 inline Coordinate boundary_vector(const std::string& value, const std::string& where) {
-    std::istringstream input(value);
-    Coordinate result{};
-    std::string token;
-    for (double& component : result) {
-        if (!(input>>token)) throw std::invalid_argument(where+": expected three coordinates");
-        component = finite_real(token,where);
-    }
-    if (input>>token) throw std::invalid_argument(where+": unexpected coordinate");
-    return result;
+    return token_vector<Coordinate>(value,where,": expected three coordinates",": unexpected coordinate");
 }
 
 // Разбор настроек одного входа. Порядок строк относительно profile_ref произвольный.

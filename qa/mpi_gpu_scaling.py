@@ -1,7 +1,7 @@
 """Измеряет время одной и той же задачи на одной и двух видеокартах при разных весах разбиения."""
 
 import measurements
-from mpi_common import ROOT, mpi_parser
+from mpi_common import check_backend, ROOT, mpi_parser
 import csv
 import math
 from pathlib import Path
@@ -34,10 +34,10 @@ def benchmark(work, aero, meshdec, launcher, devices):
     options = settings(case / "main.txt")
     options.update(
         mesh="grid.mdec",
-        backend="cuda",
+        backend="gpu",
         reconstruction="weno5",
         reconstruction_variables="characteristic",
-        euler_solver="roe",
+        riemann_solver="roe",
         time_scheme="ssprk3",
         final_time=final,
         cfl=0.35,
@@ -53,7 +53,7 @@ def benchmark(work, aero, meshdec, launcher, devices):
         for mode, cards, weights in modes[repeat:] + modes[:repeat]:
             options["mpi_rank_weights"] = weights
             write_settings(case / "main.txt", options)
-            (case / "cuda.txt").write_text("devices = " + ",".join(cards) + "\n")
+            (case / "gpu.txt").write_text("devices = " + ",".join(cards) + "\n")
             out = work / f"{mode}-{repeat+1}"
             start = time.perf_counter()
             log = launch(aero, case, out, launcher, len(cards))
@@ -63,8 +63,7 @@ def benchmark(work, aero, meshdec, launcher, devices):
             if not header or measurements.compare(int(header[1]), "!=", len(cards)) or measurements.compare(header[2], "!=", header[3]):
                 raise AssertionError(log)
             if mode == "single":
-                if not re.search(rf"Active backend = (?:CUDA|HIP) device {cards[0]}\b", log):
-                    raise AssertionError(log)
+                check_backend(log, True, device=cards[0])
             else:
                 assigned = re.findall(r"MPI (?:CUDA|HIP) placement: rank \d+ local_rank \d+ device (\d+)", log)
                 if measurements.compare(assigned, "!=", cards) or measurements.compare("MPI GPU calibration: rank" in log, "!=", mode == "auto"):

@@ -52,6 +52,19 @@
       "binaryDir": "${sourceDir}/build/cmake/${presetName}",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
     },
+    {
+      "name": "arm64",
+      "hidden": true,
+      "cacheVariables": { "AERO_REQUIRE_ARM64": "ON", "AERO_NATIVE": "OFF" }
+    },
+    { "name": "linux-arm64-cpu-release", "inherits": ["linux-cpu-release", "arm64"] },
+    { "name": "linux-arm64-cuda-release", "inherits": ["linux-cuda-release", "arm64"] },
+    {
+      "name": "macos-arm64-cpu-release",
+      "inherits": ["base", "arm64"],
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Darwin" },
+      "cacheVariables": { "AERO_BACKEND": "CPU", "CMAKE_OSX_ARCHITECTURES": "arm64", "AERO_STATIC": "OFF" }
+    },
     { "name": "linux-cpu-release", "inherits": "linux", "cacheVariables": { "AERO_BACKEND": "CPU" } },
     {
       "name": "linux-cpu-debug",
@@ -80,6 +93,9 @@
     { "name": "windows-cpu-debug", "configurePreset": "windows-cpu-debug" },
     { "name": "windows-cuda-release", "configurePreset": "windows-cuda-release" },
     { "name": "windows-cuda-debug", "configurePreset": "windows-cuda-debug" },
+    { "name": "linux-arm64-cpu-release", "configurePreset": "linux-arm64-cpu-release" },
+    { "name": "linux-arm64-cuda-release", "configurePreset": "linux-arm64-cuda-release" },
+    { "name": "macos-arm64-cpu-release", "configurePreset": "macos-arm64-cpu-release" },
     { "name": "linux-cpu-release", "configurePreset": "linux-cpu-release" },
     { "name": "linux-cpu-debug", "configurePreset": "linux-cpu-debug" },
     { "name": "linux-cuda-release", "configurePreset": "linux-cuda-release" },
@@ -93,6 +109,9 @@
     { "name": "windows-cpu-debug-programs", "inherits": "windows-cpu-debug", "targets": ["programs"] },
     { "name": "windows-cuda-release-programs", "inherits": "windows-cuda-release", "targets": ["programs"] },
     { "name": "windows-cuda-debug-programs", "inherits": "windows-cuda-debug", "targets": ["programs"] },
+    { "name": "linux-arm64-cpu-release-programs", "inherits": "linux-arm64-cpu-release", "targets": ["programs"] },
+    { "name": "linux-arm64-cuda-release-programs", "inherits": "linux-arm64-cuda-release", "targets": ["programs"] },
+    { "name": "macos-arm64-cpu-release-programs", "inherits": "macos-arm64-cpu-release", "targets": ["programs"] },
     { "name": "linux-cpu-release-programs", "inherits": "linux-cpu-release", "targets": ["programs"] },
     { "name": "linux-cpu-debug-programs", "inherits": "linux-cpu-debug", "targets": ["programs"] },
     { "name": "linux-cuda-release-programs", "inherits": "linux-cuda-release", "targets": ["programs"] },
@@ -106,6 +125,9 @@
     { "name": "windows-cpu-debug-clean", "inherits": "windows-cpu-debug", "targets": ["clean"] },
     { "name": "windows-cuda-release-clean", "inherits": "windows-cuda-release", "targets": ["clean"] },
     { "name": "windows-cuda-debug-clean", "inherits": "windows-cuda-debug", "targets": ["clean"] },
+    { "name": "linux-arm64-cpu-release-clean", "inherits": "linux-arm64-cpu-release", "targets": ["clean"] },
+    { "name": "linux-arm64-cuda-release-clean", "inherits": "linux-arm64-cuda-release", "targets": ["clean"] },
+    { "name": "macos-arm64-cpu-release-clean", "inherits": "macos-arm64-cpu-release", "targets": ["clean"] },
     { "name": "linux-cpu-release-clean", "inherits": "linux-cpu-release", "targets": ["clean"] },
     { "name": "linux-cpu-debug-clean", "inherits": "linux-cpu-debug", "targets": ["clean"] },
     { "name": "linux-cuda-release-clean", "inherits": "linux-cuda-release", "targets": ["clean"] },
@@ -120,6 +142,9 @@
     { "name": "windows-cpu-debug", "configurePreset": "windows-cpu-debug", "output": { "outputOnFailure": true } },
     { "name": "windows-cuda-release", "configurePreset": "windows-cuda-release", "output": { "outputOnFailure": true } },
     { "name": "windows-cuda-debug", "configurePreset": "windows-cuda-debug", "output": { "outputOnFailure": true } },
+    { "name": "linux-arm64-cpu-release", "configurePreset": "linux-arm64-cpu-release", "output": { "outputOnFailure": true } },
+    { "name": "linux-arm64-cuda-release", "configurePreset": "linux-arm64-cuda-release", "output": { "outputOnFailure": true } },
+    { "name": "macos-arm64-cpu-release", "configurePreset": "macos-arm64-cpu-release", "output": { "outputOnFailure": true } },
     { "name": "linux-cpu-release", "configurePreset": "linux-cpu-release", "output": { "outputOnFailure": true } },
     { "name": "linux-cpu-debug", "configurePreset": "linux-cpu-debug", "output": { "outputOnFailure": true } },
     { "name": "linux-cuda-release", "configurePreset": "linux-cuda-release", "output": { "outputOnFailure": true } },
@@ -148,6 +173,18 @@
     {
       "name": "windows-cuda-debug",
       "steps": [{ "type": "configure", "name": "windows-cuda-debug" }, { "type": "build", "name": "windows-cuda-debug" }]
+    },
+    {
+      "name": "linux-arm64-cpu-release",
+      "steps": [{ "type": "configure", "name": "linux-arm64-cpu-release" }, { "type": "build", "name": "linux-arm64-cpu-release" }]
+    },
+    {
+      "name": "linux-arm64-cuda-release",
+      "steps": [{ "type": "configure", "name": "linux-arm64-cuda-release" }, { "type": "build", "name": "linux-arm64-cuda-release" }]
+    },
+    {
+      "name": "macos-arm64-cpu-release",
+      "steps": [{ "type": "configure", "name": "macos-arm64-cpu-release" }, { "type": "build", "name": "macos-arm64-cpu-release" }]
     },
     {
       "name": "linux-cpu-release",
@@ -197,6 +234,18 @@
     {
       "name": "windows-cuda-debug-programs",
       "steps": [{ "type": "configure", "name": "windows-cuda-debug" }, { "type": "build", "name": "windows-cuda-debug-programs" }]
+    },
+    {
+      "name": "linux-arm64-cpu-release-programs",
+      "steps": [{ "type": "configure", "name": "linux-arm64-cpu-release" }, { "type": "build", "name": "linux-arm64-cpu-release-programs" }]
+    },
+    {
+      "name": "linux-arm64-cuda-release-programs",
+      "steps": [{ "type": "configure", "name": "linux-arm64-cuda-release" }, { "type": "build", "name": "linux-arm64-cuda-release-programs" }]
+    },
+    {
+      "name": "macos-arm64-cpu-release-programs",
+      "steps": [{ "type": "configure", "name": "macos-arm64-cpu-release" }, { "type": "build", "name": "macos-arm64-cpu-release-programs" }]
     },
     {
       "name": "linux-cpu-release-programs",
@@ -293,6 +342,42 @@
         { "type": "configure", "name": "windows-cuda-debug" },
         { "type": "build", "name": "windows-cuda-debug-clean" },
         { "type": "build", "name": "windows-cuda-debug" }
+      ]
+    },
+    {
+      "name": "linux-arm64-cpu-release-clean",
+      "steps": [{ "type": "configure", "name": "linux-arm64-cpu-release" }, { "type": "build", "name": "linux-arm64-cpu-release-clean" }]
+    },
+    {
+      "name": "linux-arm64-cpu-release-rebuild",
+      "steps": [
+        { "type": "configure", "name": "linux-arm64-cpu-release" },
+        { "type": "build", "name": "linux-arm64-cpu-release-clean" },
+        { "type": "build", "name": "linux-arm64-cpu-release" }
+      ]
+    },
+    {
+      "name": "linux-arm64-cuda-release-clean",
+      "steps": [{ "type": "configure", "name": "linux-arm64-cuda-release" }, { "type": "build", "name": "linux-arm64-cuda-release-clean" }]
+    },
+    {
+      "name": "linux-arm64-cuda-release-rebuild",
+      "steps": [
+        { "type": "configure", "name": "linux-arm64-cuda-release" },
+        { "type": "build", "name": "linux-arm64-cuda-release-clean" },
+        { "type": "build", "name": "linux-arm64-cuda-release" }
+      ]
+    },
+    {
+      "name": "macos-arm64-cpu-release-clean",
+      "steps": [{ "type": "configure", "name": "macos-arm64-cpu-release" }, { "type": "build", "name": "macos-arm64-cpu-release-clean" }]
+    },
+    {
+      "name": "macos-arm64-cpu-release-rebuild",
+      "steps": [
+        { "type": "configure", "name": "macos-arm64-cpu-release" },
+        { "type": "build", "name": "macos-arm64-cpu-release-clean" },
+        { "type": "build", "name": "macos-arm64-cpu-release" }
       ]
     },
     {
@@ -414,6 +499,30 @@
         { "type": "configure", "name": "windows-cuda-debug" },
         { "type": "build", "name": "windows-cuda-debug-clean" },
         { "type": "build", "name": "windows-cuda-debug-programs" }
+      ]
+    },
+    {
+      "name": "linux-arm64-cpu-release-programs-rebuild",
+      "steps": [
+        { "type": "configure", "name": "linux-arm64-cpu-release" },
+        { "type": "build", "name": "linux-arm64-cpu-release-clean" },
+        { "type": "build", "name": "linux-arm64-cpu-release-programs" }
+      ]
+    },
+    {
+      "name": "linux-arm64-cuda-release-programs-rebuild",
+      "steps": [
+        { "type": "configure", "name": "linux-arm64-cuda-release" },
+        { "type": "build", "name": "linux-arm64-cuda-release-clean" },
+        { "type": "build", "name": "linux-arm64-cuda-release-programs" }
+      ]
+    },
+    {
+      "name": "macos-arm64-cpu-release-programs-rebuild",
+      "steps": [
+        { "type": "configure", "name": "macos-arm64-cpu-release" },
+        { "type": "build", "name": "macos-arm64-cpu-release-clean" },
+        { "type": "build", "name": "macos-arm64-cpu-release-programs" }
       ]
     },
     {

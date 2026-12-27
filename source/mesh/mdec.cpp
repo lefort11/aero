@@ -350,6 +350,16 @@ void Archive::read_records(const Addresses& needed, Kind kind, Records& records)
 
 // Загружает упакованные записи геометрии одного листа.
 void Archive::read_leaf(Id leaf, Records& records) {
+    scan_leaf(leaf,&records,nullptr,nullptr);
+}
+// Входная маска относится к физическим участкам архива. Разрезы между
+// рангами в неё не входят. Счётчики можно продолжать для следующих листьев.
+void Archive::count_patch_vertices(Id leaf,const std::vector<unsigned>& selected,std::map<Id,Id>& counts_by_leaf) {
+    check(selected.size()==patches.size(),"invalid partition patch selection");
+    scan_leaf(leaf,nullptr,&selected,&counts_by_leaf);
+}
+// Пропускаем создание отдельных строк узлов и ячеек в проходе по границам.
+void Archive::scan_leaf(Id leaf,Records* records,const std::vector<unsigned>* selected,std::map<Id,Id>* counts_by_leaf) {
     check(leaf < leaves, "invalid leaf number");
     file_.seekg(static_cast<std::streamoff>(index_ + archive_format::leaf_entry_bytes * leaf));
     const Id pos = read(file_), packed = read(file_), raw = read(file_);
@@ -367,6 +377,11 @@ void Archive::read_leaf(Id leaf, Records& records) {
     for (std::size_t k = 0; k < data.size();) {
         const Id kind = read_word(data, k), length = record_size(data, k, kind);
         check(length <= data.size() - k && remaining[kind] > 0, "invalid record extent or leaf counts");
+        --remaining[kind];
+        if (!records && kind!=Face) {
+            k+=static_cast<std::size_t>(length);
+            continue;
+        }
         Record record{data.substr(k, static_cast<std::size_t>(length))};
         check(record.id() < counts[kind], "global entity ID out of range");
         if (kind == Node) {
@@ -379,9 +394,16 @@ void Archive::read_leaf(Id leaf, Records& records) {
             check((boundary == absent && patch == absent && record.secondary_count() == 2) ||
                       (boundary < boundaries && patch < patches.size() && record.secondary_count() == 1),
                   "invalid physical face");
+            if (selected && patch!=absent && (*selected)[patch]) {
+                for (Id i=0;i<record.primary_count();++i) {
+                    const Id owner=record.link(i).first;
+                    check(owner<leaves,"invalid boundary node leaf");
+                    auto& count=(*counts_by_leaf)[owner];
+                    count=add(count,1);
+                }
+            }
         }
-        --remaining[kind];
-        records.emplace(Address{leaf, k}, std::move(record));
+        if (records) records->emplace(Address{leaf, k}, std::move(record));
         k += static_cast<std::size_t>(length);
     }
     check(remaining == std::array<Id, 3>{{0, 0, 0}}, "incomplete leaf");

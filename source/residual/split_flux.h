@@ -1,5 +1,6 @@
 #pragma once
 #include "residual_detail.h"
+#include "../turkel/characteristic.h"
 
 namespace aero {
 namespace residual_detail {
@@ -10,10 +11,31 @@ AERO_HOST_DEVICE inline bool uses_split_flux(const Geometry& g) {
            !g.options.background.active() && g.stencil.has_owners();
 }
 
+// Две оценки на одном и том же наборе опор. Ограничитель положительности
+// строит промежуточный физический газ Русанова даже при малой скорости P Aₙ.
+struct SplitSpeeds {
+    double physical; // Максимум |uₙ|+c для ограничителя, длина/время.
+    double spectral; // Максимум радиуса P Aₙ для расщепления и CFL, длина/время.
+
+    // Учитывает опору gas с нормалью n и уже найденной скоростью bound.
+    // Геометрия g определяет размерность и порог предобусловливания.
+    AERO_HOST_DEVICE void include(const Geometry& g,const EulerState& gas,const double* n,double bound) {
+        physical=::fmax(physical,bound);
+        if (g.options.turkel_min_mach)
+            spectral=::fmax(spectral,turkel::side_speed(g.dim,gas,n,g.options.turkel_min_mach));
+    }
+
+    // Возвращает общую скорость LF и CFL для режима данного ребра g.
+    AERO_HOST_DEVICE double wave(const Geometry& g) const {
+        if (g.options.turkel_min_mach) return spectral;
+        return physical;
+    }
+};
+
 // Для каждой строки один раз суммируем разности U и F_n до проекции в общий базис.
 // Скорость LF берём по всем реально использованным опорам обеих сторон.
-AERO_HOST_DEVICE inline bool split_row(const Reader& r, StencilRow row, const double* fl, const double* fr,
-        double* slope, double& speed) {
+AERO_HOST_DEVICE inline bool split_row(const GasFieldReader& r, StencilRow row, const double* fl, const double* fr,
+        double* slope, SplitSpeeds& speed) {
     const unsigned width = r.g.components();
     const auto read = [&](Index node, double* values) -> const double* {
         const double* u = r.field + width*node;
@@ -27,7 +49,7 @@ AERO_HOST_DEVICE inline bool split_row(const Reader& r, StencilRow row, const do
         if (!r.g.packed.gas && euler_state(r.g.dim,u,r.g.options.gamma,&tmp)!=EulerStatus::Success) return nullptr;
         double local;
         if (!(gas->density>0.) || euler_detail::project_flux(r.g.dim,u,*gas,r.normal,values+width,&local)!=EulerStatus::Success) return nullptr;
-        speed=::fmax(speed,local);
+        speed.include(r.g,*gas,r.normal,local);
         for (unsigned k=0;k<width;++k) values[k]=u[k];
         return values;
     };
@@ -86,7 +108,7 @@ AERO_HOST_DEVICE inline bool limit_split_flux(const Geometry& g,const double* l,
 // Сливаем обход двух линейных строк. Общая опора требует одного чтения газа
 // и одного физического потока. У каждой строки остаётся её собственная точка отсчёта.
 KOKKOS_FORCEINLINE_FUNCTION bool linear_split_slopes(const Geometry& g,Index edge,const Surface& face,
-        const double* field,const double* normal,double* du,double* df,double& speed) {
+        const double* field,const double* normal,double* du,double* df,SplitSpeeds& speed) {
     const unsigned width = g.components();
     if (g.stencil.tiled_linear() && g.packed.gas) {
         const auto& st=g.stencil;
@@ -106,7 +128,7 @@ KOKKOS_FORCEINLINE_FUNCTION bool linear_split_slopes(const Geometry& g,Index edg
             const auto& gas=g.packed.gas[t.node];
             double flux[5],bound;
             if (!(gas.density>0.) || euler_detail::project_flux(g.dim,u,gas,normal,flux,&bound)!=EulerStatus::Success) return false;
-            speed=::fmax(speed,bound);
+            speed.include(g,gas,normal,bound);
             if (left&1u) {
                 if (!ul) { ul=u; for (unsigned k=0;k<width;++k) fl[k]=flux[k]; }
                 else for (unsigned k=0;k<width;++k) {
@@ -133,7 +155,7 @@ KOKKOS_FORCEINLINE_FUNCTION bool linear_split_slopes(const Geometry& g,Index edg
         if (!g.packed.gas && euler_state(g.dim,u,g.options.gamma,&local)!=EulerStatus::Success) return false;
         double bound;
         if (!(gas->density>0.) || euler_detail::project_flux(g.dim,u,*gas,normal,flux,&bound)!=EulerStatus::Success) return false;
-        speed=::fmax(speed,bound);
+        speed.include(g,*gas,normal,bound);
         return true;
     };
     const Index l0=l.count ? l.node(0) : face.begin, r0=r.count ? r.node(0) : face.end;
@@ -170,20 +192,24 @@ KOKKOS_FORCEINLINE_FUNCTION bool linear_split_slopes(const Geometry& g,Index edg
 // Записывает скорость волны, ограничивает поток и интегрирует его по площади грани.
 // Все виды реконструкции используют одинаковый порядок этих операций.
 KOKKOS_FORCEINLINE_FUNCTION bool integrate_split_flux(const Geometry& g, const Surface& s,
-        const double* ul, const double* ur, const double* fl, const double* fr, double speed,
+        const double* ul, const double* ur, const double* fl, const double* fr, SplitSpeeds speed,
         EulerFluxResult& out) {
     const unsigned width = g.components();
     out.components=width;
-    out.max_wave_speed=speed;
-    return limit_split_flux(g,ul,ur,fl,fr,speed,out.flux) && integrate_flux(width,s.measure,out);
+    out.max_wave_speed=speed.wave(g);
+    return limit_split_flux(g,ul,ur,fl,fr,speed.physical,out.flux) && integrate_flux(width,s.measure,out);
 }
 
 // Добавляет диссипацию LF или Роу к линейной реконструкции нормального потока.
 KOKKOS_FORCEINLINE_FUNCTION bool finish_linear_split(const Geometry& g,const Surface& s,const euler_detail::InterfaceGas& gas,
-        const double* ul,const double* ur,const double* fl,const double* fr,double speed,
+        const double* ul,const double* ur,const double* fl,const double* fr,SplitSpeeds speed,
         double* diss,const double* df,EulerFluxResult& out) {
     const unsigned width = g.components();
     for (unsigned k=0;k<width;++k) diss[k]=.25*diss[k]-.5*(ur[k]-ul[k]);
+    if (g.options.turkel_min_mach) {
+        if (!turkel::linear_dissipation(g.dim,gas,g.options.gamma,g.options.solver==ResidualSolver::Roe,
+                g.options.turkel_min_mach,g.options.entropy_fix,speed.wave(g),diss)) return false;
+    } else
     if (g.options.solver==ResidualSolver::Roe) {
         euler_detail::RoeAverage avg;
         if (euler_detail::average_roe_state(g.dim,gas.left,gas.right,gas.normal,g.options.gamma,avg)!=EulerStatus::Success) return false;
@@ -200,7 +226,7 @@ KOKKOS_FORCEINLINE_FUNCTION bool finish_linear_split(const Geometry& g,const Sur
             diss[k]=transport*diss[k]+lm*minus+rp*plus;
         }
     } else {
-        for (unsigned k=0;k<width;++k) diss[k]*=speed;
+        for (unsigned k=0;k<width;++k) diss[k]*=speed.physical;
     }
     const double upwind=s.upwind(g.options.upw_coeff);
     for (unsigned k=0;k<width;++k)
@@ -210,7 +236,7 @@ KOKKOS_FORCEINLINE_FUNCTION bool finish_linear_split(const Geometry& g,const Sur
 
 // Возвращает восстановленные волны в консервативные компоненты и ограничивает полный поток.
 AERO_HOST_DEVICE inline bool finish_characteristic_split(const Geometry& g,const Surface& s,const EulerRoeBasis& basis,
-        const double* ul,const double* ur,const double* fl,const double* fr,double speed,
+        const double* ul,const double* ur,const double* fl,const double* fr,SplitSpeeds speed,
         const double* waves,EulerFluxResult& out) {
     const unsigned width = g.components();
     if (euler_detail::expand_characteristic(width,basis,waves,out.flux)!=EulerStatus::Success) return false;
@@ -221,8 +247,8 @@ AERO_HOST_DEVICE inline bool finish_characteristic_split(const Geometry& g,const
 // Смешанные и укороченные строки используют собственный порядок с каждой стороны.
 template<class Project>
 AERO_HOST_DEVICE inline bool general_characteristic_split(const Geometry& g,Index edge,const Surface& s,
-        const double* ul,const double* ur,const double* fl,const double* fr,double speed,
-        const EulerRoeBasis& basis,const Reader& reader,const Project& project,EulerFluxResult& out) {
+        const double* ul,const double* ur,const double* fl,const double* fr,SplitSpeeds speed,
+        const EulerRoeBasis& basis,const GasFieldReader& reader,const Project& project,EulerFluxResult& out) {
     const unsigned width = g.components();
     const auto& st=g.stencil;
     unsigned order[2],rows[2];
@@ -242,7 +268,7 @@ AERO_HOST_DEVICE inline bool general_characteristic_split(const Geometry& g,Inde
             } else {
                 double slope[10];
                 if (!split_row(reader,order[side] ? st.slope_row(4*row+j) : st.linear_row(row),fl,fr,slope,speed) ||
-                    !project(slope,dw[side][j]) || !project(slope+width,dg[side][j])) return false;
+                    !project(slope,dw[side][j],false) || !project(slope+width,dg[side][j],true)) return false;
             }
         }
     }
@@ -251,11 +277,11 @@ AERO_HOST_DEVICE inline bool general_characteristic_split(const Geometry& g,Inde
     const double hybrid=s.hybrid(g.options.mp6_hybrid);
     const auto mp=edge_mp5(s,st.mp5);
     for (unsigned k=0;k<width;++k) jump[k]=ur[k]-ul[k];
-    if (!project(jump,wjump)) return false;
+    if (!project(jump,wjump,false)) return false;
     const double entropy_width=g.options.entropy_fix*basis.sound_speed;
     for (unsigned k=0;k<width;++k) {
         const double lambda=g.options.solver==ResidualSolver::Roe
-            ? euler_detail::harten_modulus(basis.eigenvalues[k],entropy_width) : speed;
+            ? euler_detail::harten_modulus(basis.eigenvalues[k],entropy_width) : speed.wave(g);
         a[k]=lambda*upwind;
         waves[k]=-.5*a[k]*wjump[k];
     }
@@ -298,7 +324,9 @@ AERO_HOST_DEVICE inline bool characteristic_flux(const Geometry& g,Index edge,co
     double fl[5],fr[5],sl,sr;
     if (euler_detail::project_flux(g.dim,ul,gas.left,gas.normal,fl,&sl)!=EulerStatus::Success ||
         euler_detail::project_flux(g.dim,ur,gas.right,gas.normal,fr,&sr)!=EulerStatus::Success) return false;
-    double speed=::fmax(sl,sr);
+    SplitSpeeds speed{};
+    speed.include(g,gas.left,gas.normal,sl);
+    speed.include(g,gas.right,gas.normal,sr);
     const auto& st=g.stencil;
     // Для линейных строк сложение коммутирует с проекцией. В базисе Роу
     // достаточно обработать единственный вектор диссипации на всё ребро.
@@ -309,10 +337,19 @@ AERO_HOST_DEVICE inline bool characteristic_flux(const Geometry& g,Index edge,co
     }
     EulerRoeBasis basis;
     if (euler_detail::build_roe_basis(g.dim,gas.left,gas.right,s.area,gas.normal,g.options.gamma,&basis)!=EulerStatus::Success) return false;
-    Reader reader={g,field,s,basis,gas.normal,ResidualVariables::Characteristic};
+    // Базис принадлежит текущему ребру. В него сразу записываются
+    // акустические колонки обратного перехода из расщеплённого потока.
+    turkel::CharacteristicSplit split{};
+    if (g.options.turkel_min_mach && !split.prepare(basis,gas.normal,g.options.turkel_min_mach)) return false;
+    GasFieldReader reader={g,field,s,basis,gas.normal,ResidualVariables::Characteristic};
     const double inverse_sound=1./basis.sound_speed;
-    const auto project = [&](const double* u,double* w) {
-        return euler_detail::project_characteristic(basis,gas.normal,g.options.gamma,basis.kinetic_energy(),u,w,inverse_sound)==EulerStatus::Success;
+    // Проекция Роу читает только неизменные энтропийный и касательные
+    // столбцы. Для потока u перед нелинейным ограничением учитываем P.
+    const auto project = [&](const double* u,double* w,bool flux) {
+        if (euler_detail::project_characteristic(basis,gas.normal,g.options.gamma,basis.kinetic_energy(),u,w,
+                                                inverse_sound)!=EulerStatus::Success) return false;
+        if (g.options.turkel_min_mach) return split.transform(width-1,flux,w);
+        return true;
     };
     return general_characteristic_split(g,edge,s,ul,ur,fl,fr,speed,basis,reader,project,out);
 }

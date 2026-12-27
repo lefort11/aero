@@ -26,21 +26,7 @@ template<class System> struct KrylovOperations {
     }
     // Согласует локальные редукции и ошибки между процессами MPI.
     double reduce(const double* x, const double* y) const {
-        const auto& part = self().partition();
-        if (!part.reduce) return local_reduction(x, y);
-        double value = 0.;
-        std::exception_ptr failure;
-        try {
-            value = local_reduction(x, y);
-        } catch (...) {
-            failure = std::current_exception();
-            value = HUGE_VAL;
-        }
-        // Для исправного поля достаточно одной редукции. Бесконечный вклад при
-        // ошибке на любом ранге переводит все процессы в общую обработку сбоя.
-        value = part.reduce(value, y == nullptr);
-        if (!std::isfinite(value)) part.local([&] { if (failure) std::rethrow_exception(failure); });
-        return value;
+        return self().partition().checked_reduction([&]{return local_reduction(x,y);},!y);
     }
     // Обновляет векторы BiCGSTAB и одновременно вычисляет глобальную норму невязки.
     double update_norm(const KrylovUpdate& operation) const {
@@ -54,14 +40,18 @@ template<class System> struct KrylovOperations {
     double omega_projection() const {
         const auto& part=self().partition();
         double pair[2]{};
-        part.local([&] {
+        pair[0]=part.checked_reduction([&] {
 #ifdef AERO_WITH_KOKKOS_GPU
-            if (self().device>=0) { device_work::check(device_work::aero_device_krylov_project(self().device,self().count,self().work.t,self().work.r,pair)); return; }
+            if (self().device>=0) {
+                device_work::check(device_work::aero_device_krylov_project(self().device,self().count,self().work.t,self().work.r,pair));
+                return pair[0];
+            }
 #endif
             host_parallel::ensure_runtime();
             krylov_project(host_parallel::Execution(),self().count,self().work.t,self().work.r,pair);
-        });
-        if (part.reduce) for (auto& value:pair) value=part.reduce(value,false);
+            return pair[0];
+        },false);
+        if (part.reduce) pair[1]=part.reduce(pair[1],false);
         return pair[0]>0. && std::isfinite(pair[0]) ? pair[1]/pair[0] : 0.;
     }
     // Вычисляет глобальное скалярное произведение рабочих векторов.

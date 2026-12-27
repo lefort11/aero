@@ -1,3 +1,4 @@
+#include "../parallel/mpi_records.h"
 #include "row_execution.h"
 #include "aes.h"
 #include "volume_simplices.h"
@@ -12,7 +13,50 @@
 
 namespace aero {
 namespace viscosity {
+bool Aes::has_walls() const {
+    return !thermal.empty() || std::find(wall.begin(),wall.end(),1)!=wall.end();
+}
+
+void Aes::set_temperature(MeshIndex node,double ratio) {
+    const double energy=ratio/(op_.law.temperature_scale*(op_.law.gamma-1.));
+    if (!(energy>0.) || !std::isfinite(energy)) throw MeshError("invalid isothermal wall energy");
+    auto& code=wall[node];
+    if (code>=WallData::first) {
+        const WallData data{nullptr,thermal.data()};
+        if (data.at(wall.data(),node,op_.dim).internal!=energy)
+            throw MeshError("different isothermal wall temperatures at one node");
+        return;
+    }
+    // Одинаковая температура всех лопастей занимает одно число на процесс.
+    // Узел на границе с теплоизолированным участком получает заданную температуру.
+    constexpr std::size_t capacity=WallData::overflow-WallData::first;
+    const auto end=thermal.begin()+std::min(capacity,thermal.size());
+    const auto found=std::find(thermal.begin(),end,energy);
+    const auto index=static_cast<std::size_t>(found-thermal.begin());
+    code=static_cast<unsigned char>(WallData::first+index);
+    if (index==capacity) {
+        thermal.resize(capacity+wall.size());
+        thermal[capacity+node]=energy;
+    } else if (found==end) thermal.push_back(energy);
+}
+
 namespace {
+// Разбивает одинаковые проверки ячеек на независимые группы. Каждая группа
+// останавливается при первом несовпадении и пишет только в собственный флаг.
+template<class Check>
+bool all_cells(MeshIndex count, const Check& check) {
+    const auto groups=std::min<MeshIndex>(64,count);
+    std::array<unsigned char,64> failed{};
+    parallel_for(groups,[&](MeshIndex group) {
+        for (MeshIndex e=count*group/groups;e<count*(group+1)/groups;++e) {
+            if (check(e)) continue;
+            failed[group]=1;
+            return;
+        }
+    },2);
+    return std::find(failed.begin(),failed.begin()+groups,1)==failed.begin()+groups;
+}
+
 // Определяет топологический тип и локальные вершины объёмного элемента.
 Element describe(const MeshPartition& part, const PeriodicPartition* seam, const ResidualFrame& frame,
                  MeshIndex local) {
@@ -148,39 +192,29 @@ void Aes::remember_affine_input(MeshIndex cell,const Element& element) {
 bool Aes::use_affine_geometry() {
     if (!op_.affine || device_cell_gradients_) return false;
     prepare_device_cell_gradients();
-#ifdef AERO_HAS_TURBULENCE
     prepare_affine_filter_coordinates();
-#endif
     return true;
 }
 
-#ifdef AERO_HAS_TURBULENCE
 // На неподвижной сетке достаточно хранить координаты каждого узла один раз.
 // Исходный фильтр использует разности в локальном базисе. После поворота осей
 // или склейки периодических вершин те же индексы могут давать другие числа.
 void Aes::prepare_affine_filter_coordinates() {
     if (filter_extents_.empty() || tetra_cells_.size()!=cells_.size() ||
         tetra_position_.size()>=8*filter_extents_.size()) return;
-    const auto groups=std::min<MeshIndex>(64,cells_.size());
-    std::vector<unsigned char> exact(groups,1);
-    parallel_for(groups,[&](MeshIndex group) {
-        for (MeshIndex e=cells_.size()*group/groups;e<cells_.size()*(group+1)/groups;++e) {
-            const auto& cell=cells_[e];
-            const auto origin=tetra_position_[tetra_cells_[e].vertex[0]];
-            for (unsigned i=0;i<cell.count;++i) {
-                const auto n=tetra_cells_[e].vertex[i];
-                const Coordinate delta=tetra_position_[n]-origin;
-                if (cell.node[i]!=n || std::memcmp(&delta,&affine_input_[e].position[i],sizeof(delta))) {
-                    exact[group]=0;
-                    return;
-                }
-            }
+    const bool exact=all_cells(cells_.size(),[&](MeshIndex e) {
+        const auto& cell=cells_[e];
+        const auto origin=tetra_position_[tetra_cells_[e].vertex[0]];
+        for (unsigned i=0;i<cell.count;++i) {
+            const auto n=tetra_cells_[e].vertex[i];
+            const Coordinate delta=tetra_position_[n]-origin;
+            if (cell.node[i]!=n || std::memcmp(&delta,&affine_input_[e].position[i],sizeof(delta))) return false;
         }
-    },2);
-    if (std::find(exact.begin(),exact.end(),0)!=exact.end()) return;
+        return true;
+    });
+    if (!exact) return;
     coordinate_filters_.assign(filter_extents_.begin(),filter_extents_.end());
 }
-#endif
 
 // Для координат и готовых аффинных блоков используются одни и те же срезы.
 void Aes::prepare_device_cell_gradients() {
@@ -209,7 +243,6 @@ void Aes::finish_device_geometry() {
 // поэтому координатное и аффинное ядро записывают непересекающиеся градиенты.
 bool Aes::cache_affine_tiles(MeshIndex available) {
     affine_prefix_=0;
-#ifdef AERO_HAS_TURBULENCE
     if (coordinate_geometry_ && coordinate_all_hex_ && !implicit_coordinates_ &&
         op_.node_scale.active && op_.c_des>0. && !gradient_tiles_.empty() && available>256) {
         const MeshIndex capacity=(available-256)/sizeof(AffineHex);
@@ -218,9 +251,6 @@ bool Aes::cache_affine_tiles(MeshIndex available) {
             affine_prefix_=tile.first_cell+tile.cells;
         }
     }
-#else
-    (void)available;
-#endif
     return affine_prefix_!=0;
 }
 
@@ -264,7 +294,6 @@ bool Aes::use_coordinate_geometry(bool implicit) {
         pattern.prepare_pairs();
         tetra_patterns_.push_back(pattern);
     }
-#ifdef AERO_HAS_TURBULENCE
     if (!filters_.empty() && box_nodes_.empty()) {
         // Одинаковые формы уже получили один индекс при подготовке фильтра.
         // Храним средние производные один раз на форму, включая призмы и пирамиды.
@@ -280,7 +309,6 @@ bool Aes::use_coordinate_geometry(bool implicit) {
             std::copy_n(shape.gradient,8,mean.basis);
         });
     }
-#endif
     coordinate_all_hex_=std::all_of(cells_.begin(),cells_.end(),[](const Cell& cell) { return cell.count==8; });
     implicit_coordinates_=implicit;
     share_coordinate_nodes();
@@ -299,18 +327,10 @@ bool Aes::use_coordinate_geometry(bool implicit) {
 // Не предполагаем определённого типа ячеек, порядка узлов или отсутствия
 // периодичности. На каждой ячейке сравниваем столько номеров, сколько у неё вершин.
 void Aes::share_coordinate_nodes() {
-    const auto groups=std::min<MeshIndex>(64,cells_.size());
-    std::vector<unsigned char> same(groups,1);
-    parallel_for(groups,[&](MeshIndex group) {
-        for (MeshIndex e=cells_.size()*group/groups;e<cells_.size()*(group+1)/groups;++e) {
-            const auto& cell=cells_[e];
-            if (!std::equal(cell.node,cell.node+cell.count,tetra_cells_[e].vertex)) {
-                same[group]=0;
-                return;
-            }
-        }
-    },2);
-    shared_coordinate_nodes_=std::find(same.begin(),same.end(),0)==same.end();
+    shared_coordinate_nodes_=all_cells(cells_.size(),[&](MeshIndex e) {
+        const auto& cell=cells_[e];
+        return std::equal(cell.node,cell.node+cell.count,tetra_cells_[e].vertex);
+    });
     if (!shared_coordinate_nodes_ || tetra_patterns_.size()==1) return;
     // Связность уже есть, дополнительно нужен лишь номер разбиения. При одной
     // форме все номера нулевые и массив вовсе не выделяется.
@@ -318,7 +338,6 @@ void Aes::share_coordinate_nodes() {
     parallel_for(cells_.size(),[&](MeshIndex e){tetra_pattern_ids_[e]=tetra_cells_[e].pattern;});
 }
 
-#ifdef AERO_HAS_TURBULENCE
 // На произвольной сетке ориентацию каждого тетраэдра определяем по фактическим
 // координатам. Только после этого можно разделить одну формулу между ячейками.
 bool Aes::prepare_mean_areas() {
@@ -360,7 +379,6 @@ bool Aes::prepare_mean_areas() {
     if (mean_area_forms_.size()>1) mean_area_ids_.swap(masks);
     return true;
 }
-#endif
 
 // Градиенты газа нужны, пока суммируются вклады в узлы. Обрабатываем одну группу
 // элементов и затем отдаём ту же рабочую память следующей группе. При склейке MPI
@@ -417,10 +435,8 @@ void Aes::index_local_vertices() {
     }
 }
 
-// Строит геометрию и рабочие связи AES для выбранной подобласти и базиса импульса.
-void Aes::prepare(const MeshPartition& part, const PeriodicPartition* seam, const ResidualFrame& frame,
-                  const Processes& world, const ViscositySettings& settings, double gamma, double mach,
-                  MeshIndex rows, const Locate& locate) {
+// До склейки периодических узлов запоминает геометрические координаты и тип локальных ячеек.
+void Aes::prepare_coordinates(const MeshPartition& part, const ResidualFrame& frame, const Processes& world) {
     const auto mesh = part.mesh.view();
     keep_affine_input_=keep_affine_input_ && mesh.dimension==3 && mesh.cell_count>0;
     // Геометрический номер берём до склейки периодических узлов. Так один
@@ -448,12 +464,46 @@ void Aes::prepare(const MeshPartition& part, const PeriodicPartition* seam, cons
         for (MeshIndex i = 0; i < mesh.cell_count && hex_mesh_; ++i)
             hex_mesh_ = mesh.cell_nodes(i).size == 8;
     }
-    op_.row_count = rows;
+}
+
+// Упаковывает вершины прямоугольных гексаэдров для фильтра с учётом порядка обхода CPU и GPU.
+void Aes::prepare_box_nodes() {
+    // Если вся локальная сетка состоит из прямоугольных гексаэдров,
+    // выписываем восемь номеров в одинаковом геометрическом порядке.
+    // На GPU одновременные обращения соседних потоков лежат подряд.
+    if (op_.computes_les() && !op_.node_scale.active && op_.dim==3 && !cells_.empty() &&
+        std::all_of(filters_.begin(),filters_.end(),[](const turbulence::FilterCell& f){return f.rectangular_box;})) {
+        bool narrow=true;
+        for (const auto& cell:cells_)
+            for (auto n:cell.node) if (n>UINT32_MAX) narrow=false;
+        if (narrow) {
+            op_.box_stride=gpu_filter_ ? cells_.size() : 1;
+            op_.box_pitch=gpu_filter_ ? 1 : 8;
+            box_nodes_.resize(cells_.size()*8);
+            for (size_t e=0;e<cells_.size();++e) for (unsigned k=0;k<8;++k) {
+                const auto i=filters_[filter_indices_[e]].corner_node[k];
+                box_nodes_[op_.box_pitch*e+op_.box_stride*k]=static_cast<std::uint32_t>(cells_[e].node[i]);
+            }
+        }
+    }
+}
+
+// Строит геометрию и рабочие связи AES для выбранной подобласти и базиса импульса.
+void Aes::prepare(const MeshPartition& part, const PeriodicPartition* seam, const ResidualFrame& frame,
+                  const Processes& world, const ViscositySettings& settings, double gamma, double mach,
+                  MeshIndex rows, const Locate& locate, MeshIndex first_row, std::vector<MeshIndex>* cell_ids) {
+    const bool append=first_row!=~MeshIndex(0);
+    if (!append) first_row=0;
+    const auto mesh = part.mesh.view();
+    prepare_coordinates(part,frame,world);
+    // Блоки могут состоять из разных типов элементов. Упаковка для чисто
+    // гексаэдральной сетки требует однородности всей таблицы, включая будущие блоки.
+    if (append) hex_mesh_=false;
+    op_.row_count = first_row+rows;
     op_.law = {gamma,gamma*mach*mach,1./settings.reynolds,settings.prandtl,
                settings.law == "sutherland" ? settings.sutherland_s/settings.t_amb : 0.};
     std::vector<std::vector<MeshIndex>> by_node;
-    bool parallel_cells = world.size == 1 && mesh.cell_count >= 8192;
-#ifdef AERO_HAS_TURBULENCE
+    bool parallel_cells = !cell_ids && !append && world.size == 1 && mesh.cell_count >= 8192;
     parallel_cells = parallel_cells && (!op_.computes_les() || op_.node_scale.active);
     // Самостоятельный оператор AES может использовать поэлементный градиент.
     // Статический Δmax в этом режиме всё равно строится на полном узловом шаблоне.
@@ -472,23 +522,21 @@ void Aes::prepare(const MeshPartition& part, const PeriodicPartition* seam, cons
         }
     }
     if (op_.node_scale.active && op_.c_des>0.) {
-        ddes_nodes_.resize(rows);
+            ddes_nodes_.resize(first_row+rows);
         if (op_.fixed_ddes_length) for (MeshIndex n=0;n<rows;++n) {
+                const auto i=first_row+n;
             const double length=op_.les.scale==turbulence::Scale::Vol ?
-                op_.node_scale.volume_length(n,op_.dim) : op_.node_scale.edge_length[n];
-            ddes_nodes_[n].grid_length=op_.c_des*length;
+                    op_.node_scale.volume_length(i,op_.dim) : op_.node_scale.edge_length[i];
+                ddes_nodes_[i].grid_length=op_.c_des*length;
         }
     }
-#endif
     if (!parallel_cells) world.local([&] { by_node.resize(rows); });
     // Сохраняем адрес уже упакованной формы и средние производные для фильтра.
     using CachedShape = std::pair<MeshIndex, MeanGradient>;
     std::map<GradientBuilder::ShapeKey, CachedShape> shapes;
-#ifdef AERO_HAS_TURBULENCE
     // Индекс первой геометрической пары AES уже служит точным ключом формы:
     // порядок вершин, связность и относительные координаты при совпадении одинаковы.
     std::map<MeshIndex,MeshIndex> filter_by_shape;
-#endif
     // Добавляет элементный вклад в строящуюся геометрию AES.
     const auto add = [&](const Element& e) {
         MeanGradient mean{};
@@ -507,7 +555,6 @@ void Aes::prepare(const MeshPartition& part, const PeriodicPartition* seam, cons
             cell = cells_[found->second.first];
             mean = found->second.second;
         }
-#ifdef AERO_HAS_TURBULENCE
         if (op_.computes_les() && !op_.node_scale.active) {
             auto shape=filter_by_shape.emplace(cell.first_pair,filters_.size());
             filter_indices_.push_back(shape.first->second);
@@ -545,7 +592,6 @@ void Aes::prepare(const MeshPartition& part, const PeriodicPartition* seam, cons
                 filters_.push_back(filter);
             }
         }
-#endif
         if (keep_affine_input_) {
             affine_input_.emplace_back();
             remember_affine_input(cells_.size(),e);
@@ -555,11 +601,12 @@ void Aes::prepare(const MeshPartition& part, const PeriodicPartition* seam, cons
         for (unsigned i = 0; i < e.count; ++i) {
             cell.node[i] = locate(e.nodes[i],e.owners[i]);
             if (e.owners[i] == world.rank) {
-                by_node.at(cell.node[i]).push_back(8*cells_.size()+i);
+                by_node.at(cell.node[i]-first_row).push_back(8*cells_.size()+i);
                 op_.neighbour_count += e.count-1;
             }
         }
         cells_.push_back(cell);
+        if (cell_ids) cell_ids->push_back(e.id);
     };
 
     if (keep_affine_input_ && !parallel_cells) affine_input_.reserve(mesh.cell_count);
@@ -578,32 +625,27 @@ void Aes::prepare(const MeshPartition& part, const PeriodicPartition* seam, cons
                 if (part.node_owners[mesh.cell_nodes(i)[0]] != world.rank) continue;
                 const auto e = describe(part,seam,frame,i);
                 const std::set<int> destinations(e.owners,e.owners+e.count);
-                for (int p : destinations) send[p].append(reinterpret_cast<const char*>(&e),sizeof(e));
+                for (int p : destinations) mpi_records::pack(send[p],e);
             }
         });
         const auto received = world.exchange(send);
         world.local([&] {
             // Глобальный порядок элементов даёт одинаковый порядок сложения в строке на одном и нескольких процессах.
             std::map<MeshIndex,Element> sorted;
-            for (const auto& message : received) {
-                if (message.size()%sizeof(Element)) throw MeshError("AES: incomplete MPI element");
-                for (size_t k = 0; k < message.size(); k += sizeof(Element)) {
-                    Element e;
-                    std::memcpy(&e,message.data()+k,sizeof(e));
+            for (const auto& message:received)
+                mpi_records::each<Element,MeshError>(message,"AES: incomplete MPI element",[&](const Element& e) {
                     if (!sorted.emplace(e.id,e).second) throw MeshError("AES: duplicate MPI element");
-                }
-            }
-            hex_mesh_ = mesh.dimension == 3 && !sorted.empty();
+                });
+            hex_mesh_ = !append && mesh.dimension == 3 && !sorted.empty();
             for (const auto& item : sorted) hex_mesh_ = hex_mesh_ && item.second.count == 8;
             for (const auto& item : sorted) add(item.second);
         });
     }
     world.local([&] {
-        if (!parallel_cells) offsets_.push_back(0);
+        if (!parallel_cells) offsets_.resize(first_row+1,incidence_.size());
         for (const auto& row : by_node) {
             incidence_.insert(incidence_.end(),row.begin(),row.end());
             offsets_.push_back(incidence_.size());
-#ifdef AERO_HAS_TURBULENCE
             if (op_.computes_les() && !op_.node_scale.active) {
                 double sum=0., squared_length=0.;
                 for (MeshIndex entry:row) {
@@ -620,32 +662,10 @@ void Aes::prepare(const MeshPartition& part, const PeriodicPartition* seam, cons
                     ddes_nodes_.push_back({length,0.});
                 }
             }
-#endif
         }
-#ifdef AERO_HAS_TURBULENCE
-        // Если вся локальная сетка состоит из прямоугольных гексаэдров,
-        // выписываем восемь номеров в одинаковом геометрическом порядке.
-        // На GPU одновременные обращения соседних потоков лежат подряд.
-        if (op_.computes_les() && !op_.node_scale.active && op_.dim==3 && !cells_.empty() &&
-            std::all_of(filters_.begin(),filters_.end(),[](const turbulence::FilterCell& f){return f.rectangular_box;})) {
-            bool narrow=true;
-            for (const auto& cell:cells_)
-                for (auto n:cell.node) if (n>UINT32_MAX) narrow=false;
-            if (narrow) {
-                op_.box_stride=gpu_filter_ ? cells_.size() : 1;
-                op_.box_pitch=gpu_filter_ ? 1 : 8;
-                box_nodes_.resize(cells_.size()*8);
-                for (size_t e=0;e<cells_.size();++e) for (unsigned k=0;k<8;++k) {
-                    const auto i=filters_[filter_indices_[e]].corner_node[k];
-                    box_nodes_[op_.box_pitch*e+op_.box_stride*k]=static_cast<std::uint32_t>(cells_[e].node[i]);
-                }
-            }
-        }
-#endif
-#ifdef AERO_HAS_TURBULENCE
+        prepare_box_nodes();
         prepare_hex_filter();
-        prepare_material_vertices();
-#endif
+        if (!append) prepare_material_vertices();
         op_.element_order = hex_mesh_;
         op_.affine = affine_.empty() ? nullptr : affine_.data();
         op_.affine_cells = hex_mesh_ ? cells_.size() : 0;
@@ -654,10 +674,9 @@ void Aes::prepare(const MeshPartition& part, const PeriodicPartition* seam, cons
         op_.stencil = {coefficients_.empty() ? nullptr : coefficients_.data(), pair_heat_.data()};
         op_.offsets = offsets_.data();
         op_.incidence = incidence_.data();
-        wall.assign(rows,0);
+        wall.resize(op_.row_count,0);
     });
 }
-#ifdef AERO_HAS_TURBULENCE
 // Формирует связи элементов с узлами для осреднения материальных коэффициентов.
 void Aes::prepare_material_vertices() {
     if (cells_.empty() || (!material_from_sa_ && !op_.computes_les())) return;
@@ -730,7 +749,6 @@ void Aes::prepare_hex_filter() {
         }
     });
 }
-#endif
 
 // Буфер на 8192 гексаэдра занимает 2 МиБ. При точной упаковке индексов
 // используем на CPU то же представление связности, что и при загрузке на GPU.
@@ -759,7 +777,6 @@ void Aes::allocate_host(MeshIndex nodes, bool implicit) {
         gradient_cache_.resize(op_.gradient_tile_count ? 8*gradient_tiles_.front().cells : op_.vertex_count);
         op_.gradient_cache=gradient_cache_.data();
     }
-#ifdef AERO_HAS_TURBULENCE
     if (op_.node_scale.active && op_.computes_les()) {
         node_scale_storage_.host_work(op_.node_scale,nodes,op_.uses_node_vtm());
         op_.no_slip=wall.data();
@@ -783,7 +800,6 @@ void Aes::allocate_host(MeshIndex nodes, bool implicit) {
         op_.box_nodes=box_nodes_.empty() ? nullptr : box_nodes_.data();
         op_.filters=filters_.data(); op_.samples=samples_.data();
     }
-#endif
     gas_.resize(nodes);
     material_.resize(cells_.size());
     rows_.resize(wall.size());

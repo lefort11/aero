@@ -320,7 +320,7 @@ struct MeshReadLimits {
 };
 
 // Формат сетки версии 3. При чтении сигнатура различает текст, двоичные данные и двоичные блоки AEROLZMA.
-// Версия 1 отклоняется. Контейнер LZMA описан в source/io/README.txt.
+// Версия 1 отклоняется. Контейнер LZMA описан в source/io/README.md.
 //
 // Текст начинается с «AEROMESH 3 TEXT». Далее идут DIMENSION, COUNTS, X, Y, Z,
 // FACE_OFFSETS, FACE_NODES, CELL_OFFSETS, CELL_FACES, CELL_ORIENTATIONS, BOUNDARY_FACES, BOUNDARY_PATCH, PATCH_NAMES, END.

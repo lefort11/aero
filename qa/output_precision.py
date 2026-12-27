@@ -1,11 +1,10 @@
 """Проверяет точность выходных зон и автоматическое чтение историй FW-H."""
-import argparse
 import shutil
 import struct
 from pathlib import Path
 
 from fwh import COMMIT, plane
-from mpi_common import ROOT, mpi_workspace
+from mpi_common import ROOT, fwh_arguments, mpi_workspace
 from mpi_geometry import run
 
 
@@ -15,6 +14,8 @@ def history(path):
     assert data[:8] == b"AEROFH02"
     mode, = struct.unpack_from("<Q", data, 24)
     wind_bytes = 24 if (mode & 7) in (5, 6, 7) else 0
+    if mode & 16:  # Ещё девять вещественных параметров движения до размерности сетки.
+        wind_bytes += 72
     counts = struct.unpack_from("<4Q", data, 104 + wind_bytes)
     location, columns = struct.unpack_from("<QQ", data, 136 + wind_bytes)
     offset = 152 + wind_bytes
@@ -143,7 +144,7 @@ def check(work,args):
     for ext,options in (("vtk",[]),("plt",["--transient"])):
         run([vis,case/"grid.mesh",out/"global1.fields",out/f"export.{ext}",*options])
         assert (out/f"global1.{ext}").read_bytes()==(out/f"export.{ext}").read_bytes()
-    backend="backend=cuda\ndevices="+args.devices if args.gpu else "backend=cpu"
+    backend="backend=gpu\ndevices="+args.devices if args.gpu else "backend=cpu"
     for label in sources:
         reference(out,label)
         settings=out/"fwh.txt"
@@ -193,18 +194,6 @@ def check(work,args):
 
 
 if __name__=="__main__":
-    parser=argparse.ArgumentParser(description=__doc__)
-    for name in ("aero","fwh","meshdec"):
-        parser.add_argument("--"+name,type=Path,required=True)
-    parser.add_argument("--mpiexec",default="mpiexec")
-    parser.add_argument("--mpi",action="store_true")
-    parser.add_argument("--gpu",action="store_true")
-    parser.add_argument("--no-openmp",action="store_true")
-    parser.add_argument("--devices")
-    args=parser.parse_args()
-    if not args.devices:
-        args.devices="0,1" if args.mpi else "0"
-    elif not args.mpi:
-        args.devices=args.devices.split(",")[0]
+    args = fwh_arguments(__doc__, empty_default=True)
     with mpi_workspace("output-precision-") as directory:
         check(Path(directory),args)

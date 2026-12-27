@@ -1,8 +1,8 @@
 #include "../../tests/device_test_buffer.h"
 #include "timestep.h"
 #include "../explicit/explicit.h"
-#define AERO_EULERSOLVER_KERNEL_ONLY
-#include "../eulersolver/lax_friedrichs.h"
+#define AERO_RIEMANNSOLVER_KERNEL_ONLY
+#include "../riemannsolver/lax_friedrichs.h"
 #include "../../tests/device_cases.h"
 #include <stdexcept>
 

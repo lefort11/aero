@@ -11,10 +11,14 @@ endif()
 function(aero_mpi target definition)
     if(aero_mpi_enabled)
         target_compile_definitions(${target} PRIVATE ${definition})
+        if(AERO_BACKEND STREQUAL "CUDA" AND AERO_HAS_MPIX_CUDA)
+            target_compile_definitions(${target} PRIVATE AERO_MPI_QUERY_CUDA)
+        endif()
         target_link_libraries(${target} PRIVATE MPI::MPI_CXX)
     endif()
 endfunction()
 
+# Подключает к цели общие объекты и библиотеки выбранного GPU.
 function(aero_gpu target)
     if(TARGET aero_device)
         target_compile_definitions(${target} PRIVATE AERO_WITH_KOKKOS_GPU)
@@ -28,6 +32,7 @@ function(aero_gpu target)
     endif()
 endfunction()
 
+# Настраивает цель модуля с общими параметрами сборки проекта.
 function(aero_module target)
     add_library(${target} STATIC ${ARGN})
     target_link_libraries(${target} PUBLIC aero_settings)
@@ -40,34 +45,38 @@ target_compile_definitions(codecs PRIVATE Z7_ST)
 aero_module(aero_io source/io/lzma_stream.cpp source/io/expression.cpp
     source/io/fields.cpp source/io/fields_mesh.cpp source/io/field_history.cpp source/io/sha256.cpp
     source/io/settings.cpp source/io/settings_boundary.cpp source/io/output_settings.cpp
-    source/io/staged_field_file.cpp source/io/scheduled_output.cpp
+    source/io/history/settings.cpp source/io/history/table.cpp source/io/staged_field_file.cpp source/io/scheduled_output.cpp
     source/io/report.cpp source/io/report_explicit.cpp source/io/visualization/tecplot.cpp
     source/io/visualization/vtk.cpp source/io/visualization/zone_files.cpp)
 aero_module(aero_boundary source/bc/bc.cpp)
-target_link_libraries(aero_io PRIVATE codecs aero_boundary)
+# Начальный коэффициент MP нужен при чтении постановки, до загрузки сетки.
+aero_module(aero_mp5 source/reconstruction/mp5.cpp)
+target_link_libraries(aero_io PRIVATE codecs aero_boundary aero_mp5)
 aero_module(aero_mesh source/mesh/mesh.cpp)
 target_link_libraries(aero_mesh PUBLIC aero_io)
-aero_module(aero_euler source/eulersolver/euler.cpp source/eulersolver/characteristic.cpp
-    source/eulersolver/lax_friedrichs.cpp source/eulersolver/roe.cpp)
+aero_module(aero_riemannsolver source/riemannsolver/euler.cpp source/riemannsolver/characteristic.cpp
+    source/riemannsolver/lax_friedrichs.cpp source/riemannsolver/roe.cpp)
 aero_module(aero_reconstruction source/reconstruction/reconstruction.cpp
     source/reconstruction/ray_geometry.cpp source/reconstruction/stencil_builder.cpp
-    source/reconstruction/curved_stencil.cpp source/reconstruction/mp5.cpp)
-target_link_libraries(aero_reconstruction PUBLIC aero_mesh)
+    source/reconstruction/curved_stencil.cpp)
+target_link_libraries(aero_reconstruction PUBLIC aero_mesh aero_mp5)
 
 aero_module(aero_solver source/initial/initial.cpp source/bc/periodic.cpp
     source/bc/periodic_stencil.cpp source/cv/cv.cpp source/timestep/timestep.cpp
     source/explicit/explicit.cpp source/explicit/explicit_euler.cpp source/explicit/ssprk3.cpp
-    source/residual/residual.cpp source/implicit/block_jacobi.cpp source/implicit/bicgstab.cpp
-    source/implicit/bdf1_step.cpp source/implicit/spatial_jacobian.cpp)
+    source/residual/residual.cpp source/turkel/preconditioner.h
+    source/implicit/block_jacobi.cpp source/implicit/bicgstab.cpp
+    source/implicit/bdf1_step.cpp source/implicit/spatial_jacobian.cpp
+    source/multigrid/coarse_step.h source/multigrid/aggregates.cpp source/multigrid/coarse_step.cpp)
 set_source_files_properties(source/residual/residual.cpp PROPERTIES COMPILE_OPTIONS "${AERO_RESIDUAL_FLAGS}")
-target_link_libraries(aero_solver PUBLIC aero_reconstruction aero_euler)
+target_link_libraries(aero_solver PUBLIC aero_reconstruction aero_riemannsolver)
 if(TARGET aero_device)
     target_sources(aero_solver PRIVATE source/explicit/explicit_gpu.cpp source/timestep/timestep_gpu.cpp
         source/residual/residual_gpu.cpp)
     target_sources(aero_reconstruction PRIVATE source/reconstruction/reconstruction_gpu.cpp)
     aero_gpu(aero_solver)
     aero_gpu(aero_reconstruction)
-    aero_gpu(aero_euler)
+    aero_gpu(aero_riemannsolver)
 endif()
 
 set(partition_source source/mesh/partition.cpp source/mesh/mdec.cpp
@@ -78,30 +87,32 @@ aero_module(aero_runtime ${partition_source}
     source/aero/solver_timings.cpp source/aero/time_loop.cpp source/aero/run_control.cpp
     source/aero/recovery.cpp source/aero/indexed_io.cpp source/aero/mpi_fields.cpp
     source/aero/solver.cpp source/aero/momentum_frame.cpp source/aero/mpi_periodic.cpp
-    source/aero/mpi_periodic_match.cpp source/aero/partition_state.cpp source/aero/partition_output.cpp
+    source/aero/mpi_periodic_match.cpp source/aero/sector.cpp source/aero/partition_state.cpp source/aero/partition_output.cpp
     source/aero/partition_operator.cpp source/aero/surface_sampling.cpp source/aero/surface_output.cpp
     source/aero/mpi_stencil.cpp source/aero/partition_report.cpp source/aero/mpi_balance.cpp
-    source/aero/geometry.cpp source/aero/case_geometry.cpp)
+    source/aero/geometry.cpp source/aero/case_geometry.cpp
+    source/sponge/settings.h source/sponge/partition.cpp
+    source/viscosity/transport.h source/viscosity/aes.cpp source/viscosity/grad.cpp source/viscosity/affine_hex.cpp
+    source/turbulence/sa.h source/turbulence/diffusion.cpp source/turbulence/node_scale.cpp
+    source/turbulence/partition.cpp source/turbulence/wall.cpp source/turbulence/zone.cpp)
 target_link_libraries(aero_runtime PUBLIC aero_solver)
-add_executable(aero source/aero/main.cpp)
-target_link_libraries(aero PRIVATE aero_runtime)
-if(EXISTS "${PROJECT_SOURCE_DIR}/source/sponge/settings.h")
-    target_compile_definitions(aero_settings INTERFACE AERO_HAS_SPONGE=1)
-    target_sources(aero_runtime PRIVATE source/sponge/partition.cpp)
-endif()
-if(EXISTS "${PROJECT_SOURCE_DIR}/source/multigrid/coarse_step.h")
-    target_compile_definitions(aero_settings INTERFACE AERO_HAS_MULTIGRID=1)
-    target_sources(aero_solver PRIVATE source/multigrid/aggregates.cpp source/multigrid/coarse_step.cpp)
-endif()
-if(EXISTS "${PROJECT_SOURCE_DIR}/source/viscosity/transport.h")
-    target_compile_definitions(aero_settings INTERFACE AERO_HAS_VISCOSITY=1)
-    target_sources(aero_runtime PRIVATE source/viscosity/aes.cpp source/viscosity/grad.cpp source/viscosity/affine_hex.cpp)
-    if(EXISTS "${PROJECT_SOURCE_DIR}/source/turbulence/sa.h")
-        target_compile_definitions(aero_settings INTERFACE AERO_HAS_TURBULENCE=1)
-        target_sources(aero_runtime PRIVATE source/turbulence/diffusion.cpp source/turbulence/node_scale.cpp
-            source/turbulence/partition.cpp source/turbulence/wall.cpp source/turbulence/zone.cpp)
+if(aero_pg)
+    target_sources(aero_solver PRIVATE source/petrovgalerkin/grid.cpp source/petrovgalerkin/operator.cpp)
+    target_sources(aero_runtime PRIVATE source/petrovgalerkin/driver.cpp)
+    if(aero_rotation)
+        target_sources(aero_runtime PRIVATE source/petrovgalerkin/sliding.cpp)
     endif()
 endif()
+if(aero_rotation)
+    target_sources(aero_io PRIVATE source/rotation/revolutions.cpp)
+    target_sources(aero_runtime PRIVATE source/rotation/geometry.cpp source/rotation/blocks.cpp
+                   source/rotation/sliding_grid.cpp source/rotation/sliding_operator.cpp
+        source/rotation/sliding_median.cpp source/rotation/sliding_skew.cpp source/rotation/sliding_check.cpp
+            source/rotation/sliding_cut.cpp source/rotation/sliding_rays.cpp source/rotation/sliding_numbering.cpp
+            source/rotation/sliding_implicit.cpp source/rotation/sliding_output.cpp source/rotation/sliding.cpp)
+endif()
+add_executable(aero source/aero/main.cpp)
+target_link_libraries(aero PRIVATE aero_runtime)
 
 add_executable(fwh utils/fwh/main.cpp utils/fwh/settings.cpp utils/fwh/piece.cpp source/parallel/processes.cpp)
 target_link_libraries(fwh PRIVATE aero_mesh)

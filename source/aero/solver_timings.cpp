@@ -10,6 +10,37 @@
 #include <sstream>
 
 namespace aero {
+namespace {
+// Выводит интервалы каждого ранга отдельно. У полностью локального обмена
+// тоже есть стоимость постановки, но нет пересылаемых между рангами байтов.
+// До сбора отчётов профилирование отключено на всех процессах.
+void report_mpi(const Processes& world,MpiProfile& profile,std::ostream& out) {
+    profile.finish();
+    std::string text;
+    world.local([&] {
+        std::ostringstream data;
+        data.imbue(std::locale::classic());
+        data<<std::scientific<<std::setprecision(9);
+        const char* names[]={"compute","service","pack","unpack","gpu_to_host","host_to_gpu",
+                             "mpi_post","mpi_waitall","mpi_collective","mpi_check"};
+        static_assert(sizeof(names)/sizeof(*names)==MpiProfile::Count,"Missing MPI profile label");
+        // Счётчики sent и received описывают трафик. Время учтено в фазах MPI.
+        const auto row=[&](const char* name,const MpiProfile::Counter& c) {
+            data<<"mpi_detail\t"<<world.rank<<'\t'<<name<<'\t'<<c.calls<<'\t'<<c.seconds<<'\t'<<c.bytes<<'\n';
+        };
+        for (int i=0;i<MpiProfile::Count;++i)
+            row(names[i],profile[static_cast<MpiProfile::Phase>(i)]);
+        row("sent",profile.sent);
+        row("received",profile.received);
+        text=data.str();
+    });
+    const auto reports=world.gather_text(std::move(text));
+    if (world.rank) return;
+    out<<"mpi_detail\trank\tphase\tcalls\tseconds\tbytes\n";
+    for (const auto& report:reports) out<<report;
+}
+}
+
 // Настраивает сбор времён фаз и профилирование неявного решателя.
 SolverTimings::SolverTimings(const Processes& world, bool enabled, bool cuda, std::uint64_t first_step)
     : world_(world), enabled_(enabled), cuda_(cuda), first_(first_step) {
@@ -37,6 +68,7 @@ void SolverTimings::report(std::uint64_t last_step, std::ostream& out) {
     if (!enabled_)
         return;
     seconds_[Total] = std::chrono::duration<double>(WallTimer::Clock::now() - start_).count();
+    if (auto* detail=MpiProfile::current()) report_mpi(world_,*detail,out);
     calls_[Total] = 1;
     // При продолжении считаем только шаги текущего запуска.
     const auto steps = last_step - first_;

@@ -1,3 +1,5 @@
+#include "disjoint_set.h"
+#include "spatial_search.h"
 #include "../../tests/test_files.h"
 #include "mesh.h"
 #include "../../tests/test_suite.h"
@@ -915,6 +917,24 @@ void register_mesh_format() {
 
 // Формирует набор проверок модуля и выполняемых тестовых сценариев.
 void register_tests() {
+    add("Disjoint components and minimum periodic representative",[] {
+        DisjointSet<std::size_t> ordinary(4);
+        DisjointSet<MeshIndex,true> periodic(4);
+        require(!ordinary.connected() && DisjointSet<MeshIndex>(0).connected(),"Empty or separate components");
+        for (auto k:{0u,2u,1u}) {
+            ordinary.join(k,k+1);
+            periodic.join(k,k+1);
+        }
+        require(ordinary.connected() && ordinary.root(0)==3,"Keep the second root");
+        require(periodic.connected() && periodic.root(3)==0,"Keep the least periodic index");
+    });
+    add("Spatial bounds and stable axis selection",[] {
+        Coordinate low={{1.,0.,1.}},high=low;
+        spatial::include(low,high,{{-1.,2.,1.}});
+        require(spatial::longest_axis(low,high)==0,"First axis wins a tie");
+        spatial::include(low,high,{{0.,1.,-2.}});
+        require(spatial::longest_axis(low,high)==2,"Longest axis changes");
+    });
     register_compressed_mesh();
     register_entity_access();
     register_lower_dimensions();

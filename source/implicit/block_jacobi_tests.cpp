@@ -1,6 +1,5 @@
 #include "../../tests/test_field.h"
 #include "block_jacobi.h"
-#include "../parallel/modules.h"
 #include "../../tests/test_checks.h"
 #include <algorithm>
 #include <cmath>
@@ -23,10 +22,8 @@ void test_bdf1_linear_system(int device);
 void test_bdf1_step(int device);
 // Проверяет проходы и предобусловливание CSGS.
 void test_csgs(int device);
-#ifdef AERO_HAS_MULTIGRID
 // Проверяет ограничение, продление и принятие грубосеточной коррекции.
 void test_steady_multigrid(int device);
-#endif
 
 namespace {
 using aero::implicit::BlockJacobi;
@@ -144,10 +141,8 @@ void check_device(int device) {
     test_spatial_jacobian(device);
     test_bdf1_linear_system(device);
     test_bdf1_step(device);
-#ifdef AERO_HAS_MULTIGRID
     test_steady_multigrid(device);
     std::cout << "Steady multigrid passed on " << (device < 0 ? "CPU" : "GPU " + std::to_string(device)) << '\n';
-#endif
 }
 }
 

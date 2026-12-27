@@ -22,7 +22,9 @@ struct Argument {
 
 // Рабочее состояние одной метки. Заголовок общий для всех строк пакета.
 struct Signal {
+    // Имена столбцов исходной таблицы.
     std::vector<std::string> names;
+    // Строки отсчётов для совместной обработки.
     std::vector<Row> rows;
     std::unique_ptr<TableReader> input;          // Читатель только исходной метки.
     std::vector<Argument> arguments;             // Подготовленные входы sum или mean.
@@ -163,6 +165,7 @@ void write_rows(Signal& signal,size_t count) {
 }
 }
 
+// Загружает описание объединения и записывает выходные таблицы с заданным числом потоков.
 void combine(const std::string& config,int threads) {
     const auto defs=read_config(config);
     std::vector<Signal> signals(defs.size());

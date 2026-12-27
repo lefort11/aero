@@ -45,7 +45,7 @@ def check_boundary_retry(args, case, mesh, archive):
     for parallel in (False, True):
         cmd = [args.mpiexec, "-n", "2", args.aero] if parallel else [args.aero]
         if parallel and args.devices:
-            cmd += ["main:backend=cuda", f"cuda:devices={args.devices}"]
+            cmd += ["main:backend=gpu", f"gpu:devices={args.devices}"]
         cmd += [f"--input={case}", f"main:mesh={archive if parallel else mesh}",
                 "main:stabilization=low", "cfl:cfl_init=.5", "cfl:cfl_max=.5",
                 "cfl:cfl_min=.05", "main:report_every=1"]
@@ -62,10 +62,10 @@ def check_boundary_retry(args, case, mesh, archive):
 
 def single_backends(args):
     """Выбирает исполнителей для проверок на одной сетке без разбиения."""
-    for backend in ("cpu", "cuda") if args.devices else ("cpu",):
+    for backend in ("cpu", "gpu") if args.devices else ("cpu",):
         opts = [f"main:backend={backend}", "main:omp_threads=3"]
-        if backend == "cuda":
-            opts += [f"cuda:devices={args.devices.split(',')[0]}"]
+        if backend == "gpu":
+            opts += [f"gpu:devices={args.devices.split(',')[0]}"]
         yield backend, opts
 
 
@@ -164,7 +164,7 @@ def check(args, case):
     (case / "output.txt").write_text(
         "[all]\nfile=final.fields\nevery_time=.04\nlayout=global\nmulti=0\nformat=binary\nvariables=rho,ux,p,E\n"
     )
-    (case / "cuda.txt").write_text("devices=0\n")
+    (case / "gpu.txt").write_text("devices=0\n")
     archive = case / "sod.mdec"
     mesh = source / "grid.mesh"
     check_incident_edges(args, case, mesh)
@@ -190,7 +190,7 @@ def check(args, case):
             cmd = mpi if parallel else [args.aero]
             opts = ["main:mpi_rank_weights=1,8"] if parallel else []
             if parallel and args.devices:
-                opts += ["main:backend=cuda", f"cuda:devices={args.devices}"]
+                opts += ["main:backend=gpu", f"gpu:devices={args.devices}"]
             cmd = [*cmd, *common, *opts, f"main:mesh={archive if parallel else mesh}", f"--output={dest}",
                    f"main:stabilization={mode}"]
             log = run(cmd, success=mode != "off")
@@ -217,7 +217,7 @@ def check(args, case):
             log = run([args.aero, *common, f"main:mesh={mesh}", f"--output={case / 'quiet'}",
                        "main:stabilization=cfl", "main:report_every=0"])
             assert "CFL 4 -> 2 |" in log, log
-            assert "CFL 4 -> 2" in log.splitlines() and "MP alpha" not in log, log
+            assert "CFL 4 -> 2" in log.splitlines() and "MP alpha" not in log and "mp_alpha" not in log, log
         print("OK stabilization", mode)
     check_boundary_retry(args, case, mesh, archive)
 

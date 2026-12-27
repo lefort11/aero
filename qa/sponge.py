@@ -4,7 +4,7 @@ import math
 from pathlib import Path
 
 import measurements
-from mpi_common import backend_parser, mpi_workspace
+from mpi_common import backend_modes, backend_parser, mpi_workspace
 from mpi_fields import binary_snapshot
 from mpi_geometry import run
 from viscosity import max_difference, setup, solve
@@ -23,7 +23,7 @@ def conserved(fields, i):
     return rho, *momentum, fields["E"][i]
 
 
-def check_formula(coords, raw, target, result, depth, width=.5, speed=1.5):
+def check_formula(coords, raw, target, result, depth, width=.5, speed=1.5, dt=DT):
     """Сравнивает все компоненты с прямой взвешенной суммой, включая узлы вне слоя."""
     maximum = 0.
     active = 0
@@ -32,7 +32,7 @@ def check_formula(coords, raw, target, result, depth, width=.5, speed=1.5):
         keep = 1.
         if 0 < s <= 1:
             active += 1
-            keep = math.exp(math.log(1.e-4) * 4 * speed * DT * s**3 / width)
+            keep = math.exp(math.log(1.e-4) * 4 * speed * dt * s**3 / width)
         for q, ref, actual in zip(conserved(raw, i), conserved(target, i), conserved(result, i)):
             error = abs(actual - (keep * q + (1 - keep) * ref))
             if not math.isfinite(error):
@@ -79,6 +79,24 @@ def check(case, args):
         if args.gpu:
             assert measurements.error_below(max_difference(fields, calculate(name + "-gpu", gpu=True)), 2.e-11)
 
+    if args.pg:
+        # Кольцо выбирает несмежные узлы. Покрытия хватает для маски,
+        # но в PG после шага выполняется отдельный проход по номерам узлов.
+        # PG гасит средние, а в поле выдаёт значения полинома в вершинах.
+        # При однородном старте они совпадают. Внешнее поле задаёт разный
+        # эталон в каждом узле, поэтому видна и перестановка активных строк.
+        init.write_text("initial_type=formula\nrho=1.4\np=1.2\nux=0\nuy=0\n")
+        sponge.write_text("reference=fields\npath=initial/state.fields\n"
+                          "shape=cylinder\naxis=0 0 1\norigin=.5 .5 0\nstart=.1\n" + PROFILE)
+        pg = ("main:reconstruction=ebrpg3", "scheme:pg_delta_mode=local", "scheme:pg_max_addresses=0")
+        dt = 1.e-6
+        for gpu in ((False, True) if args.gpu else (False,)):
+            before = calculate(f"pg-raw-{gpu}", end=dt, enabled=False, gpu=gpu, extra=pg)
+            after = calculate(f"pg-damped-{gpu}", end=dt, gpu=gpu, extra=pg)
+            check_formula(coords, before, initial, after,
+                          lambda x, y, z: math.hypot(x - .5, y - .5) - .1, dt=dt)
+        init.write_text(GAS)
+
     # Две одинаковые экспоненты дают то же затухание, что и одна с квадратом epsilon.
     layer = FLAT + PROFILE
     sponge.write_text("layers=2\n" + "".join(f"{n}.{line}\n" for n in (1, 2) for line in layer.splitlines()))
@@ -122,9 +140,7 @@ def check(case, args):
         end = .016
         full = calculate(scheme + "-full", scheme, end)
         assert binary_snapshot(case / (scheme + "-full/state.fields"))[0][3] >= 2
-        for gpu, mpi in ((True, False), (False, True), (True, True)):
-            if (gpu and not args.gpu) or (mpi and not args.mpi) or (gpu and mpi and "," not in args.devices):
-                continue
+        for gpu, mpi in backend_modes(args):
             other = calculate(f"{scheme}-{gpu}-{mpi}", scheme, end, gpu=gpu, mpi=mpi)
             assert measurements.error_below(max_difference(full, other), 2.e-10)
 
@@ -171,7 +187,9 @@ def check_volume(case, args):
 
 
 if __name__ == "__main__":
-    arguments = backend_parser(__doc__).parse_args()
+    parser = backend_parser(__doc__)
+    parser.add_argument("--pg", action="store_true", help="Проверять отдельный проход гашения после явной стадии PG")
+    arguments = parser.parse_args()
     with mpi_workspace("sponge-") as directory:
         check(Path(directory), arguments)
     with mpi_workspace("sponge-3d-") as directory:

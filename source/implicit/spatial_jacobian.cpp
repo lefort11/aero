@@ -1,4 +1,5 @@
 #include "matrix_execution.h"
+#include "column_rows.h"
 #include "scalar_topology.h"
 #include "ordered_sweep.h"
 #include "spatial_jacobian.h"
@@ -8,12 +9,10 @@
 #include "spatial_jacobian_detail.h"
 #include "../parallel/parallel_for.h"
 #ifdef AERO_WITH_KOKKOS_GPU
-#include "../parallel/device_arrays.h"
+#include "../parallel/index_scratch.h"
 #endif
-#ifdef AERO_HAS_VISCOSITY
 #include "../viscosity/jacobian_pattern.h"
 #include "../viscosity/row_execution.h"
-#endif
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -60,49 +59,83 @@ void read_indices(const IndexList& list, std::vector<MeshIndex>& result) {
 struct BlockPattern {
     // Границы блочных строк, номера столбцов и соответствия соседей.
     std::vector<MeshIndex> rows, columns, neighbour;
-    // Строит блочный граф матрицы по собственным узлам, площадкам и обменным связям.
-    void build(const residual_detail::Geometry& g, MeshIndex count, const Partition& part) {
-        const auto* owned = part.host_owned;
-        rows.reserve(count + 1);
+    // Подключает к общему алгоритму таблицы узлов и AES на выбранном исполнителе.
+    static ColumnRows input(const residual_detail::Geometry& g,const Partition& part,bool device) {
+        ColumnRows data{};
+        data.edges=g.edges;
+        data.owned=device?part.owned:part.host_owned;
+        data.faces=g.surfaces;
+        data.offsets=g.offsets;
+        data.incidence=g.incidence;
+        const auto& aes=device?part.active_aes:part.host_aes;
+        if (aes.dim && !part.compact_jacobian) {
+            data.cells=aes.cells;
+            data.starts=aes.offsets;
+            data.entries=aes.incidence;
+        }
+        return data;
+    }
+
+    // На CPU достаточно рабочего места для самой длинной строки.
+    void build(const residual_detail::Geometry& g,MeshIndex count,const Partition& part) {
+        const auto op=input(g,part,false);
+        rows.reserve(count+1);
         neighbour.resize(g.offsets[g.nodes]);
-        std::vector<char> seen; // Переиспользуем отметки кратных связей для следующего узла.
-        for (MeshIndex row = 0; row < count; ++row) {
-            const MeshIndex i = owned ? owned[row] : row;
-            rows.push_back(columns.size());
-            columns.push_back(i);
-            const auto start = columns.size();
-            for (MeshIndex p = g.offsets[i]; p < g.offsets[i+1]; ++p) {
-                const auto f = g.incidence[p].face();
-                if (f >= g.edges) continue;
-                const auto& edge = g.surfaces[f];
-                neighbour[p] = edge.begin == i ? edge.end : edge.begin;
-                if (neighbour[p] != i) columns.push_back(neighbour[p]);
-            }
-#ifdef AERO_HAS_VISCOSITY
-            if (part.host_aes.dim && !part.compact_jacobian)
-                viscosity::append_columns(part.host_aes,i,columns);
-#endif
-            auto begin = columns.begin() + static_cast<std::ptrdiff_t>(start);
-            std::sort(begin, columns.end());
-            columns.erase(std::unique(begin, columns.end()), columns.end());
-            // Для обычного ребра можно сразу присвоить внедиагональный блок.
-            // На периодическом шве встречаются кратные рёбра: со второго вхождения складываем.
-            seen.assign(columns.size() - start, 0);
-            for (MeshIndex p = g.offsets[i]; p < g.offsets[i+1]; ++p) {
-                if (g.incidence[p].face() >= g.edges) continue;
-                if (neighbour[p] == i) {
-                    neighbour[p] = 0; // Петля в одной степени свободы не даёт вклада.
-                } else {
-                    const auto slot = std::lower_bound(columns.begin() + static_cast<std::ptrdiff_t>(start),
-                                                       columns.end(), neighbour[p]);
-                    const auto index = static_cast<MeshIndex>(slot - columns.begin());
-                    neighbour[p] = 2*index + static_cast<MeshIndex>(seen[index-start]);
-                    seen[index-start] = 1;
-                }
-            }
+        std::vector<MeshIndex> tmp;
+        for (MeshIndex r=0;r<count;++r) {
+            const auto need=op.capacity(r);
+            if (tmp.size()<need) tmp.resize(need);
+            const auto n=op.gather(r,tmp.data());
+            const auto start=columns.size();
+            rows.push_back(start);
+            columns.resize(start+n);
+            op.write(r,start,tmp.data(),n,{columns.data(),nullptr},{neighbour.data(),nullptr});
         }
         rows.push_back(columns.size());
     }
+
+#ifdef AERO_WITH_KOKKOS_GPU
+    // Формирует CSR сразу в массивах матрицы. Копии строк и столбцов нужны
+    // на CPU для раскраски CSGS и привязки элементов AES. Коды площадок
+    // остаются на устройстве до освобождения матрицы.
+    void build_device(SpatialBlocks& matrix,const Partition& part,int device,gpu::DeviceArrays& storage,
+                      MeshIndex entries) {
+        gpu::DeviceScope scope(device);
+        gpu::checked(scope.status);
+        storage.device=device;
+        gpu::DeviceArrays tmp;
+        tmp.device=device;
+        auto available=*part.dynamic_columns;
+        ColumnPlan plan{};
+        plan.input=input(matrix.grid,part,true);
+        const auto n=plan.count=matrix.row_count;
+        plan.raw=available.reserve<MeshIndex>(tmp,n+1);
+        plan.sizes=available.reserve<MeshIndex>(tmp,n);
+        plan.rows=storage.allocate<MeshIndex>(n+1);
+        device_work::check(device_work::aero_device_columns(device,plan,0));
+        MeshIndex capacity=0;
+        gpu::checked(gpu::copy(&capacity,plan.raw+n,sizeof(capacity),gpu::Copy::ToHost));
+        plan.scratch=available.reserve<MeshIndex>(tmp,capacity);
+        device_work::check(device_work::aero_device_columns(device,plan,1));
+        rows.resize(n+1);
+        gpu::checked(gpu::copy(rows.data(),plan.rows,rows.size()*sizeof(MeshIndex),gpu::Copy::ToHost));
+        // Номера рёбер кодируют также повторность, поэтому для них предел вдвое меньше.
+        const auto allocate=[&](MeshIndex len,bool small)->ColumnOutput {
+            if (small) return {nullptr,storage.allocate<std::uint32_t>(len)};
+            return {storage.allocate<MeshIndex>(len),nullptr};
+        };
+        auto nodes=matrix.grid.nodes;
+        nodes=std::max(nodes,part.host_aes.node_count);
+        columns.resize(rows.back());
+        plan.columns=allocate(columns.size(),nodes<=UINT32_MAX);
+        plan.neighbour=allocate(entries,columns.size()<=UINT32_MAX/2);
+        device_work::check(device_work::aero_device_columns(device,plan,2));
+        matrix.rows=plan.rows;
+        matrix.columns=plan.columns.view();
+        matrix.neighbour=plan.neighbour.view();
+        read_indices(matrix.columns,columns);
+    }
+#endif
 };
 
 // При совместной раскладке матрицы и CSGS после диагоналей идут блоки соседей.
@@ -130,10 +163,11 @@ void coefficient_offsets(const BlockPattern& graph, unsigned width, bool mixed,
 }
 
 // Обходы по цветам на GPU и по независимым участкам CPU используют те же строки.
-std::unique_ptr<CsgsOrder> prepare_sweep(MeshIndex nodes,const BlockPattern& graph,bool gpu,CsgsLayout& layout) {
+std::unique_ptr<CsgsOrder> prepare_sweep(MeshIndex nodes,const BlockPattern& graph,bool gpu,CsgsLayout& layout,
+                                         CsgsColors* colors=nullptr) {
     host_parallel::ensure_runtime();
     std::unique_ptr<CsgsOrder> order(new CsgsOrder(nodes,graph.rows,graph.columns,gpu,
-        static_cast<MeshIndex>(host_parallel::Execution().concurrency())));
+        static_cast<MeshIndex>(host_parallel::Execution().concurrency()),colors));
     layout.build(*order,graph.rows,graph.columns,gpu);
     return order;
 }
@@ -178,6 +212,7 @@ struct GpuMatrixPlan {
     CsgsLayout sweep;                  // Раскладка с выравниванием групп по 32 строки, если оно выгодно.
     std::vector<MeshIndex> first;     // Адреса коэффициентов матрицы в выбранной раскладке.
     MeshIndex bytes=0;                // Остаётся доступным также после передачи таблиц в решатель.
+    MeshIndex scalar_slots=0;         // Число скалярных коэффициентов SA в той же раскладке.
 };
 
 // Подготавливает структуру матрицы и раскраску перед выделением памяти GPU.
@@ -186,9 +221,7 @@ std::shared_ptr<GpuMatrixPlan> gpu_matrix_plan(const residual_detail::Geometry& 
     auto plan=std::make_shared<GpuMatrixPlan>();
     plan->pattern.build(g,rows,part);
     auto nodes=g.nodes;
-#ifdef AERO_HAS_VISCOSITY
-    if (part.host_aes.dim) nodes=part.host_aes.node_count;
-#endif
+    if (part.host_aes.dim) nodes=std::max(nodes,part.host_aes.node_count);
     if (part.shared_csgs) plan->order=prepare_sweep(nodes,plan->pattern,true,plan->sweep);
     const auto width=g.components();
     coefficient_offsets(plan->pattern,width,mixed_linear,part.shared_csgs ? &plan->sweep : nullptr,plan->first);
@@ -210,6 +243,7 @@ std::shared_ptr<GpuMatrixPlan> gpu_matrix_plan(const residual_detail::Geometry& 
     indices(plan->first);
     add(rows,width*width*sizeof(double));
     const auto neighbour_count=part.shared_csgs ? plan->sweep.source.size() : graph.columns.size()-rows;
+    plan->scalar_slots=part.shared_csgs ? neighbour_count : graph.columns.size();
     add(neighbour_count,width*width*sizeof(LinearCoefficient));
     if (part.shared_csgs) {
         indices(plan->order->sequence);
@@ -220,11 +254,61 @@ std::shared_ptr<GpuMatrixPlan> gpu_matrix_plan(const residual_detail::Geometry& 
     return plan;
 }
 
-// Оценивает память GPU для запланированной структуры матрицы.
-MeshIndex gpu_matrix_bytes(const GpuMatrixPlan& plan) { return plan.bytes; }
+// Возвращает число байтов матриц газа и при scalar также SA. Вторая матрица
+// заимствует индексы и раскраску газа, поэтому добавляем только коэффициенты.
+MeshIndex gpu_matrix_bytes(const GpuMatrixPlan& plan,bool scalar) {
+    if (!scalar) return plan.bytes;
+    if (plan.scalar_slots>(std::numeric_limits<MeshIndex>::max()-plan.bytes)/sizeof(LinearCoefficient))
+        throw std::length_error("GPU scalar matrix memory size overflow");
+    return plan.bytes+plan.scalar_slots*sizeof(LinearCoefficient);
+}
+
+// Вязкие ячейки не пересекают скользящий стык. Храним их адреса на
+// исполнителе отдельно от переменных столбцов, без второй копии на CPU.
+struct ViscousColumns {
+    viscosity::JacobianPattern host; // Вхождения ячеек в столбцы на CPU.
+    const MeshIndex* offsets=nullptr; // Границы вхождений на исполнителе.
+    const viscosity::ColumnElement* elements=nullptr; // Постоянные связи элементов с блоками матрицы.
+#ifdef AERO_WITH_KOKKOS_GPU
+    gpu::DeviceArrays card; // Владелец неизменных таблиц GPU.
+#endif
+    // Размечает граф по сетке part. Начала внутриблочных столбцов first
+    // нужны только при подвижном стыке. Таблицы живут до смены сетки или режима.
+    ViscousColumns(const Partition& part,const BlockPattern& graph,const MeshIndex* first,int device) {
+        auto aes=part.host_aes;
+        if (part.fixed_blocks) aes.node_count=part.fixed_blocks->back();
+        host.build(aes,graph.rows,graph.columns,part.compact_jacobian,first);
+#ifdef AERO_WITH_KOKKOS_GPU
+        if (device>=0) {
+            gpu::DeviceScope scope(device);
+            gpu::checked(scope.status);
+            card.device=device;
+            offsets=card.upload(host.offsets);
+            elements=card.upload(host.elements);
+            host={};
+            return;
+        }
+#else
+        (void)device;
+#endif
+        offsets=host.offsets.data();
+        elements=host.elements.data();
+    }
+};
 
 // Владельцы геометрии, блоков и буферов пространственной матрицы.
 struct SpatialJacobian::Storage {
+    // У статической сетки адреса задаёт владелец пространственной невязки.
+    Storage() = default;
+    // Сохраняет геометрию исполнителя id и обмены part. Если передан host,
+    // откладывает построение столбцов до первого обращения к матрице.
+    Storage(int id,const residual_detail::Geometry& active,const Partition& part,
+            const residual_detail::Geometry* host) : device(id),partition(part) {
+        blocks.grid=active;
+        if (host) pending.reset(new residual_detail::Geometry(*host));
+    }
+    // Копия описателя CPU до первого запроса CSR. Сами таблицы принадлежат графу текущего слоя.
+    std::unique_ptr<residual_detail::Geometry> pending;
     MeshIndex scalar_slots=0; // Полная длина строк до выгрузки геометрии GPU.
 
     std::shared_ptr<const SpatialResidual::Impl> geometry_owner; // Владелец адресов в blocks.grid.
@@ -234,6 +318,7 @@ struct SpatialJacobian::Storage {
     bool ready = false;        // Некорректная площадка запрещает пользоваться частично обновлённой матрицей.
     Partition partition;      // Обмен данными и глобальные нормы данной подобласти.
     std::unique_ptr<CsgsOrder> order;  // Разбиение по цветам или потокам, только для CSGS.
+    CsgsColors colors; // Жадная раскраска предыдущего положения подвижных блоков на GPU.
     std::unique_ptr<CsgsOrder> reserved_order; // Готовая раскраска, ещё не загруженная при первой поправке.
     // Порядок строк для цветных проходов.
     CsgsLayout layout;
@@ -244,14 +329,13 @@ struct SpatialJacobian::Storage {
     std::vector<double> forward_host; // Промежуточный результат прямого прохода.
     // Промежуточный вектор прямого прохода.
     double* forward = nullptr;
-#ifdef AERO_HAS_VISCOSITY
     // Вязкая часть линеаризованного оператора.
     viscosity::Jacobian viscous{};
     // Постоянная структура вязких связей матрицы.
-    viscosity::JacobianPattern viscous_pattern;
+    std::unique_ptr<ViscousColumns> viscous_pattern;
+    std::vector<MeshIndex> local_first; // Сдвиги внутриблочных столбцов после смены ореола.
     // Рабочие градиенты вязкого якобиана.
     std::vector<viscosity::Gradient> gradients;
-#endif
     BlockPattern pattern;     // Номера строк, соседей и блоков на CPU.
     std::vector<double> diagonal; // По одному числу на уравнение и узел при сохранении матрицы.
     std::vector<double> entries, faces; // Коэффициенты всей матрицы и временные производные площадок на CPU.
@@ -273,18 +357,35 @@ SpatialJacobian::SpatialJacobian(const SpatialResidual& residual, bool for_linea
 }
 // Подготавливает структуру пространственной матрицы для заданной геометрии.
 SpatialJacobian::SpatialJacobian(const residual_detail::Geometry& host, const residual_detail::Geometry& active,
-                                     int device, const Partition& partition, bool for_linear_solver) : storage_(new Storage) {
-    storage_->partition = partition;
-    storage_->device = device;
-    storage_->blocks.grid = active;
-    allocate_blocks(host,for_linear_solver);
+                                     int device, const Partition& partition, bool for_linear_solver)
+    : storage_(new Storage(device,active,partition,
+                           for_linear_solver && partition.dynamic_columns && !partition.steady_steps ? &host : nullptr)) {
+    if (!storage_->pending) allocate_blocks(host,for_linear_solver);
+}
+// При движении стыка временной предиктор может закончить слой без единого
+// обращения к матрице. Храним только описание нового графа до первой сборки.
+void SpatialJacobian::rebind_graph(const residual_detail::Geometry& host, const residual_detail::Geometry& active,
+                                   const Partition& partition) {
+    std::unique_ptr<Storage> next(new Storage(storage_->device,active,partition,&host));
+    if (partition.fixed_blocks && partition.fixed_blocks==storage_->partition.fixed_blocks)
+        next->colors=std::move(storage_->colors);
+    if (partition.fixed_blocks && partition.fixed_blocks==storage_->partition.fixed_blocks &&
+        partition.compact_jacobian==storage_->partition.compact_jacobian)
+        next->viscous_pattern=std::move(storage_->viscous_pattern);
+    storage_=std::move(next);
+}
+// Вызывается внутри согласованной локальной операции до записи любых коэффициентов.
+void SpatialJacobian::ensure_blocks() {
+    if (!storage_->pending) return;
+    allocate_blocks(*storage_->pending,true);
+    storage_->pending.reset();
 }
 // Выделяет коэффициенты матрицы согласно подготовленной раскладке.
 void SpatialJacobian::allocate_blocks(const residual_detail::Geometry& host, bool for_linear_solver) {
     auto& s = *storage_;
     const auto& partition = s.partition;
     auto& b = s.blocks;
-    b.row_count = partition.extend_vector ? partition.rows : host.nodes;
+    b.row_count = node_count();
     b.face_count = partition.share_blocks ? partition.faces : host.faces;
     b.computed = partition.computed;
     // При проверке бюджета уже построили эти таблицы на CPU. Перенос
@@ -296,7 +397,13 @@ void SpatialJacobian::allocate_blocks(const residual_detail::Geometry& host, boo
         s.first=std::move(reserved->first);
         s.reserved_order=std::move(reserved->order);
         s.layout=std::move(reserved->sweep);
-    } else {
+    }
+#ifdef AERO_WITH_KOKKOS_GPU
+    else if (s.device>=0 && partition.dynamic_columns) {
+        s.pattern.build_device(b,partition,s.device,s.arrays,host.offsets[host.nodes]);
+    }
+#endif
+    else {
         s.pattern.build(host,b.row_count,partition);
     }
     s.scalar_slots=s.pattern.columns.size();
@@ -314,26 +421,35 @@ void SpatialJacobian::allocate_blocks(const residual_detail::Geometry& host, boo
     if (!reuse && s.mixed && !(s.device >= 0 && s.partition.shared_csgs))
         coefficient_offsets(s.pattern,host.components(),s.mixed,nullptr,s.first);
     const auto faces = (host.faces + host.edges) * stride;
-#ifdef AERO_HAS_VISCOSITY
     b.viscous = partition.host_aes.dim != 0;
     if (b.viscous) {
         b.direct_faces=s.device>=0 && (partition.active_aes.affine || partition.active_aes.tetra.cells) && partition.compact_jacobian &&
                        !partition.share_blocks && !partition.extend_vector;
-        if (!b.direct_faces)
-            s.viscous_pattern.build(partition.host_aes,s.pattern.rows,s.pattern.columns,partition.compact_jacobian);
+        if (!b.direct_faces) {
+            if (partition.fixed_blocks)
+                s.local_first=viscosity::JacobianPattern::local_starts(*partition.fixed_blocks,s.pattern.rows,s.pattern.columns);
+            if (!s.viscous_pattern)
+                s.viscous_pattern.reset(new ViscousColumns(partition,s.pattern,s.local_first.data(),s.device));
+            s.viscous.offsets=s.viscous_pattern->offsets;
+            s.viscous.elements=s.viscous_pattern->elements;
+        }
         s.viscous.aes = partition.active_aes;
         s.viscous.value_count = doubles;
         s.viscous.single_count = singles;
     }
-#endif
+    // У направленных связей стыка на CPU можно сразу записать производные
+    // в строку. На GPU выгоднее сохранить параллелизм по всем граням.
+    if (s.device<0 && partition.fixed_blocks && !partition.share_blocks) b.direct_faces=true;
 #ifdef AERO_WITH_KOKKOS_GPU
     if (s.device >= 0) {
         gpu::DeviceScope scope(s.device);
         gpu::checked(scope.status);
         s.arrays.device = s.device;
-        b.rows = s.arrays.allocate(s.pattern.rows.size(), s.pattern.rows.data());
-        b.columns = upload_indices(s.arrays,s.pattern.columns);
-        b.neighbour = upload_indices(s.arrays,s.pattern.neighbour);
+        if (!b.rows) {
+            b.rows = s.arrays.allocate(s.pattern.rows.size(), s.pattern.rows.data());
+            b.columns = upload_indices(s.arrays,s.pattern.columns);
+            b.neighbour = upload_indices(s.arrays,s.pattern.neighbour);
+        }
         if (!s.partition.shared_csgs) {
             b.values = s.arrays.allocate<double>(doubles);
             if (s.mixed) {
@@ -344,35 +460,27 @@ void SpatialJacobian::allocate_blocks(const residual_detail::Geometry& host, boo
         // Вязкий Якобиан расходует градиенты до вычисления производных потока
         // на рёбрах. Обе стадии используют одну выровненную область на GPU.
         std::size_t scratch_bytes=b.direct_faces ? 0 : faces*sizeof(double);
-#ifdef AERO_HAS_VISCOSITY
         if (b.viscous) {
-            const auto& pattern = s.viscous_pattern;
-            if (b.direct_faces) {
+            if (!s.viscous_pattern) {
                 s.viscous.row_offsets=b.rows;
                 s.viscous.column_nodes=b.columns;
-            } else {
-                s.viscous.offsets=s.arrays.upload(pattern.offsets);
-                s.viscous.elements=s.arrays.upload(pattern.elements);
-            }
-            // На целой сетке можно собрать столбцы той же группой элементов,
-            // что и невязку. Градиенты потребляются до перехода к следующей группе.
-            if (b.direct_faces)
                 s.viscous.gradients = s.viscous.aes.gradient_cache;
+            } else if (partition.fixed_blocks) {
+                s.viscous.row_offsets=b.rows;
+                s.viscous.local_first=s.arrays.upload(s.local_first);
+                std::vector<MeshIndex>().swap(s.local_first);
+            }
             const auto vertices = s.viscous.gradients ? 0 : s.viscous.aes.vertex_count;
             if (vertices > std::numeric_limits<std::size_t>::max() / sizeof(viscosity::Gradient))
                 throw std::length_error("Spatial Jacobian: gradient array too large");
             scratch_bytes = std::max(scratch_bytes, static_cast<std::size_t>(vertices) * sizeof(viscosity::Gradient));
             s.viscous.values = b.values;
             s.viscous.layout = b.layout;
-            s.viscous_pattern = {};
         }
-#endif
         auto* scratch = s.arrays.allocate<unsigned char>(scratch_bytes);
         b.face_values = reinterpret_cast<double*>(scratch);
-#ifdef AERO_HAS_VISCOSITY
         if (b.viscous && !s.viscous.gradients)
             s.viscous.gradients = reinterpret_cast<viscosity::Gradient*>(scratch);
-#endif
         // Для раскраски до первой сборки нужны только строки и столбцы.
         // Начальную норму steady солвер вычисляет ещё до запроса самого Якобиана.
         if (s.partition.shared_csgs) std::vector<MeshIndex>().swap(s.pattern.neighbour);
@@ -385,22 +493,22 @@ void SpatialJacobian::allocate_blocks(const residual_detail::Geometry& host, boo
         s.neighbour_entries.resize(singles);
         b.layout = {s.first.data(),1,s.neighbour_entries.data()};
     }
-    s.faces.resize(faces);
+    if (!b.direct_faces) s.faces.resize(faces);
     b.rows = s.pattern.rows.data();
     b.columns = s.pattern.columns.data();
     b.neighbour = s.pattern.neighbour.data();
     b.values = s.entries.data();
     b.face_values = s.faces.data();
-#ifdef AERO_HAS_VISCOSITY
     if (b.viscous) {
-        s.viscous.offsets = s.viscous_pattern.offsets.data();
-        s.viscous.elements = s.viscous_pattern.elements.data();
+        if (partition.fixed_blocks) {
+            s.viscous.row_offsets=b.rows;
+            s.viscous.local_first=s.local_first.data();
+        }
         s.gradients.resize(s.viscous.aes.vertex_count);
         s.viscous.gradients = s.gradients.data();
         s.viscous.values = b.values;
         s.viscous.layout = b.layout;
     }
-#endif
 }
 // Освобождает принадлежащие объекту ресурсы при завершении его времени жизни.
 SpatialJacobian::~SpatialJacobian() = default;
@@ -411,7 +519,10 @@ void SpatialJacobian::assemble(const double* u, const double* initial) {
     assemble_matrix(u, initial, nullptr, 0.);
 }
 // Возвращает число узлов в текущем представлении.
-MeshIndex SpatialJacobian::node_count() const { return storage_->blocks.row_count; }
+MeshIndex SpatialJacobian::node_count() const {
+    const auto& s=*storage_;
+    return s.partition.extend_vector ? s.partition.rows : s.blocks.grid.nodes;
+}
 // Возвращает обмены и редукции распределённой матрицы.
 const Partition& SpatialJacobian::partition() const { return storage_->partition; }
 // Возвращает пространственную размерность обрабатываемой сущности.
@@ -453,11 +564,15 @@ void SpatialJacobian::prepare_csgs(bool pack_values) {
     }
 #endif
     MeshIndex state_nodes = b.grid.nodes;
-#ifdef AERO_HAS_VISCOSITY
-    if (b.viscous) state_nodes = s.viscous.aes.node_count;
-#endif
+    // У AES бывают удалённые вершины вне рёбер. На скользящем стыке, наоборот,
+    // текущий граф может содержать дополнительные столбцы другого MPI-процесса.
+    if (b.viscous) state_nodes = std::max(state_nodes,s.viscous.aes.node_count);
     auto order=std::move(s.reserved_order);
-    if (!order) order=prepare_sweep(state_nodes,*graph,s.device>=0,s.layout);
+    if (!order) {
+        s.colors.blocks=s.partition.fixed_blocks;
+        order=prepare_sweep(state_nodes,*graph,s.device>=0,s.layout,
+                            s.device>=0 && s.colors.blocks ? &s.colors : nullptr);
+    }
     auto& view = s.sweep;
     auto& plan=s.packing;
     plan.input=b.layout;
@@ -503,14 +618,12 @@ void SpatialJacobian::prepare_csgs(bool pack_values) {
             if (s.first.empty()) coefficient_offsets(*graph,plan.width,s.mixed,&s.layout,s.first);
             b.layout = {upload_indices(s.arrays,s.first), plan.lanes, plan.neighbour_values};
             std::vector<MeshIndex>().swap(s.first);
-#ifdef AERO_HAS_VISCOSITY
             // Обнуление перед вязкой сборкой должно охватить также промежутки
             // выравнивания строк CSGS. Иначе в конце последнего пакета останутся старые значения.
             s.viscous.value_count = double_count;
             s.viscous.single_count = s.mixed ? coefficients : 0;
             s.viscous.layout = b.layout;
             s.viscous.values = b.values;
-#endif
         } else {
             plan.source=s.arrays.upload(s.layout.source);
             if (s.mixed) plan.neighbour_values = s.arrays.allocate<LinearCoefficient>(coefficients);
@@ -549,6 +662,7 @@ void SpatialJacobian::prepare_csgs(bool pack_values) {
 
 // Скалярная матрица использует готовую раскраску без перепаковки газовых коэффициентов.
 ScalarTopology SpatialJacobian::scalar_topology(bool colored) {
+    ensure_blocks();
     auto& s=*storage_;
     if (colored && !s.order) prepare_csgs(false);
     return {s.blocks.rows,s.blocks.columns,s.sweep,colored ? &s.order->offsets : nullptr,
@@ -613,16 +727,20 @@ void SpatialJacobian::prepare_jacobi(BlockJacobi& jacobi) const {
 
 // Собирает пространственные производные и временной вклад матрицы шага.
 void SpatialJacobian::assemble_matrix(const double* u, const double* initial, const double* volumes, double dt,
-                                     bool simplified, bool roe, const PhaseTiming& timing) {
-#ifndef AERO_HAS_VISCOSITY
-    (void)timing;
-#endif
+                                     bool simplified, bool roe, const PhaseTiming& timing, TimeOrigin time_start) {
     auto& s = *storage_;
     s.ready = false;
     auto& b = s.blocks;
     b.local_steps = SteadyNodeSteps::active(s.partition.steady_steps);
     b.simplified = simplified;
     b.roe = roe;
+    b.time_start=time_start;
+    b.absorption=s.partition.absorption;
+#ifdef AERO_HAS_ROTATION
+    b.motion=s.partition.motion;
+    if (s.partition.phase_time)
+        b.motion.boundary=b.motion.frame.spin.project(*s.partition.phase_time);
+#endif
     // Только владелец площадки дифференцирует поток. До обмена все ранги
     // согласуют ошибки, в том числе ранги без единственной собственной строки.
     s.partition.local([&] {
@@ -635,7 +753,6 @@ void SpatialJacobian::assemble_matrix(const double* u, const double* initial, co
             s.pattern = BlockPattern{};
         }
 #endif
-#ifdef AERO_HAS_VISCOSITY
         if (b.viscous && b.row_count) timing.measure(PhaseTiming::ViscousMatrix,[&] {
             // Заполняем вязкую часть первой. Строки конвекции затем добавят свои блоки,
             // закрепят импульс на стенке и сохранят полную пространственную диагональ.
@@ -651,7 +768,6 @@ void SpatialJacobian::assemble_matrix(const double* u, const double* initial, co
                 viscosity::assemble_jacobian(v,u,viscosity::execution::MatrixAssembly<host_parallel::Execution>{exec});
             }
         });
-#endif
         if (b.direct_faces) {
             b.assembly_state=u;
             b.assembly_initial=initial;
@@ -702,6 +818,7 @@ void SpatialJacobian::apply(const double* x, double* y) const {
         host_parallel::ensure_runtime();
         matrix_rows::multiply(host_parallel::Execution(),s.blocks,extended,y);
     });
+    s.partition.project(y);
 }
 }
 }

@@ -3,8 +3,14 @@
 #include <Kokkos_Core.hpp>
 #include "device_work.h"
 #include "device_execution.h"
+#include "../io/history/wall_panels.h"
+#ifdef AERO_HAS_ROTATION
+#include "../rotation/torque.h"
+#endif
 #include "../bc/sem/update.h"
 #include "../aero/partition_execution.h"
+#include "../aero/mpi_calibration.h"
+#include "device_faces.h"
 #include "../explicit/stage_execution.h"
 #include "../residual/step_execution.h"
 
@@ -14,6 +20,16 @@ namespace {
 using namespace residual_detail;
 using Range = DeviceRange<>;
 }
+// Пакет калибровки всегда трёхмерный, без границ и опор. Выбор той же
+// строки напрямую не требует загрузки ядер всех схем в процесс слайдинга.
+// Выходной буфер потока и флаг bad остаются на выбранной карте.
+const char* aero_device_flux_probe(const FaceBatch& batch,MeshIndex* bad) {
+    using Row=face_kernels::FluxRow<false,face_kernels::FaceVisit::Interior>;
+    const Row row{batch,bad};
+    // Собственный тип запуска важен для ленивой загрузки CUDA. Передача row
+    // напрямую связывает пробу с одноимённым ядром из device_work_faces.
+    return run_rows(-1,"Aero: MPI flux probe",batch.count,KOKKOS_LAMBDA(MeshIndex i) { row(i); });
+}
 // Ставим общий оператор SEM в очередь перед чтением профилей граничным ядром.
 const char* aero_device_sem(const sem::Update& update, MeshIndex count, void* stream) {
     // Выбор очереди сохраняет порядок и при асинхронном вызове SpatialResidual.
@@ -21,12 +37,34 @@ const char* aero_device_sem(const sem::Update& update, MeshIndex count, void* st
         for_indices(exec, "Aero: synthetic inlet", count, update);
     });
 }
-#ifdef AERO_HAS_SPONGE
 // Запускает общий поузловой оператор поглощения в потоке решателя.
 const char* aero_device_sponge(const sponge::Update& update, Index count) {
-    return run_rows(-1, "Aero: sponge layer", count, update);
+    return on_device(nullptr,[&](const Execution& exec) { update.launch(exec,count); });
+}
+// Выполняет редукцию в той же очереди, где получено принятое поле.
+// Записывает count сил стенки в буфер panels на GPU, возвращает текст ошибки или nullptr.
+const char* aero_device_wall_panels(const history::WallPanels& panels, MeshIndex count) {
+    return run_rows(-1,"Aero: FW-H wall forces",count,panels);
+}
+
+const char* aero_device_history_force(const history::Force& force, Index count, Coordinate* result) {
+    return on_device(nullptr,[&](const Execution& exec) {
+        history::integrate(Range(exec,0,count),force,*result);
+    });
+}
+#ifdef AERO_HAS_ROTATION
+// Запускает в очереди текущей карты общий интеграл силы и момента по count площадкам.
+// Возвращает текст ошибки или nullptr. Результат редукции записывается в result.
+const char* aero_device_history_torque(const rotation::Torque& work, MeshIndex count, rotation::WallLoad* result) {
+    return on_device(nullptr,[&](const Execution& exec) {
+        history::integrate(Range(exec,0,count),work,*result);
+    });
 }
 #endif
+// Исполняет общее ядро мониторинга в очереди решателя до первой стадии.
+const char* aero_device_history_local(const history::LocalSample& sample, Index count) {
+    return run_rows(-1,"Aero: probe steps",count,sample);
+}
 // Вычисляет диагностическую производную давления по времени на GPU.
 const char* aero_device_pressure_rate(const partition_detail::PressureRate& rate, Index count) {
     return run_rows(-1, "Aero: pressure time derivative", count, rate);
@@ -100,11 +138,7 @@ const char* aero_device_owned_stage(const partition_detail::Grid& input, explici
                                     double dt, partition_detail::StageSave save) {
     const auto g = input;
     return on_device(nullptr, [&](const Execution& exec) {
-        const viscosity::Operator* material = nullptr;
-#ifdef AERO_HAS_TURBULENCE
-        material = g.filtered_gas;
-#endif
-        partition_detail::advance_rows<true>(exec,g,stage,dt,save,material,nullptr);
+        partition_detail::advance_rows<true>(exec,g,stage,dt,save,g.filtered_gas,nullptr);
     });
 }
 // Упаковывает или распаковывает выбранные узловые записи на GPU.

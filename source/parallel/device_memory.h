@@ -1,6 +1,7 @@
 #ifndef AERO_PARALLEL_DEVICE_MEMORY_H
 #define AERO_PARALLEL_DEVICE_MEMORY_H
 #include "device_api.h"
+#include "mpi_profile.h"
 #include <cstddef>
 
 namespace aero {
@@ -23,7 +24,9 @@ AERO_DEVICE_ENTRY Status current(int* device);
 AERO_DEVICE_ENTRY Status select(int device);
 // Возвращает PCI-адрес карты для сопоставления физических устройств.
 AERO_DEVICE_ENTRY Status bus_id(char* text, int capacity, int device);
-// Запрашивает свободный и полный объём памяти текущей карты.
+// Возвращает исходные показания драйвера в байтах без поправок планировщика на лимиты ОС.
+AERO_DEVICE_ENTRY Status driver_memory_info(std::size_t* available, std::size_t* total);
+// Запрашивает доступный для планирования и полный объём памяти текущей карты в байтах.
 AERO_DEVICE_ENTRY Status memory_info(std::size_t* available, std::size_t* total);
 
 // Все размеры указаны в байтах. Между стадиями выделенный Kokkos буфер остаётся на карте.
@@ -44,13 +47,25 @@ AERO_DEVICE_ENTRY Status release_pinned(void* data);
 // Получает адрес закреплённого буфера, доступный из кода GPU.
 AERO_DEVICE_ENTRY Status mapped_pointer(void** alias, void* host);
 // Ставит копирование байтов в очередь указанного потока.
-AERO_DEVICE_ENTRY Status copy_async(void* dst, const void* src, std::size_t bytes, Copy direction, Stream stream);
+AERO_DEVICE_ENTRY Status enqueue_copy(void* dst, const void* src, std::size_t bytes, Copy direction, Stream stream);
 // Ставит заполнение буфера байтовым значением в очередь указанного потока.
 AERO_DEVICE_ENTRY Status fill_async(void* dst, int value, std::size_t bytes, Stream stream);
 // Ожидает завершения операций указанного потока.
 AERO_DEVICE_ENTRY Status wait(Stream stream);
 // Ожидает завершения всех операций текущего устройства.
 AERO_DEVICE_ENTRY Status wait_all();
+// Измеряет явное копирование между картой и хостом только при mpi_timing=2.
+// Предыдущую очередь дожидаемся до запуска таймера. Обычный асинхронный
+// путь не добавляет синхронизаций, копии внутри карты остаются локальной работой.
+inline Status copy_async(void* dst,const void* src,std::size_t bytes,Copy direction,Stream stream) {
+    if (!MpiProfile::current() || !bytes || direction==Copy::OnDevice)
+        return enqueue_copy(dst,src,bytes,direction,stream);
+    auto status=wait(stream);
+    if (status!=Status::Success) return status;
+    MpiProfile::Scope timer(direction==Copy::ToHost?MpiProfile::ToHost:MpiProfile::ToDevice,bytes);
+    status=enqueue_copy(dst,src,bytes,direction,stream);
+    return status==Status::Success ? wait(stream) : status;
+}
 // Копирует байты между CPU и GPU и ожидает завершения операции.
 inline Status copy(void* dst, const void* src, std::size_t bytes, Copy direction) {
     const auto status = copy_async(dst, src, bytes, direction, nullptr);

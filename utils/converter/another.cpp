@@ -26,12 +26,8 @@ std::string clean(std::string s) {
 U64 number(const std::string& s) {
     if (s.empty())
         throw MeshError("another: missing integer");
-    U64 n = 0;
-    for (char c : s) {
-        if (c < '0' || c > '9' || n > (std::numeric_limits<U64>::max() - static_cast<unsigned>(c - '0')) / 10)
-            throw MeshError("another: invalid nonnegative integer: " + s);
-        n = n * 10 + static_cast<unsigned>(c - '0');
-    }
+    U64 n;
+    if (!detail::decimal_id(s,n)) throw MeshError("another: invalid nonnegative integer: " + s);
     return n;
 }
 // Возвращает каталог входного файла для поиска связанных таблиц.

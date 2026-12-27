@@ -23,7 +23,7 @@ public:
     explicit CompressionError(const char* message) : std::runtime_error(message) {}
 };
 
-// Контейнер LZMA читает и пишет блоками с ограниченной памятью. Формат описан в README.txt.
+// Контейнер LZMA читает и пишет блоками с ограниченной памятью. Формат описан в README.md.
 // Буферы ссылаются на потоки, которые должны существовать дольше буферов.
 class LzmaOutputBuffer : public std::streambuf {
 public:
@@ -39,7 +39,9 @@ protected:
     int sync() override;
 
 private:
+    // Освобождает ресурсы кодировщика при выходе из области владения.
     struct FreeEncoder {
+        // Передаёт encoder библиотеке LZMA для уничтожения без исключений.
         void operator()(CLzmaEnc* encoder) const noexcept;
     };
     using Encoder = std::unique_ptr<CLzmaEnc, FreeEncoder>;

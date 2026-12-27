@@ -3,13 +3,10 @@ add_executable(generate_tecplot_examples EXCLUDE_FROM_ALL utils/visfield/example
 target_link_libraries(generate_tecplot_examples PRIVATE aero_mesh)
 add_custom_target(generate-tecplot-examples DEPENDS generate_tecplot_examples)
 
-if(EXISTS "${PROJECT_SOURCE_DIR}/source/sponge/benchmark.cpp" AND
-   EXISTS "${PROJECT_SOURCE_DIR}/source/sponge/settings.h")
-    add_executable(sponge_benchmark EXCLUDE_FROM_ALL source/sponge/benchmark.cpp)
-    target_link_libraries(sponge_benchmark PRIVATE aero_settings)
-    aero_gpu(sponge_benchmark)
-    add_custom_target(sponge-benchmark COMMAND sponge_benchmark USES_TERMINAL VERBATIM)
-endif()
+add_executable(sponge_benchmark EXCLUDE_FROM_ALL source/sponge/benchmark.cpp)
+target_link_libraries(sponge_benchmark PRIVATE aero_settings)
+aero_gpu(sponge_benchmark)
+add_custom_target(sponge-benchmark COMMAND sponge_benchmark USES_TERMINAL VERBATIM)
 
 # Короткие имена модулей указывают на библиотеки, содержащие их код.
 add_custom_target(converter DEPENDS mesh_converter)
@@ -17,7 +14,7 @@ add_custom_target(tecplot DEPENDS visfield)
 add_custom_target(mesh DEPENDS aero_mesh)
 add_custom_target(io DEPENDS aero_io)
 add_custom_target(output DEPENDS aero_io)
-add_custom_target(eulersolver DEPENDS aero_euler)
+add_custom_target(riemannsolver DEPENDS aero_riemannsolver)
 add_custom_target(reconstruction DEPENDS aero_reconstruction)
 foreach(module initial bc cv timestep explicit residual implicit)
     add_custom_target(${module} DEPENDS aero_solver)
@@ -30,7 +27,10 @@ if(TARGET aero_device)
     add_custom_target(kokkos-runtime DEPENDS aero_device)
 endif()
 
-set(aero_bin "${PROJECT_SOURCE_DIR}/bin")
+# Независимые сборки и тесты могут публиковать программы в собственный
+# каталог, даже когда из общего bin запущен длительный расчёт Windows.
+set(AERO_PROGRAM_DIRECTORY "${PROJECT_SOURCE_DIR}/bin" CACHE PATH "Directory for copies of built programs")
+set(aero_bin "${AERO_PROGRAM_DIRECTORY}")
 # Для динамической сборки MinGW программы и тесты должны находить DLL без MSYS2 в PATH.
 if(MINGW AND NOT AERO_STATIC)
     get_filename_component(compiler_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)

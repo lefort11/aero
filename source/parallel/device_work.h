@@ -2,32 +2,31 @@
 #define AERO_DEVICE_WORK_H
 #include "../aero/partition_kernels.h"
 #include "../residual/flux_cfl.h"
+#include "../io/history/local.h"
+#include "../io/history/forces.h"
 #include "device_api.h"
 #include "../io/diagnostic_fields.h"
-#ifdef AERO_HAS_SPONGE
 #include "../sponge/step.h"
-#endif
 
 // Граница модуля исполнения. Все указатели на поля и геометрию принадлежат текущей GPU.
 // Возвращаемое сообщение живёт до следующего вызова на этом потоке CPU. nullptr означает успех.
-#ifdef AERO_HAS_TURBULENCE
 #include "../turbulence/transport.h"
 #include "../turbulence/scalar_system.h"
 #include "../turbulence/convection.h"
-#endif
 namespace aero {
 namespace device_work {
 using residual_detail::Index;
 extern "C" {
-#ifdef AERO_HAS_SPONGE
 // Применяет релаксацию к компактной выборке собственных узлов устройства.
 AERO_DEVICE_ENTRY const char* aero_device_sponge(const sponge::Update&, Index count);
-#endif
+// Возвращает три компоненты силы на выбранных площадках данного ранга.
+AERO_DEVICE_ENTRY const char* aero_device_history_force(const history::Force&, Index count, Coordinate*);
+// Снимает локальные шаги и числа Куранта только в запрошенных узлах.
+AERO_DEVICE_ENTRY const char* aero_device_history_local(const history::LocalSample&, Index count);
 // Вычисляет диагностическую производную давления по времени на GPU.
 AERO_DEVICE_ENTRY const char* aero_device_pressure_rate(const partition_detail::PressureRate&, Index count);
 // Добавляет вклад текущего поля во временные моменты на GPU.
 AERO_DEVICE_ENTRY const char* aero_device_sample(const diagnostic::Sample&,Index count);
-#ifdef AERO_HAS_TURBULENCE
 // Выполняет выбранную операцию шага SA на GPU.
 AERO_DEVICE_ENTRY const char* aero_device_scalar_rows(const turbulence::ScalarOperation&,MeshIndex);
 // Выполняет выбранную операцию над полем SA.
@@ -36,18 +35,20 @@ AERO_DEVICE_ENTRY const char* aero_device_sa_step(const turbulence::Step&, turbu
 AERO_DEVICE_ENTRY const char* aero_device_sa_convection(const turbulence::SaEdgeConvection&, MeshIndex);
 // Вычисляет максимальную норму выбранной величины SA на GPU.
 AERO_DEVICE_ENTRY const char* aero_device_sa_norm(const turbulence::Step&, turbulence::Norm, bool, double*);
-#endif
-#ifdef AERO_HAS_VISCOSITY
 // Подготавливает объёмные множители тетраэдрального разбиения на GPU.
 AERO_DEVICE_ENTRY const char* aero_device_prepare_tetra_volumes(const viscosity::Operator&);
 // Запускает требуемые фазы вязкого оператора AES на GPU.
 AERO_DEVICE_ENTRY const char* aero_device_viscosity(const viscosity::Operator&, const double* state,
                                                      const EulerState* cached, viscosity::Evaluation phase=viscosity::Evaluation::Full);
-#endif
 // Подготавливает единичные нормали площадок в базисе решателя.
 AERO_DEVICE_ENTRY const char* aero_device_normals(const residual_detail::Geometry&);
 // Вычисляет численные потоки выбранного набора площадок на GPU.
 AERO_DEVICE_ENTRY const char* aero_device_faces(const residual_detail::FaceBatch&, Index* bad, void* stream);
+#ifdef AERO_HAS_ROTATION
+// Собирает ALE-потоки пакета в основной очереди, возвращает текст ошибки запуска или nullptr.
+AERO_DEVICE_ENTRY const char* aero_device_rotation_faces(const residual_detail::FaceBatch&,
+                                                       const rotation::Faces&, Index* bad);
+#endif
 // Собирает узловую невязку из ориентированных потоков площадок на GPU.
 AERO_DEVICE_ENTRY const char* aero_device_gather(const residual_detail::Geometry&, const EulerFluxResult*,
                                                 double* residual, Index* bad, void* stream);

@@ -9,7 +9,11 @@ aero_default(AERO_MPI_ROOT "")               # Каталог MPI, содерж�
 aero_default(AERO_MPI_COMPILER "")           # Полный путь к mpicxx или mpiicpx
 aero_default(AERO_MPIEXEC "")                # Полный путь к mpiexec или mpirun
 aero_default(AERO_OPENMP ON)
-aero_default(AERO_STATIC ON)
+if(CMAKE_HOST_APPLE)
+    aero_default(AERO_STATIC OFF)
+else()
+    aero_default(AERO_STATIC ON)
+endif()
 aero_default(AERO_MIXED_LINEAR ON)
 aero_default(AERO_CGNS ON)                   # OFF отключает поддержку CGNS в конвертере
 aero_default(AERO_CGNS_PREFIX "")            # Пусто — собрать CGNS и HDF5 из third_party
@@ -38,7 +42,11 @@ aero_default(AERO_NATIVE ON)
 aero_default(AERO_LTO AUTO)                  # AUTO, ON, OFF
 aero_default(AERO_MINGW_LTO_FLAGS "-flto-partition=none")
 aero_default(AERO_RELEASE_FLAGS "-O3")
-aero_default(AERO_NATIVE_FLAGS "-march=native;-ffp-contract=on")
+if(CMAKE_HOST_APPLE)
+    aero_default(AERO_NATIVE_FLAGS "-mcpu=native;-ffp-contract=on")
+else()
+    aero_default(AERO_NATIVE_FLAGS "-march=native;-ffp-contract=on")
+endif()
 aero_default(AERO_DEBUG_FLAGS "-O0;-g")
 aero_default(AERO_DEBUG_CXX_FLAGS "-D_GLIBCXX_DEBUG;-D_GLIBCXX_ASSERTIONS")
 aero_default(AERO_WARNINGS "-pedantic-errors;-Wall;-Wextra;-Wpedantic;-Wconversion;-Wshadow")

@@ -24,7 +24,7 @@ public:
     double correct(implicit::BdfLinearSystem& matrix, double* state, const double* volumes,
                    double dt, double* negative_residual, double* product, double accepted_norm,
                    const std::function<double()>& trial_norm, const std::function<void()>& restore_flux,
-                   const double* start = nullptr);
+                   const double* start = nullptr,TimeOrigin origin = {});
     // Сообщает, использовалась ли история направлений в последней коррекции.
     bool used_history() const { return used_history_; }
 private:

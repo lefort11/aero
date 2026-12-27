@@ -2,16 +2,13 @@
 // Очередь передаёт вызывающий тест, чтобы сохранить порядок внутри стадии.
 #define AERO_BUILD_DEVICE_WORK
 #include "device_cases.h"
-#include "../source/parallel/modules.h"
-#ifdef AERO_HAS_TURBULENCE
 #include "../source/turbulence/tests/sa_gradient_test.h"
-#endif
 #include "../source/implicit/roe_edge_jacobian.h"
 #include "../source/implicit/lf_edge_jacobian.h"
 #include "../source/parallel/device_execution.h"
-#include "../source/eulersolver/lax_friedrichs.h"
-#include "../source/eulersolver/roe.h"
-#include "../source/eulersolver/characteristic.h"
+#include "../source/riemannsolver/lax_friedrichs.h"
+#include "../source/riemannsolver/roe.h"
+#include "../source/riemannsolver/characteristic.h"
 #include "../source/residual/residual_detail.h"
 namespace aero {
 namespace device_tests {
@@ -53,7 +50,6 @@ const char* frozen_roe_batch(const Case* input,EulerFluxResult* flux,MeshIndex c
         else device_work::for_indices(exec,"Aero test: fresh Roe mean",count,FrozenRoeCase<false>{input,flux,grid});
     });
 }
-#ifdef AERO_HAS_TURBULENCE
 // Каждый вариант вычисления читает собственные исходные данные в отдельном ядре.
 const char* sa_gradient_rows(unsigned mode,unsigned dimension,unsigned count,turbulence::test::GradientSample* output) {
     return device_work::on_device(nullptr,[&](const device_work::Execution& exec) {
@@ -62,7 +58,6 @@ const char* sa_gradient_rows(unsigned mode,unsigned dimension,unsigned count,tur
         });
     });
 }
-#endif
 // Входим через ту же функцию, которую будет вызывать сборщик матрицы на GPU.
 const char* edge_blocks(Case input, double area, double upwind, implicit::EdgeFluxJacobian* output, bool simplified, bool roe) {
     return device_work::on_device(nullptr, [&](const device_work::Execution& exec) {

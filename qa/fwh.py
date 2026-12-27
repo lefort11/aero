@@ -19,6 +19,7 @@ def plane(path, face, n):
     """Пишет квадратную грань куба со штатной топологией и возвращает центры и узлы."""
     axis, side = divmod(face, 2)
 
+    # Возвращает координаты узла с индексами i и j.
     def coordinates(i, j):
         xyz = list(CENTER)
         xyz[axis] += .22 * (2*side-1)
@@ -170,6 +171,13 @@ def check_history_cache(work, args, points):
         assert (work/"plain.tsv").read_bytes() == (work/"blocked.tsv").read_bytes()
         if ranks == 1:
             assert expected == (work/"blocked.tsv").read_bytes()
+    if args.gpu_fwh:
+        # Малый лимит вынуждает повторное заполнение буферов и обработку неполного последнего блока.
+        device = args.devices.split(",")[0]
+        config.write_text(config.read_text().replace("[fwh]", f"[fwh]\nbackend=gpu\ndevice={device}"))
+        log = run([args.gpu_fwh, config])
+        assert "CUDA pipeline" in log or "HIP pipeline" in log, log
+        assert (work/"plain.tsv").read_bytes() == (work/"blocked.tsv").read_bytes()
     print("OK FW-H history cache, float32 + float64, scratch")
 
 
@@ -245,15 +253,17 @@ def check(work, args, wind, linear):
         modes.append((args.fwh, False, True))
     if args.gpu_fwh:
         modes.append((args.gpu_fwh, True, False))
-        if args.mpi:
+        if args.mpi and "," in args.devices:
             modes.append((args.gpu_fwh, True, True))
     baseline = None
     for program,gpu,mpi in modes:
-        backend = "cuda" if gpu else "cpu"
-        devices = f"devices={args.devices}\n" if gpu else ""
+        backend = "gpu" if gpu else "cpu"
+        selected = args.devices if mpi else args.devices.split(",")[0]
+        devices = f"devices={selected}\n" if gpu else ""
         config.write_text(common+f"backend={backend}\n"+devices+sections)
         log = run(([args.mpiexec,"-n","2"] if mpi else [])+[program,config])
-        assert f"FW-H {backend.upper()}, MPI ranks = {2 if mpi else 1}" in log
+        labels = ("CUDA", "HIP") if gpu else ("CPU",)
+        assert any(f"FW-H {label}, MPI ranks = {2 if mpi else 1}" in log for label in labels), log
         pieces = []
         for k in range(6):
             with (work/f"f{k}.tsv").open() as out:

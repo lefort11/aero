@@ -11,7 +11,7 @@ namespace lf_detail {
 AERO_HOST_DEVICE inline bool differentiate_side(const euler_detail::FaceStates& face, const EulerState& gas,
                                                 const double* normal, double un, double alpha,
                                                 double speed_weight, bool left_side, double area,
-                                                double* block) {
+                                                double* block, double wn) {
     const unsigned energy = face.dimension + 1, width = energy + 1;
     const double kinetic = .5 * euler_detail::dot(face.dimension, gas.velocity, gas.velocity);
     for (unsigned col = 0; col < width; ++col) {
@@ -20,13 +20,13 @@ AERO_HOST_DEVICE inline bool differentiate_side(const euler_detail::FaceStates& 
         if (speed_weight != 0. && face.upw_coeff != 0.) {
             // Дифференцируем |u·n|+c только на стороне, задающей максимум.
             // При u·n=0 берём симметричное значение производной модуля.
-            const int sign = (un > 0.) - (un < 0.);
+            const int sign = (un > wn) - (un < wn);
             const double dc =
                 .5 * gas.sound_speed * (column.dp / gas.pressure - (col == 0 ? 1. / gas.density : 0.));
             dalpha = speed_weight * (sign * (column.rho_dun / gas.density) + dc);
         }
         for (unsigned row = 0; row < width; ++row) {
-            double derivative = .5 * column.flux(row, gas, normal, un);
+            double derivative = .5 * (column.flux(row, gas, normal, un) - (row == col ? wn : 0.));
             if (face.upw_coeff != 0.) {
                 // У произведения α*(U_right−U_left) два слагаемых: изменение
                 // скорости умножает весь скачок, изменение скачка даёт диагональ.
@@ -43,17 +43,18 @@ AERO_HOST_DEVICE inline bool differentiate_side(const euler_detail::FaceStates& 
 }
 } // namespace lf_detail
 
+// wn — нормальная скорость сетки. Сдвигаем спектр и вычитаем wn I из производной потока.
 // Строит якобиан первого порядка по двум узловым состояниям. Направление
 // и модуль площади берутся из геометрии ребра, как при явной сборке потока.
 // При ошибке возвращает false и сохраняет предыдущие значения результата.
 AERO_HOST_DEVICE inline bool lf_edge_jacobian(const euler_detail::FaceStates& face, double area,
-                                              EdgeFluxJacobian& result, bool simplified = false) {
+                                              EdgeFluxJacobian& result, bool simplified = false, double wn = 0.) {
     euler_detail::InterfaceGas gas;
     if (!edge_detail::read_states(face, area, gas)) return false;
     const double ul = euler_detail::dot(face.dimension, gas.left.velocity, gas.normal);
     const double ur = euler_detail::dot(face.dimension, gas.right.velocity, gas.normal);
-    const double sl = euler_detail::signal_speed(ul, gas.left);
-    const double sr = euler_detail::signal_speed(ur, gas.right);
+    const double sl = euler_detail::signal_speed(ul-wn, gas.left);
+    const double sr = euler_detail::signal_speed(ur-wn, gas.right);
     const double alpha = sl > sr ? sl : sr;
     if (!euler_detail::finite(alpha)) return false;
     // При равных скоростях у max нет единственной производной. Делим вклад
@@ -62,9 +63,9 @@ AERO_HOST_DEVICE inline bool lf_edge_jacobian(const euler_detail::FaceStates& fa
     EdgeFluxJacobian blocks = {};
     blocks.width = face.dimension + 2;
     if (!lf_detail::differentiate_side(face, gas.left, gas.normal, ul, alpha, simplified ? 0. : left_weight,
-                                       true, area, blocks.left) ||
+                                       true, area, blocks.left, wn) ||
         !lf_detail::differentiate_side(face, gas.right, gas.normal, ur, alpha,
-                                       simplified ? 0. : 1. - left_weight, false, area, blocks.right))
+                                       simplified ? 0. : 1. - left_weight, false, area, blocks.right, wn))
         return false;
     result = blocks;
     return true;

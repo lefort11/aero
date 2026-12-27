@@ -1,11 +1,17 @@
 #include "../parallel/backend.h"
 #include "startup.h"
+#include "geometry.h"
+#include "solver.h"
+#ifdef AERO_HAS_ROTATION
+#include "../rotation/blocks.h"
+#endif
 #include "../io/settings_text.h"
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <iomanip>
 #include <iostream>
+#include <numeric>
 #include <sstream>
 #include <system_error>
 #include <sys/stat.h>
@@ -19,6 +25,77 @@
 #endif
 
 namespace aero {
+namespace {
+// Проверяет сочетания параметров, которые зависят от режима запуска и сборки.
+void validate_run_mode(const RunSettings& run, const Processes& world, bool archive) {
+    if (run.directories.recover && run.directories.geometry_only) {
+        throw std::invalid_argument("--recover requires time integration");
+    }
+    if (world.size > 1 && !archive) {
+        throw std::invalid_argument("Multiple processes require an AERODEC1 (.mdec) mesh");
+    }
+#ifndef AERO_WITH_KOKKOS_GPU
+    if (world.size > 1 && !run.directories.geometry_only && run.use_cuda) {
+        throw std::invalid_argument("Distributed GPU calculation requires a build with MPI and a GPU backend");
+    }
+#endif
+}
+}
+
+// Проверяет постановку из directories до первого коллективного чтения сетки.
+// Процессы world согласуют ошибки чтения и возвращают код выбранного режима.
+int run_case(const RunDirectories& directories, const Processes& world) {
+    RunSettings run{};
+    bool archive = false;
+    world.local([&] {
+        run = read_run_settings(directories);
+        archive = mdec::Archive::matches(run.mesh_path);
+        validate_run_mode(run, world, archive);
+    });
+
+#ifdef AERO_HAS_ROTATION
+    if (run.rotation_blocks.size() > 1) {
+        rotation::run_blocks(run, world);
+        return 0;
+    }
+#endif
+    if (directories.geometry_only) {
+        export_case_geometry(run, world, archive);
+        return 0;
+    }
+    return calculate_case(run, world, archive);
+}
+
+// Загружает сетку из run.mesh_path на текущем процессе world. При archive
+// план layout задаёт раздел, а stencil_input позволяет дочитать опоры после
+// построения периодики. При ошибке чтения сообщение о завершении не выводится.
+MeshPartition load_case_mesh(const RunSettings& run, const Processes& world, bool archive,
+                             const LeafLayout& layout, std::unique_ptr<PartitionInput>* stencil_input) {
+    if (world.rank == 0) stage("Reading mesh");
+
+    const bool distributed_stencil = world.size > 1 && !run.directories.geometry_only && run.needs_stencil();
+    auto* input = distributed_stencil ? stencil_input : nullptr;
+    auto part = archive ? load_partition(run.mesh_path, world, input, layout) : MeshPartition{};
+    if (!archive) {
+        part.mesh = Mesh::read(run.mesh_path);
+        // Для расчёта вся сетка образует один раздел с исходной нумерацией.
+        // Экспорт читает номера прямо из сетки и обходится без этих массивов.
+        if (!run.directories.geometry_only) {
+            const auto mesh = part.mesh.view();
+            part.nodes.resize(mesh.node_count);
+            std::iota(part.nodes.begin(), part.nodes.end(), MeshIndex(0));
+            part.node_owners.resize(mesh.node_count, 0);
+            part.boundary_order.resize(mesh.boundary_face_count);
+            std::iota(part.boundary_order.begin(), part.boundary_order.end(), MeshIndex(0));
+            part.global_counts = {{mesh.node_count, mesh.face_count, mesh.cell_count}};
+            part.physical_patches = part.mesh.data().patch_names.size();
+        }
+    }
+
+    if (world.rank == 0) done();
+    return part;
+}
+
 // Печатает начало этапа подготовки с немедленным обновлением консоли.
 void stage(const char* name) {
     std::cout << name << "... " << std::flush;
@@ -51,30 +128,40 @@ void show_settings(const RunSettings& r) {
               << "\noutput = " << r.directories.output << "\ninteractive = " << r.directories.interactive
               << "\nEquations = " << (r.background.active() ? "Linear" : "Euler")
               << "\nmesh = " << r.mesh_path << "\nbackend = " << (r.use_cuda ? gpu_backend_name : "cpu")
-              << "\nreconstruction = " << r.reconstruction
-              << "\nstencil_geometry = " << r.stencil_geometry << "\nstencil_max_angle = " << r.stencil_max_angle
-                << "\nreconstruction_variables = " << r.reconstruction_variables
-              << "\neuler_solver = " << r.euler_solver << "\ntime_scheme = " << r.time_scheme
+              << "\nreconstruction = " << r.reconstruction.name()
+              << "\nstencil_geometry = " << stencil_geometry_name(r.reconstruction.geometry)
+              << "\nstencil_max_angle = " << r.reconstruction.max_turn_degrees
+              << "\nreconstruction_variables = " << r.reconstruction_variables;
+    if (reconstruction_scheme(r.reconstruction.scheme).family == ReconstructionFamily::Mp) {
+        std::cout << "\nmp_alpha = " << r.reconstruction.mp5_alpha << "\nmp6_hybrid = " << r.mp6_hybrid;
+        if (r.reconstruction.scheme == ReconstructionScheme::MPWENO5)
+            std::cout << "\nmpweno_ad_corr = " << (r.reconstruction.mpweno_ad_corr ? "on" : "off");
+    }
+    std::cout << "\nriemann_solver = " << r.riemann_solver << "\ntime_scheme = " << r.time_scheme
               << "\nupw_coeff = " << r.upw_coeff << "\ntrace_ratio_min = " << r.trace_ratio_min << "\ntrace_ratio_max = " << r.trace_ratio_max
               << "\ngamma = " << r.gamma << "\ncfl = " << r.cfl
               << "\ncfl_method = " << (r.cell_height_cfl ? "height" : "spectral");
-#ifdef AERO_HAS_TURBULENCE
+    if (r.turkel) std::cout << "\nturkel = on\nturkel_min_mach = " << r.turkel_min_mach;
     std::cout << "\ncfl_gas_only = " << (r.cfl_gas_only ? "on" : "off");
-#endif
-#ifdef AERO_HAS_VISCOSITY
     if (r.viscosity.law != "off") {
         const auto& v = r.viscosity;
-        std::cout << "\nviscosity = " << v.law << " (AES)"
+        const char* viscous_operator=" (AES)";
+#ifdef AERO_HAS_PETROVGALERKIN
+        if (r.pg_sipg) viscous_operator=" (PG SIPG)";
+#endif
+        std::cout << "\nviscosity = " << v.law << viscous_operator
                   << "\nreynolds = " << v.reynolds << "\nprandtl = " << v.prandtl
                   << "\nt_amb = " << v.t_amb;
         if (v.law == "sutherland") std::cout << "\nsutherland_s = " << v.sutherland_s;
     }
-#endif
-#ifdef AERO_HAS_TURBULENCE
     if (r.turbulence.enabled) {
         const auto& t=r.turbulence;
         std::cout << "\nTurbulence = On (" << (t.ddes ? "DDES SA" : t.uses_sa() ? "RANS SA" : "LES Sigma") << ')';
         if (t.uses_sa()) std::cout << "\nnut_nu_amb = " << t.nut_nu_amb;
+#ifdef AERO_HAS_PETROVGALERKIN
+        if (t.uses_sa() && is_sparse_pg(r.reconstruction.scheme))
+            std::cout << "\npg_sa = " << (r.pg_sa_modal ? "modal" : "nodal");
+#endif
         if (t.les.scale!=turbulence::Scale::Off) std::cout << "\nsubgridscale = " << turbulence::scale_name(t.les.scale);
         if (!r.turbulence_zone.empty()) std::cout << "\nturbulence zone = " << r.turbulence_zone;
         if (t.ddes) std::cout << "\nc_des = " << t.c_des;
@@ -85,7 +172,6 @@ void show_settings(const RunSettings& r) {
             std::cout << "\nsla_shield_epsilon = " << t.les.sla_shield_epsilon;
         std::cout << "\npr_t = " << t.prandtl;
     }
-#endif
     if (r.mach > 0.) std::cout << "\nmach = " << r.mach;
     if (r.background.active()) {
         std::cout << "\nBackground: rho0 = " << r.background.rho << ", p0 = " << r.background.p;
@@ -107,7 +193,7 @@ void show_settings(const RunSettings& r) {
     if (r.prophecy_every_step) std::cout << "prophecy_every_step = " << r.prophecy_every_step << '\n';
     if (r.steady())
         std::cout << "local_time_step = " << local_step_name(r.local_time_step) << "\nsteady_criterion = " << (r.steady_absolute ? "absolute" : "relative") << "\nsteady_tol = " << r.steady_tol << "\nsteady_max_steps = " << r.steady_max_steps << '\n';
-    if (r.steady()) std::cout << "steady_multigrid = " << (r.implicit_settings.steady_multigrid ? "on" : "off") << '\n';
+    if (r.steady()) std::cout << "steady_multigrid = " << r.steady_multigrid_name() << '\n';
     if (r.local_time_step == LocalStepMode::Auto) {
         const auto& a = r.adaptive_step;
         std::cout << "local_time_step_density_change = " << a.density << "\nlocal_time_step_pressure_change = " << a.pressure
@@ -139,10 +225,6 @@ void show_settings(const RunSettings& r) {
                   << "\njacobian_update_every = " << r.implicit_settings.jacobian_update_every
                   << "\nnewton_max_iter = " << r.implicit_settings.max_iterations
                   << "\nsa_max_corrections = " << r.implicit_settings.sa_max_corrections << '\n';
-    if (r.reconstruction == "mp5" || r.reconstruction == "MPWENO5")
-        std::cout << "mp6_hybrid = " << r.mp6_hybrid << '\n';
-    if (r.reconstruction == "MPWENO5")
-        std::cout << "mpweno_ad_corr = " << (r.mpweno_ad_corr ? "on" : "off") << '\n';
     if (r.use_cuda) {
         std::cout << "devices =";
         for (auto id : r.devices)
@@ -161,7 +243,8 @@ void show_settings(const RunSettings& r) {
         if (std::isfinite(z.tmax)) std::cout<<"  tmax = "<<z.tmax;
         if (!z.submesh.empty()) std::cout<<"  surface = "<<z.submesh
             <<"  location = "<<(z.location==FieldLocation::Cell?"cell":"node");
-        std::cout << "  layout = " << (z.global ? "global" : "local") << "  multi = " << static_cast<int>(z.multi)
+        if (z.monitor) std::cout << "  history = csv  variables =";
+        else std::cout << "  layout = " << (z.global ? "global" : "local") << "  multi = " << static_cast<int>(z.multi)
                   << "  format = "
                   << (z.format == FieldFormat::Text     ? "text"
                       : z.format == FieldFormat::Binary ? "binary"

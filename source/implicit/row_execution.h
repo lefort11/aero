@@ -28,7 +28,6 @@ inline const char* launch_norm(int device, MeshIndex count, const NewtonUpdate& 
 inline const char* launch_norm(int device, MeshIndex count, const KrylovUpdate& work, double* result) {
     return device_work::aero_device_krylov_update_norm(device, count, work, result);
 }
-#ifdef AERO_HAS_MULTIGRID
 // Запускает перенос между сетками через типизированную точку входа GPU.
 inline const char* launch_rows(int device, MeshIndex count, const multigrid::Transfer& work) {
     return device_work::aero_device_multigrid_transfer(device, count, work);
@@ -37,7 +36,6 @@ inline const char* launch_rows(int device, MeshIndex count, const multigrid::Tra
 inline const char* launch_rows(int device, MeshIndex count, const multigrid::VectorUpdate& work) {
     return device_work::aero_device_multigrid_update(device, count, work);
 }
-#endif
 #endif
 
 // Вычисляет локальную норму тем же ядром, которое обновляет строки, затем
